@@ -18,4 +18,5 @@ Talk to me ELI5 by default and go deeper if I ask.
 - **配置入口**：各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`；除 `etc/cfg/` 与 `game/config.lua` 外，禁止在业务代码中直接调用 `os.getenv` / `skynet.getenv`。
 - **类与并发**：有状态对象使用 `require("class")()` 并在 `ctor` 显式声明全部字段，补齐具体 Sumneko 类型注释；按玩家/实体主键写库须用 `skynet.queue` + `<close>` 守卫防重入；严禁在 Skynet 服务内对子进程管道调用 `skynet.socket.bind`（见底座 [SB-004](server/skynet_base/LESSONS.md#sb-004)）。
 - **验证门禁**：改动代码后运行 `make -C server check`（格式、双层 SDK 自检、全部单元测试与双节点真实集成冒烟）；改动 Dockerfile 或镜像打包时同步运行 `make -C server build`。
+- **预制环境与零联网构建**：同版本 `skynet_base` 预制镜像按干净 tag 在本机跨项目自动复用；`game_sdk` 与全部游戏节点 Dockerfile 严禁外网下载（构建期强制 `BUILD_NETWORK=none`），未来若新增游戏专属系统包或外部 C 库须统一沉入 `server/env/Dockerfile` 继承底座。无网内网开发统一通过 `make -C server export-env` / `import-env` 与 `OFFLINE=1`、`make -C server dev-shell` 完成。
 - 当前项目尚未上线，无需兼容旧版本或保留过渡代码；文档只记录最新状态，变更历史由 Git 提交记录承载。

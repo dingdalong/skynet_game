@@ -18,6 +18,7 @@ metadata:
 | 通用 Skynet 节点/服务/RPC/`base_error`/热修/`config.loader`/`database.base`/`cluster.auth`/`helper/*` | [skynet-base Skill](../../../server/skynet_base/.agents/skills/skynet-base/SKILL.md) 与 `server/skynet_base/docs/` |
 | 游戏配置加载 `game.config`、Protobuf 信封 `game.codec`、游戏库基类 `database.game` | [server/game_sdk/README.md](../../../server/game_sdk/README.md) |
 | 协议定义与新增消息 | [proto/schema.proto](../../../proto/schema.proto) |
+| 预制环境复用、离线打包（`export-env` / `import-env` / `OFFLINE=1` / `dev-shell`）与未来领域环境扩展 | [README.md](../../../README.md) · [server/game_sdk/README.md](../../../server/game_sdk/README.md) |
 
 ## 2. 放业务节点、`game_sdk` 还是回流 `skynet_base`？
 
@@ -25,7 +26,11 @@ metadata:
 2. **本游戏多个节点共用**（玩家会话、房间/场景、配表、游戏协议编解码、游戏库基类）：放入 `server/game_sdk/` 并同步登记进 [server/game_sdk/README.md](../../../server/game_sdk/README.md)。
 3. **仅单节点用到或玩法试错期逻辑**：留在对应节点 `src/service/<name>/` 或 `src/lualib/`，切勿过早抽象。
 
-## 3. 自检命令
+## 3. 本仓构建与环境红线
+
+- **零联网业务构建**：`game_sdk` 与全部游戏节点 Dockerfile 严禁引入 `apt-get`、`curl` 等外网下载（构建期强制 `BUILD_NETWORK=none`）；未来若需引入游戏专属系统包或外部 C 依赖，须统一沉入 `server/env/Dockerfile` 继承 `skynet_base` 预制环境镜像并纳入 `export-env` 离线归档。
+
+## 4. 自检命令
 
 ```bash
 python3 server/skynet_base/.agents/skills/skynet-base/scripts/check_base_sdk.py
