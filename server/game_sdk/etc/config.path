@@ -1,0 +1,8 @@
+root = root or "./"
+proto_root = proto_root or "../../proto/"
+base_root = base_root or "../skynet_base/"
+if extra_layers == nil then
+    extra_layers = "../game_sdk/"
+end
+
+include "../../skynet_base/etc/config.path"

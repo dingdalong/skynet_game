@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package game;
+
+// 客户端与 gate 之间传输的统一二进制信封。
+message Envelope {
+  uint32 seq = 1;
+  string cmd = 2;
+  bytes payload = 3;
+  int32 code = 4;
+  string error = 5;
+}
+
+message PingReq {
+  int64 client_time = 1;
+}
+
+message PingRes {
+  int64 client_time = 1;
+  int64 server_time = 2;
+}
+
+message EchoReq {
+  string player_id = 1;
+  string message = 2;
+}
+
+message EchoRes {
+  string player_id = 1;
+  string message = 2;
+  int64 count = 3;
+}

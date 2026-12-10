@@ -1,0 +1,3 @@
+[submodule "server/skynet_base"]
+	path = server/skynet_base
+	url = https://github.com/dingdalong/skynet_base.git

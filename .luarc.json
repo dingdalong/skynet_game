@@ -1,0 +1,41 @@
+{
+    "runtime.version": "Lua 5.5",
+    "runtime.path": [
+        "?.lua",
+        "?/init.lua",
+        "?/?.lua"
+    ],
+    "workspace.library": [
+        "server/game_sdk/src/lualib",
+        "server/game_sdk/src/service",
+        "server/skynet_base/src/lualib",
+        "server/skynet_base/src/lualib/base",
+        "server/skynet_base/src/service",
+        "server/skynet_base/3rd/lua-protobuf",
+        "server/gate/src/lualib",
+        "server/gate/src/service",
+        "server/game/src/lualib",
+        "server/game/src/service",
+        "${3rd}/skynet/library",
+        "${3rd}/busted/library",
+        "${3rd}/luassert/library",
+        "${3rd}/lfs/library"
+    ],
+    "workspace.checkThirdParty": "Apply",
+    "workspace.ignoreDir": [
+        ".vscode",
+        "server/skynet_base/bin",
+        "server/skynet_base/build",
+        "server/skynet_base/luaclib",
+        "server/game_sdk/luaclib",
+        "server/gate/luaclib",
+        "server/game/luaclib"
+    ],
+    "diagnostics.neededFileStatus": {
+        "codestyle-check": "Any"
+    },
+    "diagnostics.globals": [
+        "lfs",
+        "SERVICE_NAME"
+    ]
+}

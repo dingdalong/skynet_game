@@ -1,0 +1,30 @@
+name: Server CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Pull test MongoDB image
+        run: docker pull mongo:8.0
+      - name: Build production images
+        run: make -C server build
+      - name: Run format, SDK checks, unit and two-node integration tests
+        run: make -C server check

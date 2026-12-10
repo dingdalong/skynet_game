@@ -1,0 +1,15 @@
+**
+!server/gate/**
+**/.git
+**/.git/**
+**/*.o
+**/*.a
+**/*.so
+**/*.d
+**/.DS_Store
+**/._*
+**/.env
+server/gate/luaclib/
+server/gate/luaclib/**
+server/gate/logs/
+server/gate/logs/**

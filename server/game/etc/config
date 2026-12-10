@@ -1,0 +1,2 @@
+thread = 4
+include "../../game_sdk/etc/config.path"

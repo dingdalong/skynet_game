@@ -1,0 +1,15 @@
+ARG BASE_RUNTIME_IMAGE=skynet-base-runtime:local
+ARG BASE_DEV_IMAGE=skynet-base-dev:local
+
+FROM ${BASE_RUNTIME_IMAGE} AS runtime
+WORKDIR /opt/skynet/server/game_sdk
+COPY proto ../../proto
+COPY server/game_sdk/etc ./etc
+COPY server/game_sdk/src ./src
+
+FROM ${BASE_DEV_IMAGE} AS dev
+WORKDIR /opt/skynet/server/game_sdk
+COPY proto ../../proto
+COPY server/game_sdk/etc ./etc
+COPY server/game_sdk/src ./src
+COPY server/game_sdk/tests ./tests

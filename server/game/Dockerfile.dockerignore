@@ -1,0 +1,15 @@
+**
+!server/game/**
+**/.git
+**/.git/**
+**/*.o
+**/*.a
+**/*.so
+**/*.d
+**/.DS_Store
+**/._*
+**/.env
+server/game/luaclib/
+server/game/luaclib/**
+server/game/logs/
+server/game/logs/**
