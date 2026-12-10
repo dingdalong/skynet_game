@@ -39,6 +39,9 @@ make -C server build
 | --- | --- |
 | `make -C server check-basic` | 自动格式化变更、格式检查、双层 SDK 自检与 `game_sdk` / `gate` / `game` 全部单测 |
 | `make -C server test-integration` | 启动隔离 MongoDB 容器并运行真实双节点 WebSocket + Protobuf 冒烟 |
-| `make -C server check` | 完整门禁（与 GitHub Actions `Server CI` 一致） |
-| `make -C server build` | 构建底座、`game_sdk`、`gate` 与 `game` 运行镜像 |
+| `make -C server check` | 完整门禁（与 GitHub Actions `Server CI` 一致，业务镜像强制 `--network=none`） |
+| `make -C server build` | 构建底座、`game_sdk`、`gate` 与 `game` 运行镜像（同 tag 底座本机自动跨项目复用） |
+| `make -C server export-env` | 将底座预制环境与 `mongo:8.0` 打包为离线归档（`ENV_ARCHIVE` / `EXPORT_PLATFORM` 可选） |
+| `make -C server import-env` | 在无网内网导入离线环境包，随后可带 `OFFLINE=1` 全程断网执行 `build` / `check` / `format` |
+| `make -C server dev-shell` | 以离线 `dev` 容器打开交互式开发终端（自带 `skynet` / `lua` / `busted` / `python3`） |
 | `make -C server format SCOPE=all` | 格式化全部自有 Lua 与 `.proto` 文件 |
