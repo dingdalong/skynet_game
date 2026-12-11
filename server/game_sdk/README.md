@@ -1,15 +1,30 @@
 # 游戏领域公共层（`game_sdk`）
 
-`server/game_sdk` 叠加在跨项目通用底座 [server/skynet_base](../skynet_base/README.md) 之上，承载本游戏服多个节点共用的路径配置、配置校验入口、Protobuf 信封编解码与 MongoDB 游戏库基类。
+`server/game_sdk` 叠加在跨项目通用底座 [server/skynet_base](../skynet_base/README.md) 之上，承载本游戏服多个节点共用的路径配置、配置校验入口、Protobuf 协议路由与错误码、路由/推送/玩家调用、鉴权与签名、配表热载、延迟投递箱、MongoDB 游戏库及管理 HTTP 服务。
 
 ## 能力与源码入口
 
 | 场景 | 用什么 | 源码 |
 | --- | --- | --- |
 | 统一路径入口（含 `proto_root`、`data_root` 与三层 `layer_roots`） | `include "../../game_sdk/etc/config.path"` | [config.path](etc/config.path) |
-| 游戏配置加载与校验（继承 `config.loader`） | `require("game.config").load(schema)` | [config.lua](src/lualib/game/config.lua) |
-| Protobuf 游戏信封与消息体编解码 | `require("game.codec")` | [codec.lua](src/lualib/game/codec.lua) |
-| MongoDB 游戏库子类（继承 `database.base`，预建 `players` 唯一索引） | `database.game` | [game.lua](src/service/database/game.lua) |
+| 游戏配置加载与校验（继承 `config.loader`，含生产红线校验） | `require("game.config").load(schema)` | [config.lua](src/lualib/game/config.lua) |
+| 16 字节固定大端二进制帧头（`>I4I4I4i4`）、单次 Protobuf 编解码与消息 ID 路由 | `require("game.protocol")` | [protocol.lua](src/lualib/game/protocol.lua) |
+| Protobuf `ErrorCode` 枚举值、名称与致命踢出判定 | `require("game.error")` | [error.lua](src/lualib/game/error.lua) |
+| 玩家虚拟槽位路由与拓扑一致性哈希 | `require("game.route")` | [route.lua](src/lualib/game/route.lua) |
+| 单推、分组批推、全服广播与踢下线封装 | `require("game.push")` | [push.lua](src/lualib/game/push.lua) |
+| 跨玩家同步/异步模块调用与同玩家死锁守卫 | `require("game.player_call")` | [player_call.lua](src/lualib/game/player_call.lua) |
+| 登录票据签发与校验（`hmac`/`dev`/自定义 verifier） | `require("game.auth")` | [auth.lua](src/lualib/game/auth.lua) |
+| MongoDB 号段式全局字符串 ID 分配器 | `require("game.id")` | [id.lua](src/lualib/game/id.lua) |
+| 服级与玩家级 GM 命令注册表（自带审计） | `require("game.gm")` | [gm.lua](src/lualib/game/gm.lua) |
+| 逻辑时钟与非生产环境时间偏移 | `require("game.clock")` | [clock.lua](src/lualib/game/clock.lua) |
+| 跨日、周一对齐跨周与次日零点纯整数日历 | `require("game.calendar")` | [calendar.lua](src/lualib/game/calendar.lua) |
+| 管理接口 HMAC 签名校验与有界 Nonce 防重放 | `require("game.signed_request")` | [signed_request.lua](src/lualib/game/signed_request.lua) |
+| 沙箱配表加载、`sharetable` 共享与 `multicast` 热重载 | `require("game.datatable")` | [datatable.lua](src/lualib/game/datatable.lua) |
+| 离线/延迟操作幂等投递箱（`pending_ops`） | `require("game.inbox")` | [inbox.lua](src/lualib/game/inbox.lua) |
+| 结构化 JSON 审计日志门面 | `require("game.audit")` | [audit.lua](src/lualib/game/audit.lua) |
+| BSON 键转换与安全存档结构校验 | `require("game.bson_util")` | [bson_util.lua](src/lualib/game/bson_util.lua) |
+| MongoDB 游戏库子类（预建 `players`/`accounts`/`counters`/`pending_ops` 索引与 dev 集合守卫） | `database.game` | [game.lua](src/service/database/game.lua) |
+| 节点管理 HTTP 服务（`/healthz`、`/metrics` 单飞缓存与签名 `POST /gm/:command`） | `admin` | [init.lua](src/service/admin/init.lua) |
 
 ## 构建与测试
 

@@ -16,7 +16,7 @@ metadata:
 | 你要做什么 | 先读哪里 |
 | --- | --- |
 | 通用 Skynet 节点/服务/RPC/`base_error`/热修/`config.loader`/`database.base`/`cluster.auth`/`helper/*` | [skynet-base Skill](../../../server/skynet_base/.agents/skills/skynet-base/SKILL.md) 与 `server/skynet_base/docs/` |
-| 游戏配置加载 `game.config`、Protobuf 信封 `game.codec`、游戏库基类 `database.game` | [server/game_sdk/README.md](../../../server/game_sdk/README.md) |
+| 游戏配置加载 `game.config`、16B 固定二进制帧头与 Protobuf 协议 `game.protocol`、游戏库基类 `database.game` | [server/game_sdk/README.md](../../../server/game_sdk/README.md) |
 | 协议定义与新增消息 | [proto/schema.proto](../../../proto/schema.proto) |
 | 预制环境复用、离线打包（`export-env` / `import-env` / `OFFLINE=1` / `dev-shell`）与未来领域环境扩展 | [README.md](../../../README.md) · [server/game_sdk/README.md](../../../server/game_sdk/README.md) |
 

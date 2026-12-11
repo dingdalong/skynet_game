@@ -6,17 +6,17 @@
 
 ```mermaid
 flowchart LR
-    CLIENT["客户端（WebSocket + Protobuf Envelope）"] --> GATE["gate 节点（:19100 /ws）"]
+    CLIENT["客户端（WebSocket + 16B 二进制帧头 + Protobuf）"] --> GATE["gate 节点（:19100 /ws）"]
     GATE -- "Skynet Cluster（auth = none）" --> GAME["game 节点（@game）"]
     GAME -- "RPC .database（database.game）" --> MONGO[("MongoDB skynet_game.players")]
 ```
 
 | 目录 | 层次与职责 |
 | --- | --- |
-| `proto/schema.proto` | 客户端与服务端共用的 Protobuf 协议（`Envelope`、`PingReq/Res`、`EchoReq/Res`） |
+| `proto/schema.proto` | 客户端与服务端共用的 Protobuf 协议（`PingReq/Res`、`LoginReq/Res`、`ReconnectReq/Res`、`EchoReq/Res` 等） |
 | `server/skynet_base` | 第 1 层：跨项目通用 Skynet + Lua 5.5 底座（Git Submodule，钉在稳定 tag） |
-| `server/game_sdk` | 第 2 层：游戏领域公共层（`etc/config.path`、`game.config`、`game.codec`、`database.game`），详见 [server/game_sdk/README.md](server/game_sdk/README.md) |
-| `server/gate` | 第 3 层：WebSocket 接入节点，解包 `Envelope` 后跨节点转发至 `@game` |
+| `server/game_sdk` | 第 2 层：游戏领域公共层（`etc/config.path`、`game.config`、`game.protocol`、`database.game`），详见 [server/game_sdk/README.md](server/game_sdk/README.md) |
+| `server/gate` | 第 3 层：WebSocket 接入节点，解包 16B 固定二进制帧头后跨节点转发至 `@game` |
 | `server/game` | 第 3 层：游戏逻辑节点，按 `player_id` 串行锁读写 MongoDB 玩家存档 |
 | `server/tests` | 跨节点真实集成冒烟（隔离 `mongo:8.0` 容器 + 真实 `game` / `gate` + WebSocket Protobuf 探针） |
 

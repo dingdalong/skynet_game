@@ -1,95 +1,952 @@
 local base_error = require("base_error")
-local game_config = require("game.config")
-local codec = require("game.codec")
 local protobuf = require("helper.protobuf")
+local game_config = require("game.config")
+local protocol = require("game.protocol")
+local game_error = require("game.error")
+local route = require("game.route")
 local schema = require("etc.cfg.schema")
 local Scope = require("testkit.modules")
 
-describe("gate node", function()
-    it("校验 gate.ws 配置并支持环境变量覆盖", function()
-        local common = {
-            worker_thread = 4,
-            runtime = { control_dir = "/tmp" },
-            protocol = { schema_dir = "../../proto" },
-            cluster = { auth = "none", bind_host = "127.0.0.1", port = 19001, peers = { game = "127.0.0.1:19002" } },
-            gate = { ws = { host = "127.0.0.1", port = 19100, path = "/ws" } },
+---@param overrides table?
+---@return table
+local function make_config(overrides)
+    local cfg = {
+        worker_thread = 4,
+        runtime = {
+            env = "dev",
+            control_dir = "/tmp",
+            log_level = "info",
+            base_root = "../skynet_base/",
+            skynet_root = "../skynet_base/3rd/skynet/",
+        },
+        node = { name = "gate" },
+        protocol = { schema_dir = "../../proto" },
+        data = { dir = "../../data" },
+        topology = {
+            game_nodes = { "game" },
+            agents_per_game = 2,
+        },
+        auth = {
+            mode = "hmac",
+            secret = nil,
+            token_ttl_sec = 300,
+            required = false,
+        },
+        gm = { client_enabled = false },
+        admin = {
+            enabled = true,
+            host = "127.0.0.1",
+            port = 19201,
+        },
+        cluster = {
+            auth = "none",
+            bind_host = "127.0.0.1",
+            port = 19001,
+            peers = { game = "127.0.0.1:19002" },
+        },
+        gate = {
+            ws = {
+                host = "127.0.0.1",
+                port = 19100,
+                path = "/ws",
+                trust_proxy = false,
+                max_connections = 4096,
+                max_frame_bytes = 65536,
+                login_timeout_sec = 10,
+                idle_timeout_sec = 60,
+                rate_capacity = 30,
+                rate_per_sec = 15,
+                max_violations = 5,
+            },
+            liveness = {
+                ping_interval_sec = 5,
+                fail_threshold = 3,
+            },
+        },
+    }
+    if overrides then
+        return game_config.build(cfg, overrides, schema)
+    end
+    return game_config.build(cfg, nil, schema)
+end
+
+---@param opts table?
+---@return table harness
+local function setup_gate(opts)
+    opts = opts or {}
+    assert.is_true(protobuf.load("../../proto"))
+    protocol.reset()
+    game_error.reset()
+
+    local cfg = make_config(opts.config)
+    local state = {
+        now = opts.start_now or 100,
+        wall_time = opts.wall_time or 1700000000,
+        listen_cb = nil,
+        ws_handles = {},
+        ws_closed = {},
+        sent_frames = {},
+        rpc_calls = {},
+        rpc_sends = {},
+        reconnects = {},
+        invalidates = {},
+        ws_closes = {},
+        socket_closes = {},
+        socket_close_fds = {},
+        socket_shutdowns = {},
+        socket_disconnected = {},
+        deferred_forks = {},
+        defer_forks = opts.defer_forks == true,
+        timers = {},
+        timer_closed = false,
+        cluster_registered = nil,
+        protobuf_attached = false,
+        warnings = {},
+        rpc_call_handler = opts.rpc_call_handler,
+        ws_accept_handler = opts.ws_accept_handler,
+    }
+
+    local FakeTimer = {}
+    FakeTimer.__index = FakeTimer
+    function FakeTimer:new()
+        return setmetatable({}, FakeTimer)
+    end
+
+    function FakeTimer:every(interval, target, method)
+        local id = #state.timers + 1
+        state.timers[id] = {
+            id = id,
+            interval = interval,
+            target = target,
+            method = method,
         }
-        local built = game_config.build(common, nil, schema, {
-            gate = { ws = { port = 19200, path = "/game" } },
+        return id
+    end
+
+    function FakeTimer:close()
+        state.timer_closed = true
+    end
+
+    local scope = Scope.new({
+        skynet = {
+            now = function()
+                return math.floor(state.now * 100)
+            end,
+            time = function()
+                return state.wall_time
+            end,
+            fork = function(fn)
+                if state.defer_forks then
+                    state.deferred_forks[#state.deferred_forks + 1] = fn
+                else
+                    fn()
+                end
+            end,
+            timeout = function() end,
+            error = function() end,
+        },
+        ["skynet.socket"] = {
+            listen = function()
+                return 1
+            end,
+            start = function(_, cb)
+                state.listen_cb = cb
+                return 1
+            end,
+            close = function(fd)
+                state.socket_closes[#state.socket_closes + 1] = fd
+            end,
+            close_fd = function(fd)
+                state.socket_close_fds[#state.socket_close_fds + 1] = fd
+            end,
+            shutdown = function(fd)
+                state.socket_shutdowns[#state.socket_shutdowns + 1] = fd
+            end,
+            disconnected = function(fd)
+                return state.socket_disconnected[fd] == true
+            end,
+        },
+        ["http.websocket"] = {
+            accept = function(fd, handle, proto, addr)
+                state.ws_handles[fd] = handle
+                if state.ws_accept_handler then
+                    return state.ws_accept_handler(fd, handle, proto, addr)
+                end
+                handle.connect(fd)
+                handle.handshake(fd, {}, cfg.gate.ws.path)
+                return true
+            end,
+            write = function(fd, frame, fmt)
+                assert.are.equal("binary", fmt)
+                state.sent_frames[#state.sent_frames + 1] = { fd = fd, frame = frame }
+            end,
+            close = function(fd, code, reason)
+                state.ws_closed[fd] = true
+                state.ws_closes[#state.ws_closes + 1] = { fd = fd, code = code, reason = reason }
+            end,
+            is_close = function(fd)
+                return state.ws_closed[fd] == true
+            end,
+        },
+        ["skynet.cluster"] = {
+            register = function(name)
+                state.cluster_registered = name
+            end,
+        },
+        ["network.rpc"] = {
+            call = function(target, method, ...)
+                local args = table.pack(...)
+                state.rpc_calls[#state.rpc_calls + 1] = { target = target, method = method, args = args }
+                if state.rpc_call_handler then
+                    return state.rpc_call_handler(target, method, ...)
+                end
+                return base_error.succ, { ok = true }
+            end,
+            send = function(target, method, ...)
+                local args = table.pack(...)
+                state.rpc_sends[#state.rpc_sends + 1] = { target = target, method = method, args = args }
+                return base_error.succ
+            end,
+            invalidate = function(node_name)
+                state.invalidates[#state.invalidates + 1] = node_name
+            end,
+        },
+        ["network.nodes"] = {
+            reconnect = function(node_name)
+                state.reconnects[#state.reconnects + 1] = node_name
+                return true
+            end,
+        },
+        ["helper.protobuf"] = {
+            attach = function()
+                state.protobuf_attached = true
+            end,
+            encode = protobuf.encode,
+            decode = protobuf.decode,
+        },
+        ["helper.timer"] = FakeTimer,
+        ["etc.cfg"] = cfg,
+        log = {
+            debug = function() end,
+            info = function() end,
+            warn = function(_, _, fmt, ...)
+                state.warnings[#state.warnings + 1] = string.format(fmt, ...)
+            end,
+            error = function() end,
+            failure = function() end,
+        },
+        ws_gate = false,
+    })
+
+    local Gate = require("ws_gate")
+    local pre_init_attached = {
+        protobuf = state.protobuf_attached,
+        protocol = protocol._state.attached,
+        game_error = game_error._state.attached,
+    }
+
+    local service = Gate:new()
+    service.now_fn = function()
+        return state.now
+    end
+    service:init()
+
+    ---@param fd integer
+    ---@param addr string?
+    ---@param headers table?
+    ---@param url string?
+    ---@return gate.Session
+    local function connect_client(fd, addr, headers, url)
+        local session = service:_on_ws_connect(fd, addr or "10.0.0.5:54321")
+        service:_on_ws_handshake(fd, addr or "10.0.0.5:54321", headers or {}, url or cfg.gate.ws.path)
+        return session
+    end
+
+    local function flush_forks()
+        while #state.deferred_forks > 0 do
+            local fn = table.remove(state.deferred_forks, 1)
+            fn()
+        end
+    end
+
+    return {
+        cfg = cfg,
+        state = state,
+        scope = scope,
+        service = service,
+        pre_init_attached = pre_init_attached,
+        connect_client = connect_client,
+        flush_forks = flush_forks,
+    }
+end
+
+describe("gate node", function()
+    it("加载 common 与 schema 校验，gate 无需 auth.secret 且校验 cluster.peers 覆盖拓扑", function()
+        local scope = Scope.new({
+            skynet = {
+                getenv = function(key)
+                    local values = {
+                        thread = "4",
+                        base_root = "../skynet_base/",
+                        skynet_root = "../skynet_base/3rd/skynet/",
+                        proto_root = "../../proto/",
+                        data_root = "../../data/",
+                    }
+                    return values[key]
+                end,
+            },
+            ["etc.cfg.common"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local common = require("etc.cfg.common")
+        local built = game_config.build(common, { runtime = { env = "prod" } }, schema)
+        assert.are.equal("gate", built.node.name)
+        assert.are.equal(19201, built.admin.port)
+        assert.is_false(built.auth.required)
+        assert.is_false(built.gate.ws.trust_proxy)
+        assert.are.equal(4096, built.gate.ws.max_connections)
+        assert.are.equal(65536, built.gate.ws.max_frame_bytes)
+        assert.are.equal(5, built.gate.liveness.ping_interval_sec)
+        assert.are.equal(3, built.gate.liveness.fail_threshold)
+
+        local overridden = game_config.build(common, nil, schema, {
+            admin = { port = 19991 },
+            gate = { ws = { port = 19200, path = "/game", trust_proxy = true } },
             cluster = { peers = { game = "10.0.0.2:19002" } },
         })
-        assert.are.equal(19200, built.gate.ws.port)
-        assert.are.equal("/game", built.gate.ws.path)
-        assert.are.equal("10.0.0.2:19002", built.cluster.peers.game)
+        assert.are.equal(19991, overridden.admin.port)
+        assert.are.equal(19200, overridden.gate.ws.port)
+        assert.are.equal("/game", overridden.gate.ws.path)
+        assert.is_true(overridden.gate.ws.trust_proxy)
+        assert.are.equal("10.0.0.2:19002", overridden.cluster.peers.game)
+
+        local env_map = {
+            GATE_ADMIN_PORT = "19301",
+            GATE_WS_HOST = "0.0.0.0",
+            GATE_WS_PORT = "19110",
+            GATE_WS_PATH = "/ws2",
+            GATE_WS_TRUST_PROXY = "true",
+            GATE_WS_MAX_CONNECTIONS = "1024",
+            GATE_WS_MAX_FRAME_BYTES = "32768",
+            GATE_LIVENESS_PING_INTERVAL_SEC = "3",
+            GATE_LIVENESS_FAIL_THRESHOLD = "2",
+        }
+        local fake_loader = {
+            env = function(key)
+                return env_map[key]
+            end,
+            env_number = function(key)
+                local raw = env_map[key]
+                return raw and (tonumber(raw) or raw) or nil
+            end,
+            cluster_peer = function()
+                return "10.0.0.9:19002"
+            end,
+        }
+        local parsed_env = schema.env(fake_loader)
+        assert.are.equal(19301, parsed_env.admin.port)
+        assert.is_true(parsed_env.gate.ws.trust_proxy)
+        assert.are.equal(1024, parsed_env.gate.ws.max_connections)
+        assert.are.equal(32768, parsed_env.gate.ws.max_frame_bytes)
+        assert.are.equal(3, parsed_env.gate.liveness.ping_interval_sec)
+        assert.are.equal(2, parsed_env.gate.liveness.fail_threshold)
+        assert.are.equal("10.0.0.9:19002", parsed_env.cluster.peers.game)
 
         assert.error_matches(function()
             game_config.build(common, { gate = { ws = { path = "ws" } } }, schema)
         end, "gate.ws.path")
+
+        assert.error_matches(function()
+            game_config.build(common, { gate = { ws = { max_frame_bytes = 300000 } } }, schema)
+        end, "gate.ws.max_frame_bytes")
+
+        assert.error_matches(function()
+            game_config.build(common, {
+                topology = { game_nodes = { "game", "game_2" }, agents_per_game = 2 },
+            }, schema)
+        end, "cluster.peers")
     end)
 
-    it("正确转发 Envelope 到 game 节点，并在 RPC 失败时触发 reconnect 返回错误包", function()
-        assert.is_true(protobuf.load("../../proto"))
-        local rpc_mode = "ok"
-        local reconnected = nil
-        local scope = Scope.new({
-            skynet = { fork = function(fn) fn() end },
-            ["skynet.socket"] = {},
-            ["http.websocket"] = {},
-            ["skynet.cluster"] = {
-                proxy = function(node_name, service_name)
-                    assert.are.equal("game", node_name)
-                    assert.are.equal("@game", service_name)
-                    return 77
-                end,
+    it("仅在 init() 内执行 attach、生成 CSPRNG boot_id、注册 cluster gate 并启动定时器", function()
+        local h = setup_gate()
+        finally(function()
+            h.scope:restore()
+        end)
+
+        assert.is_false(h.pre_init_attached.protobuf)
+        assert.is_false(h.pre_init_attached.protocol)
+        assert.is_false(h.pre_init_attached.game_error)
+
+        assert.is_true(h.state.protobuf_attached)
+        assert.is_true(protocol._state.attached)
+        assert.is_true(game_error._state.attached)
+        assert.are.equal("gate", h.state.cluster_registered)
+        assert.are.equal(32, #h.service.boot_id)
+        assert.is_not_nil(h.service.boot_id:match("^[0-9a-f]+$"))
+        assert.are.equal(2, #h.state.timers)
+        assert.are.equal(1, h.state.timers[1].interval)
+        assert.are.equal("_on_timeout_scan", h.state.timers[1].method)
+        assert.are.equal(5, h.state.timers[2].interval)
+        assert.are.equal("_on_liveness_tick", h.state.timers[2].method)
+    end)
+
+    it("按 trust_proxy 决定是否采信 X-Real-IP / X-Forwarded-For", function()
+        local active_scope
+        finally(function()
+            if active_scope then
+                active_scope:restore()
+            end
+        end)
+
+        local h_no_proxy = setup_gate({ config = { gate = { ws = { trust_proxy = false } } } })
+        active_scope = h_no_proxy.scope
+
+        local s1 = h_no_proxy.connect_client(10, "10.0.0.5:43210", {
+            ["x-real-ip"] = "203.0.113.8",
+            ["x-forwarded-for"] = "198.51.100.7, 10.0.0.1",
+        })
+        assert.are.equal("10.0.0.5", s1.ip)
+        h_no_proxy.scope:restore()
+        active_scope = nil
+
+        local h_proxy = setup_gate({ config = { gate = { ws = { trust_proxy = true } } } })
+        active_scope = h_proxy.scope
+
+        local s2 = h_proxy.connect_client(11, "10.0.0.5:43211", {
+            ["x-real-ip"] = "203.0.113.8",
+            ["x-forwarded-for"] = "198.51.100.7, 10.0.0.1",
+        })
+        assert.are.equal("203.0.113.8", s2.ip)
+
+        local s3 = h_proxy.connect_client(12, "10.0.0.5:43212", {
+            ["x-forwarded-for"] = "198.51.100.7, 10.0.0.1",
+        })
+        assert.are.equal("198.51.100.7", s3.ip)
+
+        local s4 = h_proxy.connect_client(13, "[::1]:55555", {})
+        assert.are.equal("::1", s4.ip)
+    end)
+
+    it("拒绝超长帧 413、未登录业务包 401、限流 429 并支持本地 PingReq", function()
+        local h = setup_gate({
+            config = {
+                gate = {
+                    ws = {
+                        max_frame_bytes = 64,
+                        rate_capacity = 2,
+                        rate_per_sec = 0,
+                        max_violations = 2,
+                    },
+                },
             },
-            rpc = {
-                call = function(proxy, method, cmd, payload)
-                    assert.are.equal(77, proxy)
-                    assert.are.equal("handle", method)
-                    if rpc_mode == "ok" then
-                        local req = codec.decode_message(cmd, payload)
-                        return base_error.succ, "PingRes",
-                            codec.encode_message("PingRes", { client_time = req.client_time, server_time = 999 })
-                    elseif rpc_mode == "reject" then
-                        return base_error.succ, nil, nil, 404, "unknown command"
+            wall_time = 1700000123.456,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        local s1 = h.connect_client(20)
+
+        -- 未登录发送 EchoReq -> 401 且回显 seq
+        local echo_frame = protocol.encode_request("EchoReq", { message = "hi" }, 7)
+        h.service:_on_message(s1.fd, echo_frame, "binary")
+        local frame1 = protocol.decode_frame(h.state.sent_frames[1].frame)
+        assert.are.equal(game_error.UNAUTHORIZED, frame1.code)
+        assert.are.equal(7, frame1.seq)
+        assert.are.equal(0, #h.state.rpc_sends)
+
+        -- 未登录允许 PingReq 本地应答
+        local ping_frame = protocol.encode_request("PingReq", { client_time = 12345 }, 8)
+        h.service:_on_message(s1.fd, ping_frame, "binary")
+        local frame2 = protocol.decode_frame(h.state.sent_frames[2].frame)
+        assert.are.equal(0, frame2.code)
+        assert.are.equal(8, frame2.seq)
+        assert.are.equal(0, frame2.sid)
+        assert.are.equal("PingRes", protocol.name_of(frame2.id))
+        local ping_res = protocol.decode_payload("PingRes", frame2.payload)
+        assert.are.equal(12345, ping_res.client_time)
+        assert.are.equal(1700000123456, ping_res.server_time)
+
+        -- 令牌桶耗尽后连 PingReq 也返回 429
+        h.service:_on_message(s1.fd, protocol.encode_request("PingReq", { client_time = 99 }, 9), "binary")
+        local frame3 = protocol.decode_frame(h.state.sent_frames[3].frame)
+        assert.are.equal(game_error.RATE_LIMITED, frame3.code)
+        assert.are.equal(9, frame3.seq)
+        assert.is_false(s1.closed)
+
+        -- 超长帧在解码前直接返回 413 (seq=0) 并累计违规，达到阈值后踢出
+        local s2 = h.connect_client(21)
+        local oversized = string.rep("x", 65)
+        h.service:_on_message(s2.fd, oversized, "binary")
+        local frame4 = protocol.decode_frame(h.state.sent_frames[4].frame)
+        assert.are.equal(game_error.PAYLOAD_TOO_LARGE, frame4.code)
+        assert.are.equal(0, frame4.seq)
+        assert.are.equal(1, s2.violations)
+        assert.is_false(s2.closed)
+
+        -- 第二次违规（非 binary 帧）触发 KICK_PROTOCOL_ERROR
+        h.service:_on_message(s2.fd, "text payload", "text")
+        local frame5 = protocol.decode_frame(h.state.sent_frames[5].frame)
+        assert.are.equal(game_error.BAD_REQUEST, frame5.code)
+        local kick_frame = protocol.decode_frame(h.state.sent_frames[6].frame)
+        assert.are.equal("KickPush", protocol.name_of(kick_frame.id))
+        local kick = protocol.decode_payload("KickPush", kick_frame.payload)
+        assert.are.equal(game_error.KICK_PROTOCOL_ERROR, kick.reason)
+        assert.is_true(kick.fatal)
+        assert.is_true(s2.closed)
+        assert.is_nil(h.service.sessions_by_fd[21])
+
+        -- 短于 16 字节的二进制帧与上行非零 code 帧均返回 BAD_REQUEST 并累计违规直至踢出
+        local s3 = h.connect_client(22)
+        h.service:_on_message(s3.fd, "short", "binary")
+        local frame7 = protocol.decode_frame(h.state.sent_frames[7].frame)
+        assert.are.equal(game_error.BAD_REQUEST, frame7.code)
+        assert.are.equal(0, frame7.seq)
+        assert.are.equal("frame_too_short", frame7.error)
+        assert.are.equal(1, s3.violations)
+        assert.is_false(s3.closed)
+
+        local bad_code_frame = protocol.encode_frame({
+            id = protocol.id_of("PingReq"),
+            seq = 12,
+            sid = 0,
+            code = game_error.BAD_REQUEST,
+            error = "unexpected client code",
+        })
+        h.service:_on_message(s3.fd, bad_code_frame, "binary")
+        local frame8 = protocol.decode_frame(h.state.sent_frames[8].frame)
+        assert.are.equal(game_error.BAD_REQUEST, frame8.code)
+        assert.are.equal(12, frame8.seq)
+        assert.are.equal("invalid request code", frame8.error)
+        assert.is_true(s3.closed)
+        assert.is_nil(h.service.sessions_by_fd[22])
+    end)
+
+    it("authing 期间放行 deliver、校验 gate_boot、拦截并发请求，成功后转发业务包", function()
+        local h
+        h = setup_gate({
+            rpc_call_handler = function(target, method, req)
+                assert.are.equal("game", target.node)
+                assert.are.equal("@login", target.service)
+                assert.are.equal("login", method)
+
+                -- authing 期间收到并发业务请求 -> 立即返回 BUSY
+                local concurrent = protocol.encode_request("EchoReq", { message = "early" }, 2)
+                h.service:_on_message(30, concurrent, "binary")
+
+                -- 错误 gate_boot 的 deliver 必须被静默丢弃
+                local login_res = protocol.encode_response("LoginRes", {
+                    player_id = "100001",
+                    resume_token = "rtok",
+                    server_version = "0.1.0",
+                    server_time = 1000,
+                    maintain_at = 0,
+                }, req.seq, 0)
+                assert.is_false(h.service:deliver({}, "wrong-boot", {
+                    { session_id = req.session_id, frame = login_res },
+                }))
+
+                -- 正确 gate_boot 在 authing 窗口投递 LoginRes 必须成功下发
+                assert.is_true(h.service:deliver({}, h.service.boot_id, {
+                    { session_id = req.session_id, frame = login_res },
+                }))
+
+                return base_error.succ, {
+                    ok = true,
+                    player_id = "100001",
+                    game_node = "game",
+                    agent_service = "agent_1",
+                }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        local session = h.connect_client(30, "10.0.0.9:12345")
+        local login_frame = protocol.encode_request("LoginReq", {
+            token = "alice:999999:sig",
+            client_version = "1.0.0",
+        }, 1)
+        h.service:_on_message(session.fd, login_frame, "binary")
+
+        -- 并发 EchoReq 收到 BUSY，随后 authing 期间下发的 LoginRes 完整送达
+        assert.are.equal(2, #h.state.sent_frames)
+        local busy_frame = protocol.decode_frame(h.state.sent_frames[1].frame)
+        assert.are.equal(game_error.BUSY, busy_frame.code)
+        assert.are.equal(2, busy_frame.seq)
+
+        local res_frame = protocol.decode_frame(h.state.sent_frames[2].frame)
+        assert.are.equal("LoginRes", protocol.name_of(res_frame.id))
+        assert.are.equal(1, res_frame.seq)
+        assert.are.equal("online", session.state)
+        assert.are.equal("100001", session.player_id)
+        assert.are.equal("agent_1", session.agent_service)
+
+        -- 在线后转发业务请求给 @agent_1:client（精确核对 8 参数契约）
+        local echo_payload = protocol.encode_payload("EchoReq", { message = "hello" })
+        local echo_frame = protocol.encode_request("EchoReq", { message = "hello" }, 3)
+        h.service:_on_message(session.fd, echo_frame, "binary")
+        assert.are.equal(1, #h.state.rpc_sends)
+        local send_rec = h.state.rpc_sends[1]
+        assert.are.equal("game", send_rec.target.node)
+        assert.are.equal("@agent_1", send_rec.target.service)
+        assert.are.equal("client", send_rec.method)
+        assert.are.equal("100001", send_rec.args[1])
+        assert.are.equal("gate", send_rec.args[2])
+        assert.are.equal("gate", send_rec.args[3])
+        assert.are.equal(h.service.boot_id, send_rec.args[4])
+        assert.are.equal(session.session_id, send_rec.args[5])
+        assert.are.equal(protocol.id_of("EchoReq"), send_rec.args[6])
+        assert.are.equal(3, send_rec.args[7])
+        assert.are.equal(echo_payload, send_rec.args[8])
+    end)
+
+    it("登录失败回退到 connected 允许重试；鉴权途中掉线时发送补偿 disconnect", function()
+        local mode = "reject"
+        local h
+        h = setup_gate({
+            rpc_call_handler = function(_, _, req)
+                if mode == "reject" then
+                    return base_error.succ, {
+                        ok = false,
+                        code = game_error.UNAUTHORIZED,
+                        error = "bad token",
+                    }
+                end
+                -- 模拟客户端在 rpc.call(@login) 期间掉线
+                h.service:_cleanup_session(40, h.service.sessions_by_id[req.session_id], true)
+                return base_error.succ, {
+                    ok = true,
+                    player_id = "100002",
+                    game_node = "game",
+                    agent_service = "agent_2",
+                }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        local session = h.connect_client(40)
+        h.service:_on_message(40, protocol.encode_request("LoginReq", { token = "bad" }, 1), "binary")
+        assert.are.equal("connected", session.state)
+        local err_frame = protocol.decode_frame(h.state.sent_frames[1].frame)
+        assert.are.equal(game_error.UNAUTHORIZED, err_frame.code)
+        assert.are.equal(1, err_frame.seq)
+        assert.are.equal(0, #h.state.rpc_sends)
+
+        -- 重试登录但在途中掉线：必须发送补偿 disconnect
+        mode = "mid_disconnect"
+        h.service:_on_message(40, protocol.encode_request("LoginReq", { token = "ok" }, 2), "binary")
+        assert.is_true(session.closed)
+        assert.are.equal(0, h.service.active_count)
+        assert.are.equal(1, #h.state.rpc_sends)
+        local comp = h.state.rpc_sends[1]
+        assert.are.equal("game", comp.target.node)
+        assert.are.equal("@agent_2", comp.target.service)
+        assert.are.equal("disconnect", comp.method)
+        assert.are.equal("100002", comp.args[1])
+        assert.are.equal("gate", comp.args[2])
+        assert.are.equal("gate", comp.args[3])
+        assert.are.equal(h.service.boot_id, comp.args[4])
+        assert.are.equal(session.session_id, comp.args[5])
+    end)
+
+    it("ReconnectReq 通过 game.route.locate 路由到目标 game 节点", function()
+        local h = setup_gate({
+            config = {
+                topology = { game_nodes = { "game_1", "game_2" }, agents_per_game = 2 },
+                cluster = {
+                    peers = {
+                        game = "127.0.0.1:19002",
+                        game_1 = "127.0.0.1:19012",
+                        game_2 = "127.0.0.1:19022",
+                    },
+                },
+            },
+            rpc_call_handler = function(target, method, req)
+                return base_error.succ, {
+                    ok = true,
+                    player_id = req.player_id,
+                    game_node = target.node,
+                    agent_service = "agent_1",
+                }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        local expected_node = route.locate("100099", h.cfg.topology)
+        local session = h.connect_client(50)
+        local frame = protocol.encode_request("ReconnectReq", {
+            player_id = "100099",
+            resume_token = "resume-xyz",
+            last_sid = 42,
+        }, 5)
+        h.service:_on_message(50, frame, "binary")
+
+        assert.are.equal(1, #h.state.rpc_calls)
+        local call = h.state.rpc_calls[1]
+        assert.are.equal(expected_node, call.target.node)
+        assert.are.equal("@login", call.target.service)
+        assert.are.equal("reconnect", call.method)
+        assert.are.equal("100099", call.args[1].player_id)
+        assert.are.equal("resume-xyz", call.args[1].resume_token)
+        assert.are.equal(42, call.args[1].last_sid)
+        assert.are.equal("online", session.state)
+        assert.are.equal(expected_node, session.game_node)
+    end)
+
+    it("远端 kick 校验 gate_boot 且异步关闭连接；1s 扫描处理登录/空闲超时与慢消费者告警", function()
+        local h = setup_gate({
+            defer_forks = true,
+            config = {
+                gate = {
+                    ws = {
+                        login_timeout_sec = 10,
+                        idle_timeout_sec = 30,
+                    },
+                },
+            },
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        -- s1: 远端 kick 测试（不阻塞调用 websocket.close）
+        local s1 = h.connect_client(60)
+        s1:begin_auth(100)
+        s1:bind_online("100010", "game", "agent_1", 100)
+
+        local kick_frame = protocol.encode_push("KickPush", {
+            reason = game_error.KICK_DUPLICATE_LOGIN,
+            fatal = true,
+            message = "duplicate",
+        }, 0)
+        assert.is_false(h.service:kick({}, "stale-boot", s1.session_id, kick_frame, "KICK_DUPLICATE_LOGIN"))
+        assert.is_false(s1.closed)
+
+        assert.is_true(h.service:kick({}, h.service.boot_id, s1.session_id, kick_frame, "KICK_DUPLICATE_LOGIN"))
+        assert.is_true(s1.closed)
+        assert.are.equal(0, #h.state.ws_closes)
+        assert.are.equal(1, #h.state.deferred_forks)
+        assert.are.equal(0, #h.state.rpc_sends)
+        h.flush_forks()
+        assert.are.equal(1, #h.state.ws_closes)
+
+        -- s2: 登录超时；s3: 在线空闲超时
+        local s2 = h.connect_client(61)
+        local s3 = h.connect_client(62)
+        s3:begin_auth(100)
+        s3:bind_online("100011", "game", "agent_2", 100)
+
+        h.state.now = 110
+        h.service:_on_timeout_scan()
+        assert.is_true(s2.closed)
+        assert.is_false(s3.closed)
+        assert.are.equal(1, #h.state.ws_closes) -- 扫描期间绝不同步调 websocket.close
+        h.flush_forks()
+        assert.are.equal(2, #h.state.ws_closes)
+
+        h.state.now = 131
+        h.service:_on_timeout_scan()
+        assert.is_true(s3.closed)
+        assert.are.equal(1, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[1].method)
+        assert.are.equal("100011", h.state.rpc_sends[1].args[1])
+        h.flush_forks()
+
+        -- s4: 通过 websocket handle.warning 触发慢消费者（按 Skynet ws_obj 结构传参）
+        local s4_captured
+        h.state.ws_accept_handler = function(fd, handle)
+            handle.connect(fd)
+            handle.handshake(fd, {}, "/ws")
+            s4_captured = h.service.sessions_by_fd[fd]
+            s4_captured:begin_auth(131)
+            s4_captured:bind_online("100012", "game", "agent_1", 131)
+            handle.warning({ id = fd }, 2048)
+            return true
+        end
+        h.service:_on_tcp_accept(63, "10.0.0.6:33333")
+        h.flush_forks()
+        assert.is_true(s4_captured.closed)
+        assert.are.equal(63, h.state.socket_shutdowns[1])
+        assert.are.equal(2, #h.state.rpc_sends)
+        assert.are.equal(1, h.service.kicks_total.KICK_SLOW_CONSUMER)
+    end)
+
+    it("探活连续失败触发 reconnect/invalidate 与踢人，game_boot 变更踢出对应节点玩家", function()
+        local ping_mode = "fail"
+        local remote_boot = "boot-v1"
+        local topo_match = true
+        local h
+        h = setup_gate({
+            config = {
+                gate = { liveness = { ping_interval_sec = 5, fail_threshold = 3 } },
+            },
+            rpc_call_handler = function(target, method, gate_node, gate_service, gate_boot, topo_hash)
+                if method == "ping" then
+                    assert.are.equal("game", target.node)
+                    assert.are.equal("@login", target.service)
+                    assert.are.equal("gate", gate_node)
+                    assert.are.equal("gate", gate_service)
+                    assert.are.equal(h.service.boot_id, gate_boot)
+                    assert.are.equal(route.topology_hash(h.cfg.topology), topo_hash)
+                    if ping_mode == "fail" then
+                        return base_error.timeout
                     end
-                    return base_error.call_fail
-                end,
-            },
-            ["network.nodes"] = {
-                reconnect = function(name)
-                    reconnected = name
-                    return true
-                end,
-            },
-            log = { info = function() end, failure = function() end },
-            ws_gate = false,
+                    return base_error.succ, {
+                        game_node = "game",
+                        game_boot = remote_boot,
+                        topology_hash = topo_match and topo_hash or "deadbeef",
+                        topology_match = topo_match,
+                        server_time = 1000,
+                    }
+                end
+                return base_error.succ, { ok = true }
+            end,
         })
-        finally(function() scope:restore() end)
+        finally(function()
+            h.scope:restore()
+        end)
 
-        local Gate = require("ws_gate")
-        local service = Gate:new()
-        local frame = codec.encode_envelope({
-            seq = 11,
-            cmd = "PingReq",
-            payload = codec.encode_message("PingReq", { client_time = 500 }),
+        local s1 = h.connect_client(70)
+        s1:begin_auth(100)
+        s1:bind_online("100020", "game", "agent_1", 100)
+
+        -- 失败 #1 与 #2：触发 reconnect + invalidate，但尚不踢出
+        h.service:_probe_game_node("game")
+        h.service:_probe_game_node("game")
+        assert.are.equal(2, #h.state.reconnects)
+        assert.are.equal(2, #h.state.invalidates)
+        assert.is_false(s1.closed)
+        assert.is_true(h.service.game_liveness.game.healthy)
+
+        -- 失败 #3：标记不健康并踢出该 game 节点所有会话
+        h.service:_probe_game_node("game")
+        assert.is_false(h.service.game_liveness.game.healthy)
+        assert.is_true(s1.closed)
+        assert.are.equal(0, #h.state.rpc_sends)
+        local kick1 = protocol.decode_payload("KickPush", protocol.decode_frame(h.state.sent_frames[1].frame).payload)
+        assert.are.equal(game_error.KICK_SERVER_RESTARTED, kick1.reason)
+        assert.is_false(kick1.fatal)
+
+        -- 不健康期间新登录返回 503
+        local s2 = h.connect_client(71)
+        h.service:_on_message(71, protocol.encode_request("LoginReq", { token = "x" }, 1), "binary")
+        local busy_frame = protocol.decode_frame(h.state.sent_frames[2].frame)
+        assert.are.equal(game_error.SERVER_BUSY, busy_frame.code)
+
+        -- 恢复后记录 boot-v1，并在 topology_match=false 时记录告警；boot 变为 boot-v2 时踢出在线会话
+        ping_mode = "ok"
+        topo_match = false
+        h.service:_probe_game_node("game")
+        assert.is_true(h.service.game_liveness.game.healthy)
+        assert.is_true(#h.state.warnings > 0)
+
+        s2:begin_auth(105)
+        s2:bind_online("100021", "game", "agent_1", 105)
+        remote_boot = "boot-v2"
+        topo_match = true
+        h.service:_probe_game_node("game")
+        assert.is_true(s2.closed)
+        assert.are.equal(2, h.service.kicks_total.KICK_SERVER_RESTARTED)
+    end)
+
+    it("websocket.accept 异常退出无条件清理会话并通知 agent；关服与指标符合契约", function()
+        local accept_mode = "oversized"
+        local h
+        h = setup_gate({
+            defer_forks = true,
+            config = {
+                gate = { ws = { max_connections = 2 } },
+            },
+            ws_accept_handler = function(fd, handle)
+                handle.connect(fd)
+                if accept_mode == "bad_path" then
+                    local ok, err = pcall(handle.handshake, fd, {}, "/wrong")
+                    assert.is_false(ok)
+                    return false, err
+                end
+                handle.handshake(fd, {}, "/ws")
+                local s = h.service.sessions_by_fd[fd]
+                s:begin_auth(100)
+                s:bind_online("100030", "game", "agent_1", 100)
+                if accept_mode == "lua_error" then
+                    error("unexpected accept crash")
+                end
+                -- 模拟超过 256KiB 帧错误：Skynet websocket.accept 直接返回 false, err 且不调用 handle.close/error
+                return false, "payload_len is too large"
+            end,
         })
+        finally(function()
+            h.scope:restore()
+        end)
 
-        local reply_env = codec.decode_envelope(service:_dispatch_frame(frame))
-        assert.are.equal(11, reply_env.seq)
-        assert.are.equal(0, reply_env.code)
-        assert.are.equal("PingRes", reply_env.cmd)
-        assert.are.equal(999, codec.decode_message("PingRes", reply_env.payload).server_time)
+        -- 场景 1：>256KiB 帧错误返回 false, err 时无条件清理并通知 agent
+        h.service:_on_tcp_accept(80, "10.0.0.8:22222")
+        h.flush_forks()
 
-        rpc_mode = "reject"
-        local reject_env = codec.decode_envelope(service:_dispatch_frame(frame))
-        assert.are.equal(404, reject_env.code)
-        assert.are.equal("unknown command", reject_env.error)
+        assert.is_nil(h.service.sessions_by_fd[80])
+        assert.are.equal(0, h.service.active_count)
+        assert.are.equal(1, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[1].method)
+        assert.are.equal("100030", h.state.rpc_sends[1].args[1])
 
-        rpc_mode = "fail"
-        local fail_env = codec.decode_envelope(service:_dispatch_frame(frame))
-        assert.are.equal(503, fail_env.code)
-        assert.are.equal("game", reconnected)
-        assert.is_nil(service.game_proxy)
+        -- 场景 2：非法握手路径被拒绝时无条件清理会话
+        accept_mode = "bad_path"
+        h.service:_on_tcp_accept(81, "10.0.0.8:22223")
+        h.flush_forks()
+        assert.is_nil(h.service.sessions_by_fd[81])
+        assert.are.equal(0, h.service.active_count)
+
+        -- 场景 3：accept 内部抛出未捕获 Lua 错误时仍无条件清理并通知 agent
+        accept_mode = "lua_error"
+        h.service:_on_tcp_accept(82, "10.0.0.8:22224")
+        h.flush_forks()
+        assert.is_nil(h.service.sessions_by_fd[82])
+        assert.are.equal(0, h.service.active_count)
+        assert.are.equal(2, #h.state.rpc_sends)
+
+        -- 场景 4：超出 max_connections 直接通过 socket.close_fd 拒绝未 start 的连接
+        local s_active = h.connect_client(83)
+        s_active:begin_auth(101)
+        s_active:bind_online("100031", "game", "agent_2", 101)
+        local s_second = h.connect_client(84)
+        h.service:_on_tcp_accept(85, "10.0.0.8:22225")
+        assert.are.equal(85, h.state.socket_close_fds[1])
+        assert.is_nil(h.service.sessions_by_fd[85])
+
+        -- 指标导出与非阻塞关服
+        local families = h.service:metrics(".ws_gate")
+        local by_name = {}
+        for _, f in ipairs(families) do
+            by_name[f.name] = f
+        end
+        assert.are.equal(2, by_name.gate_connections_active.samples[1].value)
+        assert.is_not_nil(by_name.gate_frames_in_total)
+        assert.is_not_nil(by_name.gate_frames_out_total)
+        assert.is_not_nil(by_name.gate_kicks_total)
+
+        assert.is_true(h.service:close())
+        assert.is_true(h.state.timer_closed)
+        assert.are.equal(1, h.state.socket_closes[1])
+        assert.is_true(s_active.closed)
+        assert.is_true(s_second.closed)
+        assert.are.equal(0, #h.state.ws_closes) -- 关服绝不同步阻塞在 websocket.close
+        assert.are.equal(2, h.service.kicks_total.KICK_GATE_SHUTDOWN)
+        local shut_kick = protocol.decode_payload(
+            "KickPush",
+            protocol.decode_frame(h.state.sent_frames[#h.state.sent_frames].frame).payload
+        )
+        assert.are.equal(game_error.KICK_GATE_SHUTDOWN, shut_kick.reason)
+        assert.is_false(shut_kick.fatal)
+        h.flush_forks()
+        assert.are.equal(2, #h.state.ws_closes)
     end)
 end)

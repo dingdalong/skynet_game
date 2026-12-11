@@ -1,0 +1,177 @@
+local class = require("class")
+local PlayerModule = require("player.module")
+local game_error = require("game.error")
+local datatable = require("game.datatable")
+local player_call = require("game.player_call")
+
+local DEMO_ITEM_ID = 1001
+local MAX_MESSAGE_BYTES = 1024
+
+---示例玩法模块：展示客户端请求、配表读取、脏标记持久化、跨玩家通信、GM、跨天与收件箱的标准写法。
+---@class game.DemoModule: game.PlayerModule
+---@field new fun(self: game.DemoModule, player: game.Player, name?: string): game.DemoModule
+---@field echo_count integer 累计回声次数
+---@field daily_echo_count integer 当日回声次数（跨天重置）
+---@field last_message string 最近一次回声内容
+---@field inbox_count integer 已处理的延迟投递收件箱次数
+---@field last_new_day integer 最近一次触发跨天的逻辑日索引
+local DemoModule = setmetatable(class(), { __index = PlayerModule })
+
+DemoModule.name = "demo"
+
+DemoModule.requests = {
+    EchoReq = "on_echo",
+    NoticeReq = "on_notice",
+}
+
+DemoModule.commands = {
+    deliver_notice = "on_deliver_notice",
+}
+
+DemoModule.gm = {
+    set_count = "gm_set_count",
+}
+
+---@param player game.Player
+---@param name string?
+function DemoModule:ctor(player, name)
+    PlayerModule.ctor(self, player, name or DemoModule.name)
+    self.echo_count = 0
+    self.daily_echo_count = 0
+    self.last_message = ""
+    self.inbox_count = 0
+    self.last_new_day = 0
+end
+
+---@param data table?
+function DemoModule:load(data)
+    if type(data) ~= "table" then
+        return
+    end
+    self.echo_count = data.echo_count or 0
+    self.daily_echo_count = data.daily_echo_count or 0
+    self.last_message = data.last_message or ""
+    self.inbox_count = data.inbox_count or 0
+    self.last_new_day = data.last_new_day or 0
+end
+
+---@return table
+function DemoModule:dump()
+    return {
+        echo_count = self.echo_count,
+        daily_echo_count = self.daily_echo_count,
+        last_message = self.last_message,
+        inbox_count = self.inbox_count,
+        last_new_day = self.last_new_day,
+    }
+end
+
+---@param req { message: string? }
+---@return table? res
+---@return integer? err_code
+---@return string? err_msg
+function DemoModule:on_echo(req)
+    local message = req and req.message or ""
+    if type(message) ~= "string" or message == "" or #message > MAX_MESSAGE_BYTES then
+        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 bytes"
+    end
+
+    local demo_table = datatable.get("demo")
+    local item = demo_table and demo_table[DEMO_ITEM_ID]
+    local item_name = item and item.name or ""
+
+    self.echo_count = self.echo_count + 1
+    self.daily_echo_count = self.daily_echo_count + 1
+    self.last_message = message
+    self:mark_dirty()
+
+    return {
+        message = message,
+        count = self.echo_count,
+        player_id = self.player.player_id,
+        demo_item_name = item_name,
+    }
+end
+
+---@param req { target_player_id: string?, message: string? }
+---@return table? res
+---@return integer? err_code
+---@return string? err_msg
+function DemoModule:on_notice(req)
+    local target_player_id = req and req.target_player_id or ""
+    local message = req and req.message or ""
+    if type(target_player_id) ~= "string" or target_player_id == "" then
+        return nil, game_error.BAD_REQUEST, "target_player_id required"
+    end
+    if type(message) ~= "string" or message == "" or #message > MAX_MESSAGE_BYTES then
+        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 bytes"
+    end
+
+    -- 跨玩家发送必须使用非阻塞 send，避免双人互相调用形成死锁。
+    player_call.send(target_player_id, "demo", "deliver_notice", {
+        from = self.player.player_id,
+        message = message,
+    })
+    return {
+        delivered = true,
+    }
+end
+
+---@param args { from: string?, message: string? }
+---@return { delivered: boolean }
+function DemoModule:on_deliver_notice(args)
+    self:send("NoticePush", {
+        from_player_id = (args and args.from) or "",
+        message = (args and args.message) or "",
+    })
+    return { delivered = true }
+end
+
+---@param args { count: number|string|nil }
+---@return table? res
+---@return integer? err_code
+---@return string? err_msg
+function DemoModule:gm_set_count(args)
+    local raw = args and args.count
+    local count = tonumber(raw)
+    if type(count) ~= "number" or count % 1 ~= 0 or count < 0 then
+        return nil, game_error.BAD_REQUEST, "count must be a non-negative integer"
+    end
+    self.echo_count = math.tointeger(count) or count
+    self:mark_dirty()
+    return { echo_count = self.echo_count }
+end
+
+---@param _prev_day integer
+---@param cur_day integer
+function DemoModule:on_new_day(_prev_day, cur_day)
+    self.daily_echo_count = 0
+    self.last_new_day = cur_day
+    self:mark_dirty()
+end
+
+---@param op { _id: string?, id: string?, kind: string?, payload: table? }
+---@return boolean
+function DemoModule:on_inbox(op)
+    local kind = op and op.kind
+    local payload = (op and type(op.payload) == "table") and op.payload or {}
+    if kind == "demo_grant" then
+        local delta = tonumber(payload.count) or 1
+        self.echo_count = self.echo_count + math.floor(delta)
+        self.inbox_count = self.inbox_count + 1
+        self:mark_dirty()
+        return true
+    end
+    if kind == "demo_notice" then
+        self.inbox_count = self.inbox_count + 1
+        self:mark_dirty()
+        self:send("NoticePush", {
+            from_player_id = payload.from or "system",
+            message = payload.message or "",
+        })
+        return true
+    end
+    return false
+end
+
+return DemoModule

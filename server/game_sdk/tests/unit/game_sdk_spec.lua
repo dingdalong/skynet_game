@@ -1,6 +1,4 @@
 local game_config = require("game.config")
-local codec = require("game.codec")
-local protobuf = require("helper.protobuf")
 local Scope = require("testkit.modules")
 
 describe("game_sdk", function()
@@ -16,71 +14,225 @@ describe("game_sdk", function()
         assert.are.equal(1001, demo[1001].id)
     end)
 
-    it("game.config 继承底座校验器、默认使用 skynet_game 库并支持 cluster.auth=none", function()
+    it("game.config 提供完整游戏默认段与生产安全校验", function()
+        local scope = Scope.new({
+            skynet = {
+                getenv = function(key)
+                    local env_map = {
+                        thread = "2",
+                        base_root = "../skynet_base/",
+                        skynet_root = "../skynet_base/3rd/skynet/",
+                        layer_roots = "./;../game_sdk/;../skynet_base/",
+                        proto_root = "../../proto/",
+                        data_root = "../../data/",
+                    }
+                    return env_map[key]
+                end,
+            },
+        })
+        finally(function()
+            scope:restore()
+        end)
+
         local db = game_config.mongo_database()
         assert.are.equal("skynet_game", db.name)
         assert.are.equal(27017, db.port)
         assert.are.equal("database.game", db.service)
 
-        local built = game_config.build({
-            worker_thread = 2,
-            runtime = { control_dir = "/tmp" },
-            protocol = { schema_dir = "../../proto" },
+        local defaults = game_config.defaults()
+        assert.are.equal("dev", defaults.runtime.env)
+        assert.are.equal("node", defaults.node.name)
+        assert.are.equal("../../proto", defaults.protocol.schema_dir)
+        assert.are.equal("../../data", defaults.data.dir)
+        assert.are.same({ "game" }, defaults.topology.game_nodes)
+        assert.are.equal(2, defaults.topology.agents_per_game)
+        assert.are.equal(8 * 3600, defaults.calendar.tz_offset_sec)
+        assert.are.equal(0, defaults.calendar.reset_offset_sec)
+        assert.are.equal("hmac", defaults.auth.mode)
+        assert.is_false(defaults.gm.client_enabled)
+        assert.are.equal("127.0.0.1", defaults.admin.host)
+        assert.are.equal(500, defaults.admin.metrics_timeout_ticks)
+
+        -- gate 侧设置 auth.required = false 时无需 auth.secret
+        local gate_cfg = game_config.build(defaults, {
+            node = { name = "gate" },
             cluster = { auth = "none", bind_host = "127.0.0.1", port = 19001 },
-        }, {})
-        assert.are.equal("none", built.cluster.auth)
-        assert.are.equal("../../proto", built.protocol.schema_dir)
+            auth = { required = false },
+            admin = { port = 19201 },
+        })
+        assert.are.equal("gate", gate_cfg.node.name)
+        assert.are.equal(19201, gate_cfg.admin.port)
+
+        -- game 侧 hmac 模式且 auth.required ~= false 时缺少 auth.secret 必须失败
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                node = { name = "game" },
+                admin = { port = 19202 },
+            })
+        end, "auth.secret")
+
+        -- 补齐 auth.secret 后通过校验
+        local game_cfg = game_config.build(defaults, {
+            node = { name = "game" },
+            auth = { secret = "super-secret" },
+            admin = { port = 19202 },
+        })
+        assert.are.equal("super-secret", game_cfg.auth.secret)
+
+        -- prod 环境严格禁止 auth.mode = "dev" 与 gm.client_enabled = true
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                runtime = { env = "prod" },
+                auth = { mode = "dev" },
+                admin = { port = 19202 },
+            })
+        end, "auth.mode=dev")
 
         assert.error_matches(function()
-            game_config.build({
-                worker_thread = 2,
-                runtime = { control_dir = "/tmp" },
-                protocol = { schema_dir = "" },
-            }, {})
-        end, "protocol.schema_dir")
+            game_config.build(defaults, {
+                runtime = { env = "prod" },
+                auth = { secret = "prod-secret" },
+                gm = { client_enabled = true },
+                admin = { port = 19202 },
+            })
+        end, "gm.client_enabled")
+
+        -- topology 重复节点名、非法 env、缺少 admin.port 均被拒绝
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                topology = { game_nodes = { "game", "game" }, agents_per_game = 2 },
+                auth = { required = false },
+                admin = { port = 19201 },
+            })
+        end, "重复节点名")
+
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                runtime = { env = "qa" },
+                auth = { required = false },
+                admin = { port = 19201 },
+            })
+        end, "runtime.env")
+
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                auth = { required = false },
+                admin = { enabled = true, port = nil },
+            })
+        end, "admin.port")
     end)
 
-    it("game.codec 完成 Envelope 与 Ping/Echo 消息编解码并拒绝非法消息名", function()
-        assert.is_true(protobuf.load("../../proto"))
-        local req_bytes = codec.encode_envelope({
-            seq = 7,
-            cmd = "PingReq",
-            payload = codec.encode_message("PingReq", { client_time = 123456 }),
-        })
-        local envelope = codec.decode_envelope(req_bytes)
-        assert.are.equal(7, envelope.seq)
-        assert.are.equal("PingReq", envelope.cmd)
-        local req = codec.decode_message("PingReq", envelope.payload)
-        assert.are.equal(123456, req.client_time)
-
-        local res_bytes = codec.encode_response(7, "PingRes", { client_time = 123456, server_time = 123499 })
-        local res_env = codec.decode_envelope(res_bytes)
-        assert.are.equal(0, res_env.code)
-        assert.are.equal("PingRes", res_env.cmd)
-        local res = codec.decode_message("PingRes", res_env.payload)
-        assert.are.equal(123499, res.server_time)
-
-        local err_bytes = codec.encode_error(8, "EchoReq", 400, "bad request")
-        local err_env = codec.decode_envelope(err_bytes)
-        assert.are.equal(400, err_env.code)
-        assert.are.equal("bad request", err_env.error)
-
-        assert.error_matches(function() codec.encode_message("bad_name", {}) end, "无效的游戏协议消息名")
-    end)
-
-    it("database.game 继承 database.base 并声明 players 初始集合", function()
+    it("database.game 预建 4 个集合与有序索引，并在 dev 环境拦截未登记集合写入", function()
+        local commands_called = {}
+        local fake_db = {
+            runCommand = function(_, ...)
+                local args = table.pack(...)
+                commands_called[#commands_called + 1] = args
+                return { ok = 1, n = 1, nModified = 1, value = { _id = "ok" } }
+            end,
+        }
+        local fake_cfg = {
+            runtime = { env = "dev" },
+            database = {
+                host = "127.0.0.1",
+                port = 27017,
+                name = "skynet_game",
+                password = "secret",
+            },
+        }
         local scope = Scope.new({
-            ["skynet.db.mongo"] = {},
-            bson = {},
-            log = {},
+            ["skynet.db.mongo"] = {
+                client = function()
+                    return {
+                        getDB = function()
+                            return fake_db
+                        end,
+                        disconnect = function() end,
+                    }
+                end,
+            },
+            bson = {
+                null = "\0\10",
+                encode = function(doc)
+                    return { encoded = doc }
+                end,
+                encode_order = function(...)
+                    return { ordered = table.pack(...) }
+                end,
+            },
+            log = { info = function() end },
+            ["etc.cfg"] = fake_cfg,
             ["database.base"] = false,
             ["database.game"] = false,
         })
-        finally(function() scope:restore() end)
+        finally(function()
+            scope:restore()
+        end)
 
         local GameDB = require("database.game")
         assert.are.equal("players", GameDB.initial_collection)
-        assert.is_true(GameDB.commands.find_one)
-        assert.is_true(GameDB.commands.replace_one)
+        assert.is_true(GameDB.known_collections.players)
+        assert.is_true(GameDB.known_collections.accounts)
+        assert.is_true(GameDB.known_collections.counters)
+        assert.is_true(GameDB.known_collections.pending_ops)
+
+        local instance = GameDB:new()
+        instance:init()
+        assert.is_true(instance.enforce_known_collections)
+
+        -- 4 次 create + 3 次 createIndexes（players, accounts, pending_ops）
+        local created_collections = {}
+        local indexed_collections = {}
+        for _, call in ipairs(commands_called) do
+            if call[1] == "create" then
+                created_collections[call[2]] = true
+            elseif call[1] == "createIndexes" then
+                indexed_collections[call[2]] = call[4]
+            end
+        end
+        assert.is_true(created_collections.players)
+        assert.is_true(created_collections.accounts)
+        assert.is_true(created_collections.counters)
+        assert.is_true(created_collections.pending_ops)
+
+        assert.are.equal("player_id", indexed_collections.players[1].name)
+        assert.is_true(indexed_collections.players[1].unique)
+        assert.are.equal("account", indexed_collections.accounts[1].name)
+        assert.is_true(indexed_collections.accounts[1].unique)
+        assert.are.equal(2, #indexed_collections.pending_ops)
+        assert.are.equal("player_created", indexed_collections.pending_ops[1].name)
+        assert.are.same({ "player_id", 1, "created_at", 1, n = 4 }, indexed_collections.pending_ops[1].key.ordered)
+        assert.are.equal("expire_at_ttl", indexed_collections.pending_ops[2].name)
+        assert.are.equal(0, indexed_collections.pending_ops[2].expireAfterSeconds)
+
+        local ctx = { source = 0, session = 0 }
+        -- 允许写入已登记集合
+        assert.are.equal(1, instance:insert(ctx, "players", { player_id = "100001" }))
+        local doc = assert(instance:find_and_modify(ctx, "counters", {
+            query = { _id = "player_id" },
+            update = { ["$inc"] = { next_id = 100 } },
+            upsert = true,
+            new = true,
+        }))
+        assert.are.equal("ok", doc._id)
+
+        -- dev 环境禁止写入或 find_and_modify 未登记集合
+        assert.error_matches(function()
+            instance:insert(ctx, "unregistered_col", { a = 1 })
+        end, "未登记的数据库集合")
+
+        assert.error_matches(function()
+            instance:find_and_modify(ctx, "unregistered_col", {
+                query = { _id = "x" },
+                update = { ["$set"] = { v = 1 } },
+            })
+        end, "未登记的数据库集合")
+
+        -- prod 环境关闭集合写入拦截
+        fake_cfg.runtime.env = "prod"
+        local prod_instance = GameDB:new()
+        prod_instance:init()
+        assert.is_false(prod_instance.enforce_known_collections)
+        assert.are.equal(1, prod_instance:insert({}, "ad_hoc_col", { a = 1 }))
     end)
 end)

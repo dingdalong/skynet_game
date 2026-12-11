@@ -2,18 +2,89 @@ local class = require("class")
 local Base = require("database.base")
 
 ---@class game_sdk.Database: database.Base
+---@field new fun(self: game_sdk.Database): game_sdk.Database
+---@field enforce_known_collections boolean dev 环境下是否拒绝写入未登记集合
 local Database = setmetatable(class(), { __index = Base })
 
 Database.initial_collection = "players"
 
+Database.known_collections = {
+    players = true,
+    accounts = true,
+    counters = true,
+    pending_ops = true,
+}
+
+Database.collection_order = {
+    "players",
+    "accounts",
+    "counters",
+    "pending_ops",
+}
+
 Database.commands = setmetatable({}, { __index = Base.commands })
+
+function Database:ctor()
+    Base.ctor(self)
+    self.enforce_known_collections = false
+end
 
 function Database:init()
     Base.init(self)
-    local reply = self.db:runCommand("createIndexes", "players", "indexes", {
-        { key = { player_id = 1 }, name = "player_id", unique = true },
-    }, "writeConcern", { w = 1, j = true })
-    assert(reply.ok == 1 and not reply.writeConcernError, "无法创建玩家集合唯一索引")
+
+    local cfg = require("etc.cfg")
+    self.enforce_known_collections = type(cfg) == "table"
+        and type(cfg.runtime) == "table"
+        and cfg.runtime.env == "dev"
+
+    for index = 1, #self.collection_order do
+        local name = self.collection_order[index]
+        if name ~= self.initial_collection then
+            self:ensure_collection(self.db, name)
+        end
+    end
+
+    self:ensure_indexes("players", {
+        { key = { { "player_id", 1 } }, name = "player_id", unique = true },
+    })
+    self:ensure_indexes("accounts", {
+        { key = { { "account", 1 } }, name = "account", unique = true },
+    })
+    self:ensure_indexes("pending_ops", {
+        { key = { { "player_id", 1 }, { "created_at", 1 } }, name = "player_created" },
+        { key = { { "expire_at", 1 } },                      name = "expire_at_ttl", expireAfterSeconds = 0 },
+    })
+end
+
+---@param collection string
+function Database:_assert_writable_collection(collection)
+    if self.enforce_known_collections then
+        assert(
+            self.known_collections[collection] == true,
+            "dev 环境禁止写入未登记的数据库集合: " .. tostring(collection)
+        )
+    end
+end
+
+---@param command string
+---@param collection string
+---@param field string
+---@param entry table
+---@return integer
+---@return integer?
+function Database:write(command, collection, field, entry)
+    self:_assert_writable_collection(collection)
+    return Base.write(self, command, collection, field, entry)
+end
+
+---@param context base.CommandContext
+---@param collection string
+---@param opts database.FindAndModifyOptions
+---@return table? document
+---@return table? last_error_object
+function Database:find_and_modify(context, collection, opts)
+    self:_assert_writable_collection(collection)
+    return Base.find_and_modify(self, context, collection, opts)
 end
 
 return Database

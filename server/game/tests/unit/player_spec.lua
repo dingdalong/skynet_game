@@ -1,0 +1,562 @@
+local class = require("class")
+local base_error = require("base_error")
+local protobuf = require("helper.protobuf")
+local protocol = require("game.protocol")
+local game_error = require("game.error")
+local clock = require("game.clock")
+local PlayerModule = require("player.module")
+local Registry = require("player.registry")
+local Modules = require("player.modules")
+local Scope = require("testkit.modules")
+
+---@return table
+local function make_config(extra_game)
+    local game_cfg = {
+        grace_period_sec = 60,
+        replay_ring_size = 128,
+        replay_ring_max_bytes = 262144,
+        save_interval_sec = 300,
+        save_jitter_sec = 0,
+        shutdown_save_concurrency = 4,
+        shutdown_save_retries = 3,
+        max_online = 1000,
+        login_rate_capacity = 200,
+        login_rate_per_sec = 100,
+        gate_timeout_sec = 25,
+        min_client_version = "",
+        save_data_check = false,
+    }
+    for k, v in pairs(extra_game or {}) do
+        game_cfg[k] = v
+    end
+    return {
+        runtime = { env = "dev" },
+        node = { name = "game" },
+        topology = { game_nodes = { "game" }, agents_per_game = 2 },
+        calendar = { tz_offset_sec = 8 * 3600, reset_offset_sec = 0 },
+        game = game_cfg,
+    }
+end
+
+describe("player.player and migrations", function()
+    before_each(function()
+        assert.is_true(protobuf.load("../../proto"))
+        protocol.attach()
+        game_error.attach()
+        clock.set_offset(0, "dev")
+    end)
+
+    after_each(function()
+        clock.set_offset(0, "dev")
+    end)
+
+    it("模块 load 异常时 fail-closed 返回 false 且不产生脏状态", function()
+        local BadMod = setmetatable(class(), { __index = PlayerModule })
+        BadMod.name = "bad_mod"
+        function BadMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function BadMod:load()
+            error("corrupt module payload")
+        end
+
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {},
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build({ BadMod }, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config(),
+        })
+
+        local ok, err = player:load({
+            player_id = "100001",
+            account = "alice",
+            created_at = 1700000000,
+            modules = { bad_mod = {} },
+        })
+        assert.is_false(ok)
+        assert.truthy(tostring(err):find("corrupt module payload", 1, true))
+    end)
+
+    it("versioned dirty_rev/saved_rev 支持并发存盘等待、存盘期间新增写不丢失与失败保留脏标记", function()
+        local writes = {}
+        local ready_cos = {}
+        local db_gate_co = nil
+        local fail_next_write = false
+        local matched_override = 1
+
+        local scope = Scope.new({
+            skynet = {
+                time = function() return 1700000000 end,
+                wait = function()
+                    coroutine.yield()
+                end,
+                wakeup = function(co)
+                    ready_cos[#ready_cos + 1] = co
+                end,
+            },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {
+                call_no_timeout = function(_addr, cmd, col, filter, fields, opts)
+                    if cmd == "insert" then
+                        return base_error.succ, 1
+                    end
+                    assert.are.equal("update_fields", cmd)
+                    assert.are.equal("players", col)
+                    assert.are.equal("100001", filter.player_id)
+                    assert.is_false(opts.upsert)
+                    if db_gate_co == "arm" then
+                        db_gate_co = coroutine.running()
+                        coroutine.yield()
+                    end
+                    if fail_next_write then
+                        fail_next_write = false
+                        return base_error.call_fail, 0
+                    end
+                    writes[#writes + 1] = table.deep_copy(fields)
+                    return base_error.succ, matched_override
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local save_metrics = { ok = 0, fail = 0 }
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            agent = {
+                _record_save = function(_, ok)
+                    if ok then
+                        save_metrics.ok = save_metrics.ok + 1
+                    else
+                        save_metrics.fail = save_metrics.fail + 1
+                    end
+                end,
+            },
+            config = make_config(),
+        })
+        assert.is_true(player:create_initial_doc())
+        assert.is_false(player:has_dirty())
+
+        -- 修改并启动异步存盘，在 DB 让出期间再次修改数据，同时 flush_save 排队等待
+        player.modules.demo.echo_count = 1
+        player.modules.demo:mark_dirty()
+        local snap = assert(player:begin_async_save())
+        assert.is_table(snap)
+        assert.is_true(player.saving)
+        -- 存盘期间再次 begin_async_save 返回 nil（跳过）
+        assert.is_nil(player:begin_async_save())
+
+        db_gate_co = "arm"
+        local co1_ok, co1_res
+        local co1 = coroutine.create(function()
+            co1_res = player:commit_save_snapshot(snap)
+        end)
+        co1_ok = coroutine.resume(co1)
+        assert.is_true(co1_ok)
+        assert.are.equal(co1, db_gate_co)
+
+        -- 存盘在途期间发生新修改
+        player.modules.demo.echo_count = 2
+        player.modules.demo:mark_dirty()
+
+        -- flush_save 挂起等待 co1
+        local co2_res
+        local co2 = coroutine.create(function()
+            co2_res = player:flush_save()
+        end)
+        assert.is_true(coroutine.resume(co2))
+        assert.are.equal("suspended", coroutine.status(co2))
+
+        -- 释放 co1，应推进 saved_rev 到 1（仍小于 dirty_rev=2）并唤醒 co2
+        db_gate_co = nil
+        assert.is_true(coroutine.resume(co1))
+        assert.is_true(co1_res)
+        assert.are.equal(1, #writes)
+        assert.are.equal(1, writes[1]["modules.demo"].echo_count)
+        assert.is_true(player:has_dirty())
+        assert.are.equal(1, #ready_cos)
+        assert.are.equal(co2, ready_cos[1])
+
+        -- 恢复 co2，写出 echo_count == 2 后彻底干净
+        assert.is_true(coroutine.resume(co2))
+        assert.is_true(co2_res)
+        assert.are.equal(2, #writes)
+        assert.are.equal(2, writes[2]["modules.demo"].echo_count)
+        assert.is_false(player:has_dirty())
+        assert.are.equal(2, save_metrics.ok)
+
+        -- DB 写失败或 matched ~= 1 时绝不推进 saved_rev
+        player.modules.demo.echo_count = 3
+        player.modules.demo:mark_dirty()
+        fail_next_write = true
+        local ok_fail = player:flush_save()
+        assert.is_false(ok_fail)
+        assert.is_true(player:has_dirty())
+        assert.are.equal(1, save_metrics.fail)
+
+        matched_override = 0
+        local ok_unmatched = player:flush_save()
+        assert.is_false(ok_unmatched)
+        assert.is_true(player:has_dirty())
+        assert.are.equal(2, save_metrics.fail)
+
+        -- 恢复后重试成功落盘
+        matched_override = 1
+        assert.is_true(player:flush_save())
+        assert.is_false(player:has_dirty())
+        assert.are.equal(3, writes[3]["modules.demo"].echo_count)
+    end)
+
+    it("开启 save_data_check 时可捕获未调用 mark_dirty 的静默修改", function()
+        local warnings = {}
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = {
+                info = function() end,
+                warn = function(_, method, fmt, ...)
+                    warnings[#warnings + 1] = method .. ":" .. string.format(fmt, ...)
+                end,
+                failure = function() end,
+            },
+            ["network.rpc"] = {
+                call_no_timeout = function()
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config({ save_data_check = true }),
+        })
+        assert.is_true(player:create_initial_doc())
+        assert.are.same({}, player:check_unsaved_mutations())
+
+        -- 故意不调 mark_dirty 直接改字段
+        player.modules.demo.echo_count = 77
+        local mismatched = player:check_unsaved_mutations()
+        assert.are.same({ "demo" }, mismatched)
+        assert.are.equal(1, #warnings)
+    end)
+
+    it("回放环同时受条数与字节数上限约束，并准确检测断档", function()
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {},
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config({ replay_ring_size = 3, replay_ring_max_bytes = 200 }),
+        })
+
+        -- 初始空环
+        assert.are.equal(0, player.head_sid)
+        assert.are.equal(1, player:oldest_sid())
+        assert.is_true(player:can_replay(0))
+        assert.is_false(player:can_replay(1))
+
+        -- 推送 5 条短消息，超过 replay_ring_size=3，保留 3..5
+        for i = 1, 5 do
+            player:send_push("NoticePush", { from_player_id = "sys", message = "m" .. i })
+        end
+        assert.are.equal(5, player.head_sid)
+        assert.are.equal(3, player:oldest_sid())
+        assert.is_false(player:can_replay(1))
+        assert.is_true(player:can_replay(2))
+        assert.is_true(player:can_replay(5))
+        assert.is_false(player:can_replay(6))
+        assert.are.equal(3, #player:frames_since(2))
+        assert.are.equal(1, #player:frames_since(4))
+        assert.are.equal(0, #player:frames_since(5))
+
+        -- 超过单帧字节上限 200 字节时，环清空，仅 last_sid == head_sid 有效
+        player:send_push("NoticePush", { from_player_id = "sys", message = string.rep("x", 220) })
+        assert.are.equal(6, player.head_sid)
+        assert.are.equal(7, player:oldest_sid())
+        assert.is_false(player:can_replay(5))
+        assert.is_true(player:can_replay(6))
+
+        -- 达到 uint32 上限时安全回绕至 1 并重置回放环，拒绝跨界 last_sid 且拒绝越界整数
+        player.head_sid = 0xFFFFFFFF
+        assert.is_false(player:can_replay(0x100000000))
+        local wrapped_raw = player:send_push("NoticePush", { from_player_id = "sys", message = "after-wrap" })
+        local wrapped_frame = assert(protocol.decode_frame(wrapped_raw))
+        assert.are.equal(1, wrapped_frame.sid)
+        assert.are.equal(1, player.head_sid)
+        assert.are.equal(1, player:oldest_sid())
+        assert.is_false(player:can_replay(0xFFFFFFFF))
+        assert.is_true(player:can_replay(1))
+    end)
+
+    it("跨天与跨周检查仅触发一次，在线推送 NewDayPush、离线不推送", function()
+        -- 2024-01-07 23:59:50 +08:00（周日）= UTC 2024-01-07 15:59:50 = 1704643190
+        local now_ts = 1704643190
+        local enqueued = {}
+        local week_calls = 0
+
+        local WeekMod = setmetatable(class(), { __index = PlayerModule })
+        WeekMod.name = "week_spy"
+        function WeekMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function WeekMod:on_new_week()
+            week_calls = week_calls + 1
+        end
+
+        local scope = Scope.new({
+            skynet = { time = function() return now_ts end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {
+                call_no_timeout = function()
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build({ Modules[1], WeekMod }, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            agent = {
+                enqueue_frame = function(_, _gn, _gs, _gb, _sid, frame)
+                    enqueued[#enqueued + 1] = frame
+                end,
+            },
+            config = make_config(),
+        })
+        assert.is_true(player:create_initial_doc())
+        player:bind_session("gate", "gate", "boot-1", 10, "127.0.0.1")
+        player.state = "online"
+
+        -- 同日不触发
+        local d0, w0 = player:check_rollover()
+        assert.is_false(d0)
+        assert.is_false(w0)
+        assert.are.equal(0, #enqueued)
+
+        -- 推进 20 秒跨入周一 00:00:10 +08:00：同时跨天与跨周
+        now_ts = now_ts + 20
+        player.modules.demo.daily_echo_count = 9
+        local d1, w1 = player:check_rollover()
+        assert.is_true(d1)
+        assert.is_true(w1)
+        assert.are.equal(0, player.modules.demo.daily_echo_count)
+        assert.are.equal(1, week_calls)
+        assert.are.equal(1, #enqueued)
+        local frame = assert(protocol.decode_frame(enqueued[1]))
+        assert.are.equal("NewDayPush", protocol.name_of(frame.id))
+        local body = protocol.decode_payload("NewDayPush", frame.payload)
+        assert.are.equal(player.last_day_index, body.day_index)
+
+        -- 同一天再次调用不重复触发
+        local d2, w2 = player:check_rollover()
+        assert.is_false(d2)
+        assert.is_false(w2)
+        assert.are.equal(1, #enqueued)
+
+        -- 离线跨天不推送 NewDayPush（但仍触发钩子）
+        player.state = "grace"
+        player:detach_session()
+        now_ts = now_ts + 86400
+        local d3, w3 = player:check_rollover()
+        assert.is_true(d3)
+        assert.is_false(w3)
+        assert.are.equal(1, #enqueued)
+    end)
+
+    it("有序迁移按声明顺序执行，单条失败时不记录且阻止后续依赖迁移，修复后可重试", function()
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {},
+            ["player.player"] = false,
+            ["player.migrations"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local Mig = require("player.migrations")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config(),
+        })
+
+        local trace = {}
+        local should_fail_m2 = true
+        local list = {
+            {
+                id = "001_init",
+                fn = function(p)
+                    trace[#trace + 1] = "m1"
+                    p.flags.step1 = true
+                end,
+            },
+            {
+                id = "002_upgrade",
+                fn = function(p)
+                    trace[#trace + 1] = "m2"
+                    if should_fail_m2 then
+                        error("transient failure")
+                    end
+                    p.flags.step2 = true
+                end,
+            },
+            {
+                id = "003_finalize",
+                fn = function(p)
+                    trace[#trace + 1] = "m3"
+                    p.flags.step3 = true
+                end,
+            },
+        }
+
+        local ok1, applied1, failed1 = Mig.apply(player, list)
+        assert.is_false(ok1)
+        assert.are.equal(1, applied1)
+        assert.are.equal("002_upgrade", failed1)
+        assert.are.same({ "m1", "m2" }, trace)
+        assert.is_true(player.applied_migrations["001_init"])
+        assert.is_nil(player.applied_migrations["002_upgrade"])
+        assert.is_nil(player.applied_migrations["003_finalize"])
+        assert.is_true(player:has_dirty())
+
+        -- 修复 m2 后重试：跳过 m1，按序完成 m2 与 m3
+        should_fail_m2 = false
+        local ok2, applied2 = Mig.apply(player, list)
+        assert.is_true(ok2)
+        assert.are.equal(2, applied2)
+        assert.are.same({ "m1", "m2", "m2", "m3" }, trace)
+        assert.is_true(player.applied_migrations["002_upgrade"])
+        assert.is_true(player.applied_migrations["003_finalize"])
+
+        -- 再次执行全部跳过
+        local ok3, applied3 = Mig.apply(player, list)
+        assert.is_true(ok3)
+        assert.are.equal(0, applied3)
+    end)
+
+    it("收件箱 drain_inbox 幂等去重且严格在玩家存档落库成功后才 ack", function()
+        local pending_ops = {
+            { _id = "op-1", player_id = "100001", kind = "demo_grant",          payload = { count = 3 } },
+            { _id = "op-2", player_id = "100001", kind = "unknown_future_kind", payload = {} },
+        }
+        local events = {}
+        local fail_update = true
+
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.inbox"] = {
+                fetch = function(_pid, _limit, _db)
+                    return pending_ops
+                end,
+                ack = function(ids)
+                    events[#events + 1] = { "ack", table.deep_copy(ids) }
+                    return #ids
+                end,
+            },
+            ["network.rpc"] = {
+                call_no_timeout = function(_addr, cmd)
+                    if cmd == "insert" then
+                        return base_error.succ, 1
+                    end
+                    if cmd == "update_fields" then
+                        if fail_update then
+                            events[#events + 1] = { "update_fail" }
+                            return base_error.call_fail, 0
+                        end
+                        events[#events + 1] = { "update_ok" }
+                        return base_error.succ, 1
+                    end
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config(),
+        })
+        assert.is_true(player:create_initial_doc())
+
+        -- 第一次拉取仅消费 demo_grant，不立即 ack
+        assert.are.equal(1, player:drain_inbox())
+        assert.are.equal(3, player.modules.demo.echo_count)
+        assert.are.same({}, events)
+
+        -- 存盘前再次拉取不会重复消费 op-1
+        assert.are.equal(0, player:drain_inbox())
+        assert.are.equal(3, player.modules.demo.echo_count)
+
+        -- 存盘失败时不调用 ack
+        assert.is_false(player:flush_save())
+        assert.are.same({ { "update_fail" } }, events)
+
+        -- 存盘成功后先落盘再 ack op-1（未知 kind op-2 不 ack）
+        fail_update = false
+        assert.is_true(player:flush_save())
+        assert.are.same({
+            { "update_fail" },
+            { "update_ok" },
+            { "ack",        { "op-1" } },
+        }, events)
+        assert.is_false(player:has_dirty())
+    end)
+end)

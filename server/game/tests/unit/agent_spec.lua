@@ -1,0 +1,778 @@
+local class = require("class")
+local base_error = require("base_error")
+local protobuf = require("helper.protobuf")
+local protocol = require("game.protocol")
+local game_error = require("game.error")
+local clock = require("game.clock")
+local datatable = require("game.datatable")
+local player_call = require("game.player_call")
+local PlayerModule = require("player.module")
+local Scope = require("testkit.modules")
+
+---@return table
+local function make_fake_timer_class()
+    local FakeTimer = {}
+    FakeTimer.__index = FakeTimer
+    function FakeTimer:new()
+        return setmetatable({
+            now = 0,
+            next_id = 0,
+            entries = {},
+            closed = false,
+        }, self)
+    end
+
+    function FakeTimer:after(delay, target, method, ...)
+        assert(not self.closed, "timer closed")
+        self.next_id = self.next_id + 1
+        local id = self.next_id
+        self.entries[id] = {
+            id = id,
+            deadline = self.now + delay,
+            interval = 0,
+            target = target,
+            method = method,
+            args = table.pack(...),
+        }
+        return id
+    end
+
+    function FakeTimer:every(interval, target, method, ...)
+        assert(not self.closed, "timer closed")
+        self.next_id = self.next_id + 1
+        local id = self.next_id
+        self.entries[id] = {
+            id = id,
+            deadline = self.now + interval,
+            interval = interval,
+            target = target,
+            method = method,
+            args = table.pack(...),
+        }
+        return id
+    end
+
+    function FakeTimer:cancel(id)
+        if id ~= nil and self.entries[id] ~= nil then
+            self.entries[id] = nil
+            return true
+        end
+        return false
+    end
+
+    function FakeTimer:close()
+        self.closed = true
+        self.entries = {}
+    end
+
+    function FakeTimer:advance(sec)
+        self.now = self.now + sec
+        local due = {}
+        for _, entry in pairs(self.entries) do
+            if entry.deadline <= self.now then
+                due[#due + 1] = entry
+            end
+        end
+        table.sort(due, function(a, b)
+            return a.id < b.id
+        end)
+        for i = 1, #due do
+            local e = due[i]
+            if not self.closed and self.entries[e.id] == e then
+                if e.interval > 0 then
+                    e.deadline = self.now + e.interval
+                else
+                    self.entries[e.id] = nil
+                end
+                e.target[e.method](e.target, table.unpack(e.args, 1, e.args.n))
+            end
+        end
+    end
+
+    return FakeTimer
+end
+
+---@param opts table?
+---@return table env
+local function setup_agent(opts)
+    opts = opts or {}
+    -- 2024-01-07 12:00:00 +08:00
+    local now_sec = opts.now_sec or 1704600000
+    local db_players = opts.db_players or {}
+    local pending_ops = opts.pending_ops or {}
+    local gate_events = {}
+    local forked_tasks = {}
+    local defer_fork = opts.defer_fork == true
+    local fail_save_pids = opts.fail_save_pids or {}
+    local db_find_hook = opts.db_find_hook
+    local db_update_calls = 0
+
+    local cfg = {
+        runtime = { env = "dev" },
+        node = { name = "game" },
+        topology = { game_nodes = { "game" }, agents_per_game = 2 },
+        calendar = { tz_offset_sec = 8 * 3600, reset_offset_sec = 0 },
+        gm = { client_enabled = opts.gm_client_enabled == true },
+        game = {
+            grace_period_sec = opts.grace_period_sec or 60,
+            replay_ring_size = opts.replay_ring_size or 128,
+            replay_ring_max_bytes = opts.replay_ring_max_bytes or 262144,
+            save_interval_sec = opts.save_interval_sec or 300,
+            save_jitter_sec = 0,
+            shutdown_save_concurrency = opts.shutdown_save_concurrency or 2,
+            shutdown_save_retries = opts.shutdown_save_retries or 3,
+            max_online = 1000,
+            login_rate_capacity = 200,
+            login_rate_per_sec = 100,
+            gate_timeout_sec = 25,
+            min_client_version = "",
+            save_data_check = opts.save_data_check == true,
+        },
+    }
+
+    -- 准备真实 data/demo.lua 供 DemoModule 读取
+    local shared_tables = {}
+    datatable.set_deps({
+        sharetable = {
+            loadtable = function(name, data)
+                shared_tables[name] = data
+            end,
+            query = function(name)
+                return shared_tables[name]
+            end,
+        },
+        multicast = {
+            new = function(o)
+                return {
+                    channel = (o and o.channel) or 1,
+                    subscribe = function() end,
+                    unsubscribe = function() end,
+                    publish = function() end,
+                }
+            end,
+        },
+        datacenter = {
+            set = function(g, k, v)
+                shared_tables[g .. ":" .. k] = v
+            end,
+            get = function(g, k)
+                return shared_tables[g .. ":" .. k]
+            end,
+        },
+    })
+    datatable.load_dir("../../data")
+
+    local FakeTimer = make_fake_timer_class()
+
+    local overrides = {
+        skynet = {
+            time = function()
+                return now_sec
+            end,
+            now = function()
+                return now_sec * 100
+            end,
+            fork = function(fn)
+                if defer_fork then
+                    forked_tasks[#forked_tasks + 1] = fn
+                else
+                    fn()
+                end
+            end,
+            sleep = function() end,
+            wait = function() end,
+            wakeup = function() end,
+        },
+        ["skynet.cluster"] = {
+            register = function() end,
+        },
+        ["skynet.queue"] = function()
+            return function(fn, ...)
+                return fn(...)
+            end
+        end,
+        log = { info = function() end, warn = function() end, failure = function() end },
+        ["etc.cfg"] = cfg,
+        ["helper.protobuf"] = {
+            load = protobuf.load,
+            encode = protobuf.encode,
+            decode = protobuf.decode,
+            attach = function() end,
+        },
+        ["helper.node_version"] = {
+            read = function()
+                return "0.1.0-test"
+            end,
+        },
+        ["helper.timer"] = FakeTimer,
+        ["network.rpc"] = {
+            call = function(target, cmd, col, filter)
+                if target == ".database" and cmd == "find_one" and col == "players" then
+                    if db_find_hook then
+                        db_find_hook(filter.player_id)
+                    end
+                    local doc = db_players[filter.player_id]
+                    return base_error.succ, doc and table.deep_copy(doc) or nil
+                end
+                if target == ".database" and cmd == "find" and col == "pending_ops" then
+                    return base_error.succ, table.deep_copy(pending_ops[filter.player_id] or {})
+                end
+                return base_error.succ, { ok = true }
+            end,
+            call_no_timeout = function(target, cmd, col, arg1, arg2)
+                if target == ".database" and cmd == "insert" and col == "players" then
+                    db_players[arg1.player_id] = table.deep_copy(arg1)
+                    return base_error.succ, 1
+                end
+                if target == ".database" and cmd == "update_fields" and col == "players" then
+                    db_update_calls = db_update_calls + 1
+                    local pid = arg1.player_id
+                    if fail_save_pids[pid] then
+                        return base_error.call_fail, 0
+                    end
+                    local doc = db_players[pid]
+                    if not doc then
+                        return base_error.succ, 0
+                    end
+                    for k, v in pairs(arg2) do
+                        local mod_name = k:match("^modules%.(.+)$")
+                        if mod_name then
+                            doc.modules = doc.modules or {}
+                            doc.modules[mod_name] = table.deep_copy(v)
+                        else
+                            doc[k] = table.deep_copy(v)
+                        end
+                    end
+                    return base_error.succ, 1
+                end
+                if target == ".database" and cmd == "delete_one" and col == "pending_ops" then
+                    for pid, list in pairs(pending_ops) do
+                        local kept = {}
+                        for i = 1, #list do
+                            if list[i]._id ~= arg1._id then
+                                kept[#kept + 1] = list[i]
+                            end
+                        end
+                        pending_ops[pid] = kept
+                    end
+                    return base_error.succ, 1
+                end
+                return base_error.succ, 1
+            end,
+            send = function(target, cmd, ...)
+                gate_events[#gate_events + 1] = {
+                    target = target,
+                    cmd = cmd,
+                    args = table.pack(...),
+                }
+                return base_error.succ
+            end,
+        },
+        agent = false,
+        ["player.player"] = false,
+    }
+    if opts.modules then
+        overrides["player.modules"] = opts.modules
+    end
+
+    local scope = Scope.new(overrides)
+    local Agent = require("agent")
+    local service = Agent:new()
+    service:init({ index = 1 })
+
+    local function collect_delivered_frames()
+        local out = {}
+        for i = 1, #gate_events do
+            local ev = gate_events[i]
+            if ev.cmd == "deliver" then
+                local batch = ev.args[2]
+                for j = 1, #batch do
+                    local frame = assert(protocol.decode_frame(batch[j].frame))
+                    out[#out + 1] = {
+                        session_id = batch[j].session_id,
+                        gate_boot = ev.args[1],
+                        frame = frame,
+                        name = protocol.name_of(frame.id),
+                    }
+                end
+            end
+        end
+        return out
+    end
+
+    return {
+        scope = scope,
+        service = service,
+        cfg = cfg,
+        db_players = db_players,
+        pending_ops = pending_ops,
+        gate_events = gate_events,
+        fail_save_pids = fail_save_pids,
+        collect_delivered_frames = collect_delivered_frames,
+        clear_events = function()
+            for i = #gate_events, 1, -1 do
+                gate_events[i] = nil
+            end
+        end,
+        flush_forks = function()
+            while #forked_tasks > 0 do
+                local fn = table.remove(forked_tasks, 1)
+                fn()
+            end
+        end,
+        set_now = function(ts)
+            now_sec = ts
+        end,
+        get_update_calls = function()
+            return db_update_calls
+        end,
+    }
+end
+
+describe("agent service", function()
+    before_each(function()
+        assert.is_true(protobuf.load("../../proto"))
+        protocol.attach()
+        game_error.attach()
+        clock.set_offset(0, "dev")
+        player_call.clear_current_player(nil)
+    end)
+
+    after_each(function()
+        clock.set_offset(0, "dev")
+        datatable.reset()
+        player_call.clear_current_player(nil)
+    end)
+
+    it("登录严格按序下发 LoginRes(sid=0) -> NewDayPush -> on_login 推送，并支持 EchoReq 与业务错误", function()
+        local LoginPushMod = setmetatable(class(), { __index = PlayerModule })
+        LoginPushMod.name = "login_push"
+        function LoginPushMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function LoginPushMod:on_login()
+            self:send("NoticePush", { from_player_id = "system", message = "welcome" })
+        end
+
+        local demo_mod = require("player.modules.demo")
+        -- 存档停留在昨天，以触发登录时的跨天 NewDayPush
+        local yesterday = 1704600000 - 86400
+        local env = setup_agent({
+            modules = { demo_mod, LoginPushMod },
+            db_players = {
+                ["100001"] = {
+                    player_id = "100001",
+                    account = "alice",
+                    created_at = yesterday,
+                    last_login_at = yesterday,
+                    last_day_index = 19728,
+                    last_week_index = 2818,
+                    flags = {},
+                    applied_migrations = {},
+                    modules = { demo = { echo_count = 2, daily_echo_count = 2, last_message = "old" } },
+                },
+            },
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        local login_res = env.service:login({}, {
+            player_id = "100001",
+            account = "alice",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 11,
+            seq = 7,
+            ip = "127.0.0.1",
+            maintain_at = 0,
+            is_gm = false,
+        })
+        assert.is_true(login_res.ok)
+
+        local frames = env.collect_delivered_frames()
+        assert.are.equal(3, #frames)
+        assert.are.equal("LoginRes", frames[1].name)
+        assert.are.equal(0, frames[1].frame.sid)
+        assert.are.equal(7, frames[1].frame.seq)
+        local login_body = protocol.decode_payload("LoginRes", frames[1].frame.payload)
+        assert.are.equal("100001", login_body.player_id)
+        assert.are.equal("0.1.0-test", login_body.server_version)
+        assert.is_true(#login_body.resume_token == 64)
+
+        assert.are.equal("NewDayPush", frames[2].name)
+        assert.are.equal(1, frames[2].frame.sid)
+        assert.are.equal("NoticePush", frames[3].name)
+        assert.are.equal(2, frames[3].frame.sid)
+
+        -- EchoReq 正常处理 + 读取真实 demo 配表
+        env.clear_events()
+        env.service:client(
+            {},
+            "100001",
+            "gate",
+            "gate",
+            "boot-1",
+            11,
+            protocol.id_of("EchoReq"),
+            8,
+            protocol.encode_payload("EchoReq", { message = "ping!" })
+        )
+        local echo_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #echo_frames)
+        assert.are.equal("EchoRes", echo_frames[1].name)
+        assert.are.equal(8, echo_frames[1].frame.seq)
+        assert.are.equal(3, echo_frames[1].frame.sid)
+        local echo_body = protocol.decode_payload("EchoRes", echo_frames[1].frame.payload)
+        assert.are.equal(3, echo_body.count)
+        assert.are.equal("Demo Alpha", echo_body.demo_item_name)
+
+        -- 陈旧会话 4 元组被拒绝并返回 SESSION_EXPIRED
+        env.clear_events()
+        env.service:client(
+            {},
+            "100001",
+            "gate",
+            "gate",
+            "boot-1",
+            999,
+            protocol.id_of("EchoReq"),
+            9,
+            protocol.encode_payload("EchoReq", { message = "stale" })
+        )
+        local stale_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #stale_frames)
+        assert.are.equal(game_error.SESSION_EXPIRED, stale_frames[1].frame.code)
+        assert.are.equal(9, stale_frames[1].frame.seq)
+    end)
+
+    it("模块 load 异常时 fail-closed 不登记玩家、不写库；并发登录忙锁立即返回 BUSY", function()
+        -- 1. fail-closed load
+        local FailLoadMod = setmetatable(class(), { __index = PlayerModule })
+        FailLoadMod.name = "fail_load"
+        function FailLoadMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function FailLoadMod:load()
+            error("bad save")
+        end
+
+        local env1 = setup_agent({
+            modules = { FailLoadMod },
+            db_players = {
+                ["100001"] = { player_id = "100001", account = "a", created_at = 1704600000, modules = {} },
+            },
+        })
+        local r_fail = env1.service:login({}, {
+            player_id = "100001",
+            account = "a",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        })
+        assert.is_false(r_fail.ok)
+        assert.are.equal(game_error.INTERNAL_ERROR, r_fail.code)
+        assert.is_nil(env1.service.players["100001"])
+        assert.are.equal(0, env1.get_update_calls())
+        env1.service:close()
+        env1.scope:restore()
+
+        -- 2. 并发登录忙锁 BUSY
+        local env2 = setup_agent({
+            db_find_hook = function()
+                coroutine.yield("paused_in_db")
+            end,
+        })
+        finally(function()
+            env2.service:close()
+            env2.scope:restore()
+        end)
+
+        local req = {
+            player_id = "100002",
+            account = "bob",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 1,
+        }
+        local co = coroutine.create(function()
+            return env2.service:login({}, req)
+        end)
+        local ok_co, tag = coroutine.resume(co)
+        assert.is_true(ok_co)
+        assert.are.equal("paused_in_db", tag)
+
+        local r_busy = env2.service:login({}, req)
+        assert.is_false(r_busy.ok)
+        assert.are.equal(game_error.BUSY, r_busy.code)
+
+        local ok_done, r_ok = coroutine.resume(co)
+        assert.is_true(ok_done)
+        assert.is_true(r_ok.ok)
+        assert.is_nil(env2.service.busy["100002"])
+    end)
+
+    it("顶号先冲刷待发 outbox 再发 KickPush，断线宽限期支持补帧重连、环断档拒绝、在线换网重连与存盘失败滞留重试", function()
+        local logout_calls = 0
+        local SpyMod = setmetatable(class(), { __index = PlayerModule })
+        SpyMod.name = "spy"
+        function SpyMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function SpyMod:on_logout()
+            logout_calls = logout_calls + 1
+        end
+
+        local demo_mod = require("player.modules.demo")
+        local env = setup_agent({
+            modules = { demo_mod, SpyMod },
+            defer_fork = true,
+            grace_period_sec = 60,
+            replay_ring_size = 3,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 首次登录
+        assert.is_true(env.service:login({}, {
+            player_id = "100001",
+            account = "alice",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 10,
+            seq = 1,
+        }).ok)
+        local p = env.service.players["100001"]
+        local tok1 = p.resume_token
+        env.clear_events()
+
+        -- 产生一条待发 outbox 帧（defer_fork=true 尚未自动冲刷），此时顶号应先冲刷 deliver 再发 kick
+        p:send_push("NoticePush", { from_player_id = "sys", message = "before_kick" })
+        assert.is_true(env.service:login({}, {
+            player_id = "100001",
+            account = "alice",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 11,
+            seq = 2,
+        }).ok)
+        -- 验证事件顺序：先 deliver(before_kick) -> 再 kick(session 10, KICK_DUPLICATE_LOGIN) -> 再 deliver(LoginRes)
+        assert.are.equal("deliver", env.gate_events[1].cmd)
+        assert.are.equal("kick", env.gate_events[2].cmd)
+        assert.are.equal(10, env.gate_events[2].args[2])
+        assert.are.equal("KICK_DUPLICATE_LOGIN", env.gate_events[2].args[4])
+        local tok2 = p.resume_token
+        assert.are_not.equal(tok1, tok2)
+
+        -- 旧连接 session=10 迟到的 disconnect 必须被忽略
+        env.service:disconnect({}, "100001", "gate", "gate", "boot-1", 10)
+        assert.are.equal("online", p.state)
+
+        -- 活跃连接 session=11 断线进入 grace
+        env.service:disconnect({}, "100001", "gate", "gate", "boot-1", 11)
+        assert.are.equal("grace", p.state)
+        assert.are.equal(0, env.service:online({}).online)
+        assert.are.equal(1, env.service:online({}).loaded)
+
+        -- 宽限期内收到跨玩家 player_cmd 推送 NoticePush（存入回放环，sid=1）
+        local cmd_res = env.service:player_cmd({}, "100001", "demo", "deliver_notice", {
+            from = "100002",
+            message = "missed_while_offline",
+        })
+        assert.is_true(cmd_res.ok)
+        assert.are.equal(1, p.head_sid)
+
+        -- 错误 resume_token 重连被拒
+        local bad_rec = env.service:reconnect({}, {
+            player_id = "100001",
+            resume_token = "wrong",
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 12,
+            seq = 3,
+        })
+        assert.is_false(bad_rec.ok)
+        assert.are.equal(game_error.SESSION_EXPIRED, bad_rec.code)
+
+        -- 正确重连：先发 ReconnectRes(sid=0, head_sid=1)，再补发 NoticePush(sid=1)
+        env.clear_events()
+        local ok_rec = env.service:reconnect({}, {
+            player_id = "100001",
+            resume_token = tok2,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 12,
+            seq = 3,
+        })
+        assert.is_true(ok_rec.ok)
+        assert.are.equal("online", p.state)
+        local tok3 = p.resume_token
+        assert.are_not.equal(tok2, tok3)
+        local rec_frames = env.collect_delivered_frames()
+        assert.are.equal(2, #rec_frames)
+        assert.are.equal("ReconnectRes", rec_frames[1].name)
+        assert.are.equal(0, rec_frames[1].frame.sid)
+        assert.are.equal(1, protocol.decode_payload("ReconnectRes", rec_frames[1].frame.payload).head_sid)
+        assert.are.equal("NoticePush", rec_frames[2].name)
+        assert.are.equal(1, rec_frames[2].frame.sid)
+
+        -- 在线态 4G/WiFi 切换直接重连：踢掉旧 session=12 并绑定 session=13
+        env.clear_events()
+        local ok_switch = env.service:reconnect({}, {
+            player_id = "100001",
+            resume_token = tok3,
+            last_sid = 1,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 13,
+            seq = 4,
+        })
+        assert.is_true(ok_switch.ok)
+        assert.are.equal("kick", env.gate_events[1].cmd)
+        assert.are.equal(12, env.gate_events[1].args[2])
+        local tok4 = p.resume_token
+
+        -- 撑爆回放环(size=3)导致 last_sid=0 断档 -> SESSION_EXPIRED
+        for i = 1, 5 do
+            p:send_push("NoticePush", { from_player_id = "sys", message = "overflow-" .. i })
+        end
+        env.flush_forks()
+        local gap_rec = env.service:reconnect({}, {
+            player_id = "100001",
+            resume_token = tok4,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 14,
+            seq = 5,
+        })
+        assert.is_false(gap_rec.ok)
+        assert.are.equal(game_error.SESSION_EXPIRED, gap_rec.code)
+
+        -- 断线到期存盘失败时不驱逐玩家，重试成功后驱逐且 on_logout 只调用一次
+        p.modules.demo.echo_count = 88
+        p.modules.demo:mark_dirty()
+        env.service:disconnect({}, "100001", "gate", "gate", "boot-1", 13)
+        env.fail_save_pids["100001"] = true
+
+        env.service.timer:advance(60)
+        assert.are.equal(1, logout_calls)
+        assert.is_true(p.logged_out)
+        assert.is_not_nil(env.service.players["100001"])
+
+        -- 存盘恢复后定时重试成功并卸载，on_logout 不重复触发
+        env.fail_save_pids["100001"] = nil
+        env.service.timer:advance(5)
+        assert.are.equal(1, logout_calls)
+        assert.is_nil(env.service.players["100001"])
+        assert.are.equal(88, env.db_players["100001"].modules.demo.echo_count)
+    end)
+
+    it("玩家定时器防 ABA、gate_lost 转宽限期、停机有界并发存盘与指标导出", function()
+        local timer_hits = {}
+        local TimerMod = setmetatable(class(), { __index = PlayerModule })
+        TimerMod.name = "timer_spy"
+        function TimerMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function TimerMod:on_tick(tag)
+            timer_hits[#timer_hits + 1] = tag
+        end
+
+        local demo_mod = require("player.modules.demo")
+        local env = setup_agent({
+            modules = { demo_mod, TimerMod },
+            grace_period_sec = 10,
+            shutdown_save_retries = 2,
+        })
+        finally(function()
+            env.scope:restore()
+        end)
+
+        -- 登录玩家 100001，注册 20s 定时器，随后卸载并重新登录为新对象，旧定时器不得触发
+        assert.is_true(env.service:login({}, {
+            player_id = "100001",
+            account = "a1",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        }).ok)
+        local p_old = env.service.players["100001"]
+        p_old.modules.timer_spy:timer_after(20, "on_tick", "old_instance")
+        env.service:disconnect({}, "100001", "gate", "gate", "boot-1", 1)
+        env.service.timer:advance(10) -- 卸载旧实例（同时取消了 timer_handles）
+        assert.is_nil(env.service.players["100001"])
+
+        -- 人工再模拟一个残留旧回调（即使定时器未取消，身份比对也阻断 ABA）
+        assert.is_true(env.service:login({}, {
+            player_id = "100001",
+            account = "a1",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 1,
+        }).ok)
+        env.service:_on_player_timer("100001", p_old, false, {}, "timer_spy", "on_tick", table.pack("stale_aba"))
+        assert.are.same({}, timer_hits)
+
+        -- gate_lost 将受影响网关上的玩家切入 grace
+        env.service:gate_lost({}, "gate", "gate", "boot-1")
+        assert.are.equal("grace", env.service.players["100001"].state)
+
+        -- 登录第二个玩家 100002（正常存盘），故意令 100001 停机存盘失败
+        assert.is_true(env.service:login({}, {
+            player_id = "100002",
+            account = "a2",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-2",
+            session_id = 3,
+            seq = 1,
+        }).ok)
+        env.service.players["100001"].modules.demo.echo_count = 11
+        env.service.players["100001"].modules.demo:mark_dirty()
+        env.service.players["100002"].modules.demo.echo_count = 22
+        env.service.players["100002"].modules.demo:mark_dirty()
+
+        -- 指标检查
+        local families = env.service:metrics(".agent_1")
+        local family_names = {}
+        for i = 1, #families do
+            family_names[families[i].name] = true
+        end
+        assert.is_true(family_names["agent_players_online"])
+        assert.is_true(family_names["agent_players_loaded"])
+        assert.is_true(family_names["agent_requests_total"])
+        assert.is_true(family_names["agent_saves_total"])
+
+        -- 停机存盘：100001 失败、100002 仍成功落盘，close() 返回 false 且不卡死
+        env.fail_save_pids["100001"] = true
+        local close_ok = env.service:close()
+        assert.is_false(close_ok)
+        assert.are.equal(22, env.db_players["100002"].modules.demo.echo_count)
+        assert.are.equal(0, env.service:online({}).loaded)
+    end)
+end)

@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package game;
+
+message EchoReq {
+  string message = 1;
+}
+
+message EchoRes {
+  string message = 1;
+  uint32 count = 2;
+  string player_id = 3;
+  string demo_item_name = 4;
+}
+
+message NoticeReq {
+  string target_player_id = 1;
+  string message = 2;
+}
+
+message NoticeRes {
+  bool delivered = 1;
+}
+
+message NoticePush {
+  string from_player_id = 1;
+  string message = 2;
+}

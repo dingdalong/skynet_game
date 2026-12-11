@@ -1,69 +1,195 @@
-local base_error = require("base_error")
-local codec = require("game.codec")
-local protobuf = require("helper.protobuf")
 local Scope = require("testkit.modules")
 
-describe("game node", function()
-    it("处理 PingReq、按玩家锁经 .database 持久化 EchoReq 并拒绝未知命令", function()
-        assert.is_true(protobuf.load("../../proto"))
-        local store = {}
-        local scope = Scope.new({
-            skynet = { time = function() return 1700000.5 end },
-            ["skynet.cluster"] = { register = function() end },
-            ["skynet.queue"] = function()
-                return function(fn) return fn() end
+---@param env_map table<string, string?>
+---@return table
+local function make_loader_env(env_map)
+    local skynet_env = {
+        thread = "4",
+        base_root = "../skynet_base/",
+        skynet_root = "../skynet_base/3rd/skynet/",
+        layer_roots = "./;../game_sdk/;../skynet_base/",
+        proto_root = "../../proto/",
+        data_root = "../../data/",
+    }
+    return {
+        skynet = {
+            getenv = function(key)
+                return skynet_env[key]
             end,
-            rpc = {
-                call = function(target, command, collection, filter)
-                    assert.are.equal(".database", target)
-                    assert.are.equal("find_one", command)
-                    assert.are.equal("players", collection)
-                    return base_error.succ, store[filter.player_id]
-                end,
-                call_no_timeout = function(target, command, collection, key, fields)
-                    assert.are.equal(".database", target)
-                    assert.are.equal("store_fields", command)
-                    assert.are.equal("players", collection)
-                    store[key.player_id] = table.copy(fields)
-                    return base_error.succ, 1
+        },
+        ["etc.cfg.common"] = false,
+        ["etc.cfg.schema"] = false,
+        ["etc.cfg"] = false,
+        ["game.config"] = false,
+        ["config.loader"] = false,
+        _env_map = env_map,
+    }
+end
+
+describe("game config and main", function()
+    it("加载默认配置并校验 auth.secret、node.name 与 game 参数", function()
+        local scope = Scope.new(make_loader_env({}))
+        finally(function()
+            scope:restore()
+        end)
+
+        local game_config = require("game.config")
+        local common = require("etc.cfg.common")
+        local schema = require("etc.cfg.schema")
+
+        assert.are.equal("game", common.node.name)
+        assert.are.equal(19002, common.cluster.port)
+        assert.are.equal("127.0.0.1:19001", common.cluster.peers.gate)
+        assert.are.equal(19202, common.admin.port)
+        assert.are.equal(2, common.topology.agents_per_game)
+        assert.is_true(common.auth.required)
+        assert.are.equal(60, common.game.grace_period_sec)
+        assert.are.equal(128, common.game.replay_ring_size)
+        assert.are.equal(262144, common.game.replay_ring_max_bytes)
+
+        -- hmac 模式缺少 auth.secret 时 fail-fast
+        assert.has_error(function()
+            game_config.build(common, nil, schema, nil)
+        end)
+
+        -- 提供 auth.secret 后校验通过
+        local cfg = game_config.build(common, { auth = { secret = "test-secret" } }, schema, nil)
+        assert.are.equal("game", cfg.node.name)
+        assert.are.equal(19202, cfg.admin.port)
+        assert.are.equal(2, cfg.topology.agents_per_game)
+        assert.is_false(cfg.game.save_data_check)
+
+        -- node.name 不在 topology.game_nodes 中时 fail-fast
+        assert.has_error(function()
+            game_config.build(common, {
+                node = { name = "game-orphan" },
+                auth = { secret = "test-secret" },
+            }, schema, nil)
+        end)
+
+        -- 生产环境禁止 dev auth 与客户端 GM
+        assert.has_error(function()
+            game_config.build(common, {
+                runtime = { env = "prod" },
+                auth = { mode = "dev" },
+            }, schema, nil)
+        end)
+        assert.has_error(function()
+            game_config.build(common, {
+                runtime = { env = "prod" },
+                auth = { secret = "prod-secret" },
+                gm = { client_enabled = true },
+            }, schema, nil)
+        end)
+    end)
+
+    it("Schema.env 支持游戏节点专属环境变量覆盖", function()
+        local scope = Scope.new(make_loader_env({}))
+        finally(function()
+            scope:restore()
+        end)
+
+        local schema = require("etc.cfg.schema")
+        local vars = {
+            CLUSTER_BIND_HOST = "0.0.0.0",
+            GAME_CLUSTER_PORT = "29002",
+            GATE_ADDR = "10.0.0.2:29001",
+            GAME_ADMIN_PORT = "29202",
+            GAME_GRACE_PERIOD_SEC = "15",
+            GAME_SAVE_INTERVAL_SEC = "120",
+            GAME_GATE_TIMEOUT_SEC = "30",
+            GAME_MAX_ONLINE = "5000",
+            GAME_MIN_CLIENT_VERSION = "1.2.0",
+            GAME_SAVE_DATA_CHECK = "true",
+        }
+        local fake_loader = {
+            mongo_database_env = function()
+                return { host = "127.0.0.1", port = 27017, password = "pw" }
+            end,
+            env = function(k)
+                return vars[k]
+            end,
+            env_number = function(k)
+                local raw = vars[k]
+                return raw and (tonumber(raw) or raw) or nil
+            end,
+            cluster_peer = function(addr_k)
+                return vars[addr_k]
+            end,
+        }
+
+        local env = schema.env(fake_loader)
+        assert.are.equal("0.0.0.0", env.cluster.bind_host)
+        assert.are.equal(29002, env.cluster.port)
+        assert.are.equal("10.0.0.2:29001", env.cluster.peers.gate)
+        assert.are.equal(29202, env.admin.port)
+        assert.are.equal(15, env.game.grace_period_sec)
+        assert.are.equal(120, env.game.save_interval_sec)
+        assert.are.equal(30, env.game.gate_timeout_sec)
+        assert.are.equal(5000, env.game.max_online)
+        assert.are.equal("1.2.0", env.game.min_client_version)
+        assert.is_true(env.game.save_data_check)
+    end)
+
+    it("main.lua 按严格逆序优雅停机顺序启动全节点服务", function()
+        local calls = {}
+        local start_cb
+        local scope = Scope.new({
+            node = {
+                init = function(fn)
+                    start_cb = fn
                 end,
             },
-            log = { info = function() end, failure = function() end },
-            game = false,
+            ["helper.protobuf"] = {
+                load = function(dir)
+                    calls[#calls + 1] = { "protobuf.load", dir }
+                end,
+            },
+            ["game.datatable"] = {
+                load_dir = function(dir)
+                    calls[#calls + 1] = { "datatable.load_dir", dir }
+                end,
+            },
+            ["network.nodes"] = {
+                open = function(port)
+                    calls[#calls + 1] = { "nodes.open", port }
+                end,
+            },
+            ["etc.cfg"] = {
+                protocol = { schema_dir = "../../proto" },
+                data = { dir = "../../data" },
+                database = { service = "database.game" },
+                topology = { game_nodes = { "game" }, agents_per_game = 2 },
+                cluster = { port = 19002 },
+                admin = { enabled = true, port = 19202 },
+            },
+            main = false,
         })
-        finally(function() scope:restore() end)
+        finally(function()
+            scope:restore()
+        end)
 
-        local Game = require("game")
-        local service = Game:new()
+        assert(loadfile("src/main.lua", "t"))()
+        assert.is_function(start_cb)
 
-        local ping_cmd, ping_bytes = service:handle({ source = 0, session = 0 }, "PingReq",
-            codec.encode_message("PingReq", { client_time = 100 }))
-        assert.are.equal("PingRes", ping_cmd)
-        local ping_res = codec.decode_message("PingRes", ping_bytes)
-        assert.are.equal(100, ping_res.client_time)
-        assert.are.equal(1700000500, ping_res.server_time)
+        local fake_node = {
+            launch = function(_, name, count, params, registered)
+                calls[#calls + 1] = { "launch", name, count, params, registered }
+            end,
+            launch_indexed = function(_, name, count, params)
+                calls[#calls + 1] = { "launch_indexed", name, count, params }
+            end,
+        }
+        start_cb(fake_node)
 
-        local echo1_cmd, echo1_bytes = service:handle({ source = 0, session = 0 }, "EchoReq",
-            codec.encode_message("EchoReq", { player_id = "p-1", message = "first" }))
-        assert.are.equal("EchoRes", echo1_cmd)
-        local echo1 = codec.decode_message("EchoRes", echo1_bytes)
-        assert.are.equal("p-1", echo1.player_id)
-        assert.are.equal("first", echo1.message)
-        assert.are.equal(1, echo1.count)
-
-        local echo2_cmd, echo2_bytes = service:handle({ source = 0, session = 0 }, "EchoReq",
-            codec.encode_message("EchoReq", { player_id = "p-1", message = "second" }))
-        assert.are.equal("EchoRes", echo2_cmd)
-        assert.are.equal(2, codec.decode_message("EchoRes", echo2_bytes).count)
-        assert.is_nil(service.player_locks["p-1"])
-
-        local bad_cmd, _, bad_code = service:handle({ source = 0, session = 0 }, "EchoReq",
-            codec.encode_message("EchoReq", { player_id = "", message = "x" }))
-        assert.is_nil(bad_cmd)
-        assert.are.equal(400, bad_code)
-
-        local unk_cmd, _, unk_code = service:handle({ source = 0, session = 0 }, "MissingReq", "")
-        assert.is_nil(unk_cmd)
-        assert.are.equal(404, unk_code)
+        assert.are.same({
+            { "protobuf.load",      "../../proto" },
+            { "datatable.load_dir", "../../data" },
+            { "launch",             "database.game", 1, nil,                       ".database" },
+            { "launch_indexed",     "agent",         2, nil },
+            { "launch",             "login",         1, nil,                       ".login" },
+            { "nodes.open",         19002 },
+            { "launch",             "admin",         1, { gm_service = ".login" }, ".admin" },
+        }, calls)
     end)
 end)

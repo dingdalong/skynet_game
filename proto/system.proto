@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package game;
+
+enum ErrorCode {
+  OK = 0;
+  BAD_REQUEST = 400;
+  UNAUTHORIZED = 401;
+  FORBIDDEN = 403;
+  NOT_FOUND = 404;
+  SESSION_EXPIRED = 410;
+  PAYLOAD_TOO_LARGE = 413;
+  RATE_LIMITED = 429;
+  INTERNAL_ERROR = 500;
+  SERVER_BUSY = 503;
+
+  BUSY = 1001;
+  VERSION_TOO_OLD = 1002;
+  BANNED = 1003;
+  MAINTENANCE = 1004;
+  NOT_ONLINE = 1005;
+
+  KICK_DUPLICATE_LOGIN = 4001;
+  KICK_SERVER_SHUTDOWN = 4002;
+  KICK_GATE_SHUTDOWN = 4003;
+  KICK_SERVER_RESTARTED = 4004;
+  KICK_BANNED = 4005;
+  KICK_ADMIN = 4006;
+  KICK_IDLE_TIMEOUT = 4007;
+  KICK_PROTOCOL_ERROR = 4008;
+  KICK_SLOW_CONSUMER = 4009;
+
+  DEMO_INVALID_TEXT = 10001;
+}
+
+message ClientInfo {
+  string platform = 1;
+  string device_id = 2;
+  string channel = 3;
+}
+
+message PingReq {
+  uint64 client_time = 1;
+}
+
+message PingRes {
+  uint64 client_time = 1;
+  uint64 server_time = 2;
+}
+
+message LoginReq {
+  string token = 1;
+  string client_version = 2;
+  ClientInfo client_info = 3;
+}
+
+message LoginRes {
+  string player_id = 1;
+  string resume_token = 2;
+  string server_version = 3;
+  uint64 server_time = 4;
+  uint64 maintain_at = 5;
+}
+
+message ReconnectReq {
+  string player_id = 1;
+  string resume_token = 2;
+  uint32 last_sid = 3;
+}
+
+message ReconnectRes {
+  string player_id = 1;
+  string resume_token = 2;
+  uint64 server_time = 3;
+  uint32 head_sid = 4;
+}
+
+message KickPush {
+  int32 reason = 1;
+  bool fatal = 2;
+  string message = 3;
+}
+
+message SystemNoticePush {
+  string title = 1;
+  string content = 2;
+}
+
+message NewDayPush {
+  uint64 server_time = 1;
+  int64 day_index = 2;
+}
+
+message GmReq {
+  string command = 1;
+  string args_json = 2;
+}
+
+message GmRes {
+  string result_json = 1;
+}

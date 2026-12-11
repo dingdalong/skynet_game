@@ -1,17 +1,203 @@
 local Loader = require("config.loader")
 
-local GameConfig = setmetatable({}, { __index = Loader })
+local VALID_ENVS = {
+    dev = true,
+    staging = true,
+    prod = true,
+}
 
----读取游戏服通用默认配置（在底座默认段之上补充 proto_root 协议目录）。
+local VALID_AUTH_MODES = {
+    dev = true,
+    hmac = true,
+}
+
+---@class game.NodeConfig
+---@field name string
+
+---@class game.ProtocolConfig
+---@field schema_dir string
+
+---@class game.DataConfig
+---@field dir string
+
+---@class game.TopologyConfig
+---@field game_nodes string[]
+---@field agents_per_game integer
+
+---@class game.ServerMetaConfig
+---@field open_time integer
+
+---@class game.CalendarConfig
+---@field tz_offset_sec integer
+---@field reset_offset_sec integer
+
+---@class game.AuthConfig
+---@field mode "dev"|"hmac"
+---@field secret string?
+---@field token_ttl_sec integer?
+---@field verifier (string|function)?
+---@field required boolean?
+
+---@class game.GmConfig
+---@field client_enabled boolean
+
+---@class game.AdminConfig
+---@field enabled boolean
+---@field host string
+---@field port integer?
+---@field secret string?
+---@field max_body_bytes integer
+---@field read_timeout_sec number
+---@field metrics_cache_sec number
+---@field metrics_timeout_ticks integer
+---@field signature_window_sec integer
+
+local GameConfig = {}
+
+---@param target any
+---@param mt table
+local function attach_metatable(target, mt)
+    setmetatable(target, mt)
+end
+
+attach_metatable(GameConfig, { __index = Loader })
+
+---@param target table
+---@param source table
+local function merge(target, source)
+    for key, value in pairs(source) do
+        if type(value) == "table" and type(target[key]) == "table" then
+            merge(target[key], value)
+        else
+            target[key] = table.deep_copy(value)
+        end
+    end
+end
+
+---@param value any
+---@param field string
+---@return number
+local function non_negative_finite_number(value, field)
+    if type(value) ~= "number" or value ~= value or value < 0 or value == math.huge then
+        error(string.format("服务器配置 %s 必须是有限非负数", field))
+    end
+    return value
+end
+
+---解析布尔环境变量（支持 `true`/`1`/`false`/`0`，大小写不敏感；非法值原样返回交由校验报错）。
+---@param name string
+---@return boolean|string|nil
+function GameConfig.env_boolean(name)
+    local raw = Loader.env(name)
+    if raw == nil then
+        return nil
+    end
+    local lower = raw:lower()
+    if lower == "true" or lower == "1" then
+        return true
+    end
+    if lower == "false" or lower == "0" then
+        return false
+    end
+    return raw
+end
+
+---读取游戏服通用默认配置（在底座默认段之上补充游戏领域公共段）。
 ---@return table
 function GameConfig.defaults()
     local skynet = require("skynet")
     local defaults = Loader.defaults()
     local proto_root = assert(skynet.getenv("proto_root"), "缺少游戏配置 proto_root")
+    local data_root = assert(skynet.getenv("data_root"), "缺少游戏配置 data_root")
+
+    defaults.runtime.env = "dev"
+    defaults.node = {
+        name = "node",
+    }
     defaults.protocol = {
         schema_dir = proto_root:gsub("/+$", ""),
     }
+    defaults.data = {
+        dir = data_root:gsub("/+$", ""),
+    }
+    defaults.topology = {
+        game_nodes = { "game" },
+        agents_per_game = 2,
+    }
+    defaults.server = {
+        open_time = 0,
+    }
+    defaults.calendar = {
+        tz_offset_sec = 8 * 3600,
+        reset_offset_sec = 0,
+    }
+    defaults.auth = {
+        mode = "hmac",
+        secret = nil,
+        token_ttl_sec = 300,
+        verifier = nil,
+        required = true,
+    }
+    defaults.gm = {
+        client_enabled = false,
+    }
+    defaults.admin = {
+        enabled = true,
+        host = "127.0.0.1",
+        port = nil,
+        secret = nil,
+        max_body_bytes = 1048576,
+        read_timeout_sec = 5,
+        metrics_cache_sec = 1,
+        metrics_timeout_ticks = 500,
+        signature_window_sec = 60,
+    }
     return defaults
+end
+
+---读取游戏领域公共环境变量覆盖。
+---@return table
+function GameConfig.game_env()
+    local env = {}
+
+    local game_env = Loader.env("GAME_ENV")
+    if game_env ~= nil then
+        env.runtime = { env = game_env }
+    end
+
+    local node_name = Loader.env("NODE_NAME")
+    if node_name ~= nil then
+        env.node = { name = node_name }
+    end
+
+    local auth_mode = Loader.env("AUTH_MODE")
+    local auth_secret = Loader.secret_file("AUTH_SECRET_FILE", { field = "auth.secret" })
+    if auth_mode ~= nil or auth_secret ~= nil then
+        env.auth = {
+            mode = auth_mode,
+            secret = auth_secret,
+        }
+    end
+
+    local gm_client_enabled = GameConfig.env_boolean("GM_CLIENT_ENABLED")
+    if gm_client_enabled ~= nil then
+        env.gm = { client_enabled = gm_client_enabled }
+    end
+
+    local admin_enabled = GameConfig.env_boolean("ADMIN_ENABLED")
+    local admin_host = Loader.env("ADMIN_HOST")
+    local admin_port = Loader.env_number("ADMIN_PORT")
+    local admin_secret = Loader.secret_file("ADMIN_SECRET_FILE", { field = "admin.secret" })
+    if admin_enabled ~= nil or admin_host ~= nil or admin_port ~= nil or admin_secret ~= nil then
+        env.admin = {
+            enabled = admin_enabled,
+            host = admin_host,
+            port = admin_port,
+            secret = admin_secret,
+        }
+    end
+
+    return env
 end
 
 ---构造游戏服默认 MongoDB 连接配置。
@@ -22,12 +208,147 @@ function GameConfig.mongo_database(service_name, port)
     return Loader.mongo_database("skynet_game", service_name or "database.game", port)
 end
 
+---@param topology table
+local function validate_topology(topology)
+    local game_nodes = Loader.table_field(topology.game_nodes, "topology.game_nodes")
+    local count = #game_nodes
+    assert(count >= 1, "服务器配置 topology.game_nodes 必须是非空数组")
+    local seen = {}
+    local total_keys = 0
+    for key in pairs(game_nodes) do
+        total_keys = total_keys + 1
+        assert(
+            type(key) == "number" and math.type(key) == "integer" and key >= 1 and key <= count,
+            "服务器配置 topology.game_nodes 必须是连续数组"
+        )
+    end
+    assert(total_keys == count, "服务器配置 topology.game_nodes 必须是连续数组")
+    for index = 1, count do
+        local name = Loader.string_field(game_nodes[index], "topology.game_nodes[" .. index .. "]")
+        assert(not seen[name], "服务器配置 topology.game_nodes 存在重复节点名: " .. name)
+        seen[name] = true
+    end
+    Loader.integer_field(topology.agents_per_game, "topology.agents_per_game", 1)
+end
+
+---@param auth table
+---@param env_name string
+local function validate_auth(auth, env_name)
+    assert(VALID_AUTH_MODES[auth.mode], "服务器配置 auth.mode 必须是 dev 或 hmac")
+    if auth.required ~= nil then
+        Loader.boolean_field(auth.required, "auth.required")
+    end
+    if auth.token_ttl_sec ~= nil then
+        Loader.integer_field(auth.token_ttl_sec, "auth.token_ttl_sec", 1)
+    end
+    if auth.verifier ~= nil then
+        local vtype = type(auth.verifier)
+        assert(
+            vtype == "function" or (vtype == "string" and auth.verifier ~= ""),
+            "服务器配置 auth.verifier 必须是函数或非空模块名"
+        )
+    end
+    if env_name == "prod" and auth.mode == "dev" then
+        error("生产环境禁止使用 auth.mode=dev")
+    end
+    if auth.secret ~= nil then
+        Loader.string_field(auth.secret, "auth.secret")
+    elseif auth.required ~= false and auth.mode == "hmac" and auth.verifier == nil then
+        error("服务器配置 auth.secret 必须是非空字符串")
+    end
+end
+
+---@param admin table
+local function validate_admin(admin)
+    if admin.enabled == nil then
+        admin.enabled = true
+    else
+        Loader.boolean_field(admin.enabled, "admin.enabled")
+    end
+    if admin.host == nil then
+        admin.host = "127.0.0.1"
+    else
+        Loader.string_field(admin.host, "admin.host")
+    end
+    if admin.enabled then
+        Loader.integer_field(admin.port, "admin.port", 1, 65535)
+    elseif admin.port ~= nil then
+        Loader.integer_field(admin.port, "admin.port", 0, 65535)
+    end
+    if admin.secret ~= nil then
+        Loader.string_field(admin.secret, "admin.secret")
+    end
+    if admin.max_body_bytes ~= nil then
+        Loader.integer_field(admin.max_body_bytes, "admin.max_body_bytes", 0)
+    end
+    if admin.read_timeout_sec ~= nil then
+        non_negative_finite_number(admin.read_timeout_sec, "admin.read_timeout_sec")
+    end
+    if admin.metrics_cache_sec ~= nil then
+        non_negative_finite_number(admin.metrics_cache_sec, "admin.metrics_cache_sec")
+    end
+    if admin.metrics_timeout_ticks ~= nil then
+        Loader.integer_field(admin.metrics_timeout_ticks, "admin.metrics_timeout_ticks", 1)
+    end
+    if admin.signature_window_sec ~= nil then
+        Loader.integer_field(admin.signature_window_sec, "admin.signature_window_sec", 1)
+    end
+end
+
 ---游戏领域级配置校验。
 ---@param config table
 function GameConfig.validate_game(config)
+    local runtime = Loader.table_field(config.runtime, "runtime")
+    if runtime.env == nil then
+        runtime.env = "dev"
+    else
+        local env_name = Loader.string_field(runtime.env, "runtime.env")
+        assert(VALID_ENVS[env_name], "服务器配置 runtime.env 必须是 dev、staging 或 prod")
+    end
+    local env_name = runtime.env
+
+    if config.node ~= nil then
+        local node = Loader.table_field(config.node, "node")
+        Loader.string_field(node.name, "node.name")
+    end
     if config.protocol ~= nil then
         local protocol = Loader.table_field(config.protocol, "protocol")
         Loader.string_field(protocol.schema_dir, "protocol.schema_dir")
+    end
+    if config.data ~= nil then
+        local data = Loader.table_field(config.data, "data")
+        Loader.string_field(data.dir, "data.dir")
+    end
+    if config.topology ~= nil then
+        validate_topology(Loader.table_field(config.topology, "topology"))
+    end
+    if config.server ~= nil then
+        local server = Loader.table_field(config.server, "server")
+        if server.open_time ~= nil then
+            Loader.integer_field(server.open_time, "server.open_time", 0)
+        end
+    end
+    if config.calendar ~= nil then
+        local calendar = Loader.table_field(config.calendar, "calendar")
+        Loader.integer_field(calendar.tz_offset_sec, "calendar.tz_offset_sec", -43200, 50400)
+        Loader.integer_field(calendar.reset_offset_sec, "calendar.reset_offset_sec", 0, 86399)
+    end
+    if config.gm ~= nil then
+        local gm = Loader.table_field(config.gm, "gm")
+        if gm.client_enabled == nil then
+            gm.client_enabled = false
+        else
+            Loader.boolean_field(gm.client_enabled, "gm.client_enabled")
+        end
+        if env_name == "prod" and gm.client_enabled then
+            error("生产环境禁止开启 gm.client_enabled")
+        end
+    end
+    if config.auth ~= nil then
+        validate_auth(Loader.table_field(config.auth, "auth"), env_name)
+    end
+    if config.admin ~= nil then
+        validate_admin(Loader.table_field(config.admin, "admin"))
     end
 end
 
@@ -36,10 +357,14 @@ end
 local function wrap_schema(schema)
     return {
         env = function()
+            local env = GameConfig.game_env()
             if type(schema) == "table" and schema.env then
-                return schema.env(GameConfig)
+                local extra = schema.env(GameConfig)
+                if type(extra) == "table" then
+                    merge(env, extra)
+                end
             end
-            return {}
+            return env
         end,
         normalize = function(config)
             if type(schema) == "table" and schema.normalize then

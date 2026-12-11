@@ -8,7 +8,7 @@ Talk to me ELI5 by default and go deeper if I ask.
 - **第 1 层 `server/skynet_base/`**：跨项目通用 Skynet + Lua 5.5 底座（节点、服务、RPC、热修、`config.loader`、`database.base`、`cluster.auth`、`helper/*`、测试与格式化工具链）。
   - 严禁在 `server/skynet_base/` 引入任何游戏业务语义、协议或专有路径，也严禁为其开设本仓定制分支。
   - 修改底座前先 `git -C server/skynet_base switch main`，遵循「本地联调验证 → 推底座 `main` 等 CI 变绿 → 打新 tag → 本仓切回该 tag」四步纪律（详见 [skynet_base README](server/skynet_base/README.md#六跨项目-submodule-协作与防分叉纪律)）。
-- **第 2 层 `server/game_sdk/`**：本游戏领域多个节点共用的配置入口（`game.config`）、Protobuf 信封编解码（`game.codec`）、MongoDB 游戏库基类（`database.game`）与后续游戏公共模块（玩家会话、配表、房间/场景等）。
+- **第 2 层 `server/game_sdk/`**：本游戏领域多个节点共用的配置入口（`game.config`）、16B 固定二进制帧头与 Protobuf 编解码（`game.protocol`）、MongoDB 游戏库基类（`database.game`）与后续游戏公共模块（玩家会话、配表、房间/场景等）。
 - **第 3 层 `server/<节点>/`**（当前为 `gate` 与 `game`）：具体游戏服节点，互不跨目录引用源码；节点间通过 Skynet Cluster 通信（内网互信统一显式声明 `cluster.auth = "none"`）。
 - **`proto/`**：客户端与服务端共享的 Protobuf 协议定义（入口 `proto/schema.proto`）。
 

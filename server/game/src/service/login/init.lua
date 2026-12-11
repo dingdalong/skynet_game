@@ -1,0 +1,691 @@
+local skynet = require("skynet")
+local cluster = require("skynet.cluster")
+local class = require("class")
+local base_error = require("base_error")
+local log = require("log")
+local protobuf = require("helper.protobuf")
+local crypto = require("helper.crypto")
+local TokenBucket = require("helper.token_bucket")
+local Timer = require("helper.timer")
+local Metrics = require("helper.metrics")
+local network_rpc = require("network.rpc")
+local nodes = require("network.nodes")
+local protocol = require("game.protocol")
+local game_error = require("game.error")
+local datatable = require("game.datatable")
+local auth = require("game.auth")
+local GameId = require("game.id")
+local route = require("game.route")
+local clock = require("game.clock")
+local push = require("game.push")
+local audit = require("game.audit")
+
+local GATE_CHECK_INTERVAL_SEC = 5
+local ONLINE_QUERY_TIMEOUT_TICKS = 150
+
+---@class game.GateLivenessEntry
+---@field gate_node string
+---@field gate_service string
+---@field gate_boot string
+---@field last_seen number
+
+---@class game.MaintenanceState
+---@field enabled boolean
+---@field maintain_at integer
+---@field whitelist table<string, boolean>
+
+---@class game.LoginService
+---@field new fun(self: game.LoginService): game.LoginService
+---@field config table?
+---@field boot_id string?
+---@field id_gen game.Id?
+---@field login_bucket helper.TokenBucket?
+---@field timer helper.Timer?
+---@field gates table<string, game.GateLivenessEntry>
+---@field maintenance_state game.MaintenanceState
+---@field in_flight_accounts table<string, boolean>
+---@field gate_check_timer_id integer?
+---@field topology_hash string?
+---@field login_ok_total integer
+---@field login_fail_total integer
+local Login = class()
+
+Login.commands = {
+    login = true,
+    reconnect = true,
+    ping = true,
+    maintenance = true,
+    set_ban = true,
+    online_count = true,
+    gm_execute = true,
+}
+
+local ACCOUNT_GUARD_MT = {
+    __close = function(guard)
+        guard.owner.in_flight_accounts[guard.account] = nil
+    end,
+}
+
+---@param raw string?
+---@return integer[]?
+local function parse_semver_parts(raw)
+    if type(raw) ~= "string" or raw == "" then
+        return nil
+    end
+    local core = raw:gsub("^v", ""):match("^([0-9%.]+)")
+    if not core or core == "" then
+        return nil
+    end
+    local parts = {}
+    for seg in core:gmatch("%d+") do
+        local num = math.tointeger(seg)
+        if num == nil then
+            return nil
+        end
+        parts[#parts + 1] = num
+    end
+    if #parts == 0 then
+        return nil
+    end
+    return parts
+end
+
+---@param client_version string?
+---@param min_version string?
+---@return boolean
+local function version_at_least(client_version, min_version)
+    if type(min_version) ~= "string" or min_version == "" then
+        return true
+    end
+    local actual = parse_semver_parts(client_version)
+    local required = parse_semver_parts(min_version)
+    if not required then
+        return true
+    end
+    if not actual then
+        return false
+    end
+    local len = #actual > #required and #actual or #required
+    for i = 1, len do
+        local a = actual[i] or 0
+        local b = required[i] or 0
+        if a ~= b then
+            return a > b
+        end
+    end
+    return true
+end
+
+---@param gate_node string
+---@param gate_service string
+---@return string
+local function gate_key(gate_node, gate_service)
+    return gate_node .. "\0" .. gate_service
+end
+
+---@param list table?
+---@return table<string, boolean>
+local function normalize_whitelist(list)
+    local set = {}
+    if type(list) ~= "table" then
+        return set
+    end
+    for k, v in pairs(list) do
+        if type(k) == "number" and type(v) == "string" and v ~= "" then
+            set[v] = true
+        elseif type(k) == "string" and k ~= "" and v == true then
+            set[k] = true
+        end
+    end
+    return set
+end
+
+function Login:ctor()
+    self.config = nil
+    self.boot_id = nil
+    self.id_gen = nil
+    self.login_bucket = nil
+    self.timer = nil
+    self.gates = {}
+    self.maintenance_state = {
+        enabled = false,
+        maintain_at = 0,
+        whitelist = {},
+    }
+    self.in_flight_accounts = {}
+    self.gate_check_timer_id = nil
+    self.topology_hash = nil
+    self.login_ok_total = 0
+    self.login_fail_total = 0
+end
+
+function Login:init()
+    self.config = require("etc.cfg")
+    protobuf.attach()
+    protocol.attach()
+    game_error.attach()
+    datatable.attach()
+
+    local game_cfg = self.config.game
+    self.boot_id = crypto.random_hex(16)
+    self.id_gen = GameId:new()
+    self.login_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
+    self.timer = Timer:new({ log_tag = "login" })
+    self.topology_hash = route.topology_hash(self.config.topology)
+    self.gate_check_timer_id = self.timer:every(GATE_CHECK_INTERVAL_SEC, self, "_check_stale_gates")
+
+    ---@diagnostic disable-next-line: missing-parameter
+    cluster.register("login")
+    log.info(
+        "login",
+        "init",
+        "登录服务已就绪 node=%s boot_id=%s topology_hash=%s",
+        self.config.node.name,
+        self.boot_id,
+        self.topology_hash
+    )
+end
+
+---@return boolean
+function Login:close()
+    if self.timer then
+        self.timer:close()
+    end
+    datatable.detach()
+    return true
+end
+
+---@return number
+function Login:_monotonic_sec()
+    return skynet.now() / 100
+end
+
+---@param game_node string
+---@param agent_service string
+---@return network.RpcAddress
+function Login:_agent_target(game_node, agent_service)
+    if game_node == self.config.node.name then
+        return "." .. agent_service
+    end
+    return network_rpc.remote(game_node, "@" .. agent_service)
+end
+
+---@return { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }
+function Login:_query_online_stats()
+    local targets = {}
+    local count = self.config.topology.agents_per_game
+    for i = 1, count do
+        local name = "agent_" .. i
+        targets[name] = "." .. name
+    end
+    local results = network_rpc.select_call(targets, ONLINE_QUERY_TIMEOUT_TICKS, "online")
+    local total_online = 0
+    local total_loaded = 0
+    local per_agent = {}
+    for name, item in pairs(results) do
+        if item.code == base_error.succ and type(item.value) == "table" then
+            local online = item.value.online or 0
+            local loaded = item.value.loaded or 0
+            total_online = total_online + online
+            total_loaded = total_loaded + loaded
+            per_agent[name] = { online = online, loaded = loaded }
+        end
+    end
+    return {
+        online = total_online,
+        loaded = total_loaded,
+        agents = per_agent,
+    }
+end
+
+---@param gate_node string
+---@param gate_service string
+---@param old_boot string
+function Login:_notify_gate_lost(gate_node, gate_service, old_boot)
+    local count = self.config.topology.agents_per_game
+    for i = 1, count do
+        network_rpc.send(".agent_" .. i, "gate_lost", gate_node, gate_service, old_boot)
+    end
+end
+
+function Login:_check_stale_gates()
+    local now = self:_monotonic_sec()
+    local timeout = self.config.game.gate_timeout_sec
+    local expired = {}
+    for key, entry in pairs(self.gates) do
+        if (now - entry.last_seen) > timeout then
+            expired[#expired + 1] = { key = key, entry = entry }
+        end
+    end
+    for i = 1, #expired do
+        local item = expired[i]
+        self.gates[item.key] = nil
+        local entry = item.entry
+        log.warn(
+            "login",
+            "gate_timeout",
+            "网关失联超时 gate_node=%s gate_service=%s gate_boot=%s",
+            entry.gate_node,
+            entry.gate_service,
+            entry.gate_boot
+        )
+        network_rpc.invalidate(entry.gate_node)
+        self:_notify_gate_lost(entry.gate_node, entry.gate_service, entry.gate_boot)
+    end
+end
+
+---@param account string
+---@param acc table?
+---@return boolean allowed
+function Login:_check_maintenance_allowed(account, acc)
+    if not self.maintenance_state.enabled then
+        return true
+    end
+    if self.maintenance_state.whitelist[account] == true then
+        return true
+    end
+    if type(acc) == "table" and acc.is_gm == true then
+        return true
+    end
+    return false
+end
+
+---@param _ base.CommandContext
+---@param req table
+---@return table
+function Login:login(_, req)
+    if
+        type(req) ~= "table"
+        or type(req.gate_node) ~= "string"
+        or req.gate_node == ""
+        or type(req.gate_service) ~= "string"
+        or req.gate_service == ""
+        or type(req.gate_boot) ~= "string"
+        or req.gate_boot == ""
+        or type(req.session_id) ~= "number"
+    then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.BAD_REQUEST, error = "invalid login request" }
+    end
+
+    if not self.login_bucket:allow() then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "login rate limited" }
+    end
+
+    local stats = self:_query_online_stats()
+    if stats.online >= self.config.game.max_online then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "server online limit reached" }
+    end
+
+    local auth_ok, account_or_err = auth.verify(req.token, self.config.auth)
+    if not auth_ok then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.UNAUTHORIZED, error = tostring(account_or_err or "unauthorized") }
+    end
+    local account = account_or_err
+
+    if not version_at_least(req.client_version, self.config.game.min_client_version) then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.VERSION_TOO_OLD, error = "client version too old" }
+    end
+
+    if self.in_flight_accounts[account] then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.BUSY, error = "login in progress" }
+    end
+    self.in_flight_accounts[account] = true
+    local _guard <close> = setmetatable({ owner = self, account = account }, ACCOUNT_GUARD_MT)
+    local _ = _guard
+
+    local find_code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
+    if find_code ~= base_error.succ then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "account lookup failed" }
+    end
+
+    if not self:_check_maintenance_allowed(account, acc) then
+        self.login_fail_total = self.login_fail_total + 1
+        return {
+            ok = false,
+            code = game_error.MAINTENANCE,
+            error = "server under maintenance",
+            maintain_at = self.maintenance_state.maintain_at,
+        }
+    end
+
+    if acc == nil then
+        local ok_id, new_pid = pcall(self.id_gen.next_id, self.id_gen, "player_id")
+        if not ok_id or type(new_pid) ~= "string" or new_pid == "" then
+            log.failure("login", "next_id", new_pid)
+            self.login_fail_total = self.login_fail_total + 1
+            return { ok = false, code = game_error.INTERNAL_ERROR, error = "allocate player_id failed" }
+        end
+
+        local upsert_code, doc = network_rpc.call_no_timeout(".database", "find_and_modify", "accounts", {
+            query = { account = account },
+            update = {
+                ["$setOnInsert"] = {
+                    account = account,
+                    player_id = new_pid,
+                    created_at = clock.now(),
+                    ban_until = 0,
+                    is_gm = false,
+                },
+            },
+            upsert = true,
+            new = true,
+        })
+        if upsert_code ~= base_error.succ or type(doc) ~= "table" or type(doc.player_id) ~= "string" then
+            self.login_fail_total = self.login_fail_total + 1
+            return { ok = false, code = game_error.INTERNAL_ERROR, error = "account creation failed" }
+        end
+        acc = doc
+    end
+
+    if acc.ban_until and acc.ban_until > clock.now() then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.BANNED, error = "account banned" }
+    end
+
+    -- 二次检查维护状态，防止 DB 让出期间进入维护模式。
+    if not self:_check_maintenance_allowed(account, acc) then
+        self.login_fail_total = self.login_fail_total + 1
+        return {
+            ok = false,
+            code = game_error.MAINTENANCE,
+            error = "server under maintenance",
+            maintain_at = self.maintenance_state.maintain_at,
+        }
+    end
+
+    local player_id = acc.player_id
+    local game_node, agent_service = route.locate(player_id, self.config.topology)
+    local target = self:_agent_target(game_node, agent_service)
+
+    local rpc_code, res = network_rpc.call(target, "login", {
+        player_id = player_id,
+        account = account,
+        gate_node = req.gate_node,
+        gate_service = req.gate_service,
+        gate_boot = req.gate_boot,
+        session_id = req.session_id,
+        seq = req.seq or 0,
+        ip = req.ip,
+        client_version = req.client_version,
+        client_info = req.client_info,
+        maintain_at = self.maintenance_state.maintain_at or 0,
+        is_gm = acc.is_gm == true,
+    })
+
+    if rpc_code ~= base_error.succ then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "agent login rpc failed" }
+    end
+    if type(res) ~= "table" or not res.ok then
+        self.login_fail_total = self.login_fail_total + 1
+        return {
+            ok = false,
+            code = (type(res) == "table" and res.code) or game_error.INTERNAL_ERROR,
+            error = (type(res) == "table" and res.error) or "agent login rejected",
+        }
+    end
+
+    self.login_ok_total = self.login_ok_total + 1
+    audit.emit("login", {
+        player_id = player_id,
+        account = account,
+        ip = req.ip or "",
+        gate_node = req.gate_node,
+        game_node = game_node,
+        agent_service = agent_service,
+    })
+
+    return {
+        ok = true,
+        player_id = player_id,
+        game_node = game_node,
+        agent_service = agent_service,
+    }
+end
+
+---@param _ base.CommandContext
+---@param req table
+---@return table
+function Login:reconnect(_, req)
+    if type(req) ~= "table" or type(req.player_id) ~= "string" or req.player_id == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "invalid reconnect request" }
+    end
+
+    local game_node, agent_service = route.locate(req.player_id, self.config.topology)
+    local target = self:_agent_target(game_node, agent_service)
+    local rpc_code, res = network_rpc.call(target, "reconnect", req)
+    if rpc_code ~= base_error.succ then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "agent reconnect rpc failed" }
+    end
+    if type(res) ~= "table" or not res.ok then
+        return {
+            ok = false,
+            code = (type(res) == "table" and res.code) or game_error.SESSION_EXPIRED,
+            error = (type(res) == "table" and res.error) or "session expired",
+        }
+    end
+    return {
+        ok = true,
+        player_id = req.player_id,
+        game_node = game_node,
+        agent_service = agent_service,
+    }
+end
+
+---@param _ base.CommandContext
+---@param gate_node string
+---@param gate_service string
+---@param gate_boot string
+---@param remote_topo_hash string?
+---@return table
+function Login:ping(_, gate_node, gate_service, gate_boot, remote_topo_hash)
+    assert(type(gate_node) == "string" and gate_node ~= "", "gate_node 必须是非空字符串")
+    assert(type(gate_service) == "string" and gate_service ~= "", "gate_service 必须是非空字符串")
+    assert(type(gate_boot) == "string" and gate_boot ~= "", "gate_boot 必须是非空字符串")
+
+    local key = gate_key(gate_node, gate_service)
+    local prev = self.gates[key]
+    if prev and prev.gate_boot ~= gate_boot then
+        log.warn(
+            "login",
+            "ping",
+            "检测到网关重启 gate_node=%s gate_service=%s old_boot=%s new_boot=%s",
+            gate_node,
+            gate_service,
+            prev.gate_boot,
+            gate_boot
+        )
+        nodes.reconnect(gate_node)
+        network_rpc.invalidate(gate_node)
+        self:_notify_gate_lost(gate_node, gate_service, prev.gate_boot)
+    end
+
+    self.gates[key] = {
+        gate_node = gate_node,
+        gate_service = gate_service,
+        gate_boot = gate_boot,
+        last_seen = self:_monotonic_sec(),
+    }
+
+    return {
+        game_node = self.config.node.name,
+        game_boot = self.boot_id,
+        topology_hash = self.topology_hash,
+        topology_match = (remote_topo_hash == self.topology_hash),
+        server_time = clock.now_ms(),
+    }
+end
+
+---@param _ base.CommandContext?
+---@param enabled boolean
+---@param opts { maintain_at: integer?, whitelist: table? }?
+---@return game.MaintenanceState
+function Login:maintenance(_, enabled, opts)
+    self.maintenance_state.enabled = enabled == true
+    if type(opts) == "table" then
+        if opts.maintain_at ~= nil then
+            self.maintenance_state.maintain_at = math.tointeger(opts.maintain_at) or 0
+        end
+        if opts.whitelist ~= nil then
+            self.maintenance_state.whitelist = normalize_whitelist(opts.whitelist)
+        end
+    end
+    return table.deep_copy(self.maintenance_state)
+end
+
+---@param _ base.CommandContext?
+---@param account_or_player_id string
+---@param ban_until integer
+---@return table
+function Login:set_ban(_, account_or_player_id, ban_until)
+    if type(account_or_player_id) ~= "string" or account_or_player_id == "" then
+        return { ok = false, error = "account_or_player_id required" }
+    end
+    local until_ts = tonumber(ban_until)
+    if type(until_ts) ~= "number" or until_ts % 1 ~= 0 or until_ts < 0 then
+        return { ok = false, error = "ban_until must be non-negative integer" }
+    end
+    until_ts = math.tointeger(until_ts) or 0
+
+    local code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account_or_player_id })
+    if code ~= base_error.succ then
+        return { ok = false, error = "account query failed" }
+    end
+    if not acc then
+        code, acc = network_rpc.call(".database", "find_one", "accounts", { player_id = account_or_player_id })
+        if code ~= base_error.succ then
+            return { ok = false, error = "account query failed" }
+        end
+    end
+    if not acc then
+        return { ok = false, error = "account not found" }
+    end
+
+    local upd_code, matched = network_rpc.call_no_timeout(
+        ".database",
+        "update_fields",
+        "accounts",
+        { account = acc.account },
+        { ban_until = until_ts },
+        { upsert = false }
+    )
+    if upd_code ~= base_error.succ or matched ~= 1 then
+        return { ok = false, error = "update ban_until failed" }
+    end
+
+    if until_ts > clock.now() and type(acc.player_id) == "string" and acc.player_id ~= "" then
+        push.kick(acc.player_id, game_error.KICK_BANNED, true, "account banned")
+    end
+
+    audit.emit("ban", {
+        account = acc.account,
+        player_id = acc.player_id,
+        ban_until = until_ts,
+    })
+
+    return {
+        ok = true,
+        account = acc.account,
+        player_id = acc.player_id,
+        ban_until = until_ts,
+    }
+end
+
+---@param _ base.CommandContext
+---@return table
+function Login:online_count(_)
+    return self:_query_online_stats()
+end
+
+---@param _ base.CommandContext
+---@param command string
+---@param args table?
+---@return table
+function Login:gm_execute(_, command, args)
+    if type(command) ~= "string" or command == "" then
+        return { ok = false, error = "gm command required" }
+    end
+    local params = type(args) == "table" and args or {}
+    audit.emit("gm", {
+        command = command,
+        args = params,
+    })
+
+    if command == "online" then
+        return { ok = true, result = self:_query_online_stats() }
+    end
+
+    if command == "kick" then
+        local pid = params.player_id
+        if type(pid) ~= "string" or pid == "" then
+            return { ok = false, error = "player_id required" }
+        end
+        local reason = tonumber(params.reason) or game_error.KICK_ADMIN
+        local fatal = params.fatal ~= false
+        local message = type(params.message) == "string" and params.message or "kicked by admin"
+        push.kick(pid, math.tointeger(reason) or game_error.KICK_ADMIN, fatal, message)
+        return { ok = true, result = { player_id = pid, kicked = true } }
+    end
+
+    if command == "broadcast" then
+        local title = type(params.title) == "string" and params.title or ""
+        local content = type(params.content) == "string" and params.content or ""
+        if content == "" then
+            return { ok = false, error = "content required" }
+        end
+        push.broadcast("SystemNoticePush", {
+            title = title,
+            content = content,
+        })
+        return { ok = true, result = { broadcast = true } }
+    end
+
+    if command == "maintenance" then
+        local state = self:maintenance(nil, params.enabled == true, {
+            maintain_at = params.maintain_at,
+            whitelist = params.whitelist,
+        })
+        return { ok = true, result = state }
+    end
+
+    if command == "ban" then
+        return self:set_ban(nil, params.account or params.player_id, params.ban_until or 0)
+    end
+
+    if type(params.player_id) == "string" and params.player_id ~= "" then
+        local game_node, agent_service = route.locate(params.player_id, self.config.topology)
+        local target = self:_agent_target(game_node, agent_service)
+        local rpc_code, res = network_rpc.call(target, "player_gm", params.player_id, command, params)
+        if rpc_code ~= base_error.succ then
+            return { ok = false, error = "player_gm rpc failed" }
+        end
+        return res
+    end
+
+    return { ok = false, error = "unknown_command" }
+end
+
+---@param service_label string
+---@return helper.MetricFamily[]
+function Login:metrics(service_label)
+    local reg = Metrics:new({ service = service_label })
+    reg:define("login_requests_total", "counter", "Total number of login attempts processed")
+    reg:define("login_gates_connected", "gauge", "Number of active gate nodes reporting heartbeats")
+    reg:inc("login_requests_total", { status = "ok" }, self.login_ok_total)
+    reg:inc("login_requests_total", { status = "fail" }, self.login_fail_total)
+    local gate_count = 0
+    for _ in pairs(self.gates) do
+        gate_count = gate_count + 1
+    end
+    reg:set("login_gates_connected", nil, gate_count)
+    return reg:export()
+end
+
+return Login
