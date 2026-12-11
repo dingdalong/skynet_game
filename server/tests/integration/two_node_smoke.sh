@@ -62,35 +62,35 @@ start_nodes() {
 
     (
         cd "$server_dir/game"
-        NODE_CONTROL_DIR="$ctrl_game" \
-        DATA_DIR="$data_dir" \
-        MONGO_HOST="${MONGO_HOST:-127.0.0.1}" \
-        MONGO_PORT="${MONGO_PORT:-27017}" \
-        MONGO_ROOT_PASSWORD_FILE="$password_file" \
-        AUTH_MODE="hmac" \
-        AUTH_SECRET_FILE="$auth_secret_file" \
-        ADMIN_SECRET_FILE="$admin_secret_file" \
-        GAME_ADMIN_PORT="19202" \
-        CLUSTER_BIND_HOST="127.0.0.1" \
-        GAME_CLUSTER_PORT="19002" \
-        GATE_ADDR="127.0.0.1:19001" \
-            ../skynet_base/3rd/skynet/skynet etc/config
+        export NODE_CONTROL_DIR="$ctrl_game"
+        export DATA_DIR="$data_dir"
+        export MONGO_HOST="${MONGO_HOST:-127.0.0.1}"
+        export MONGO_PORT="${MONGO_PORT:-27017}"
+        export MONGO_ROOT_PASSWORD_FILE="$password_file"
+        export AUTH_MODE="hmac"
+        export AUTH_SECRET_FILE="$auth_secret_file"
+        export ADMIN_SECRET_FILE="$admin_secret_file"
+        export GAME_ADMIN_PORT="19202"
+        export CLUSTER_BIND_HOST="127.0.0.1"
+        export GAME_CLUSTER_PORT="19002"
+        export GATE_ADDR="127.0.0.1:19001"
+        exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$game_log" 2>&1 &
     game_pid=$!
     wait_ready "$game_pid" "$ctrl_game/skynet-ready"
 
     (
         cd "$server_dir/gate"
-        NODE_CONTROL_DIR="$ctrl_gate" \
-        ADMIN_SECRET_FILE="$admin_secret_file" \
-        GATE_ADMIN_PORT="19201" \
-        CLUSTER_BIND_HOST="127.0.0.1" \
-        GATE_CLUSTER_PORT="19001" \
-        GAME_ADDR="127.0.0.1:19002" \
-        GATE_WS_HOST="127.0.0.1" \
-        GATE_WS_PORT="19100" \
-        GATE_WS_PATH="/ws" \
-            ../skynet_base/3rd/skynet/skynet etc/config
+        export NODE_CONTROL_DIR="$ctrl_gate"
+        export ADMIN_SECRET_FILE="$admin_secret_file"
+        export GATE_ADMIN_PORT="19201"
+        export CLUSTER_BIND_HOST="127.0.0.1"
+        export GATE_CLUSTER_PORT="19001"
+        export GAME_ADDR="127.0.0.1:19002"
+        export GATE_WS_HOST="127.0.0.1"
+        export GATE_WS_PORT="19100"
+        export GATE_WS_PATH="/ws"
+        exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$gate_log" 2>&1 &
     gate_pid=$!
     wait_ready "$gate_pid" "$ctrl_gate/skynet-ready"

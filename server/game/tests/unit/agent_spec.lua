@@ -110,7 +110,10 @@ local function setup_agent(opts)
     local forked_tasks = {}
     local defer_fork = opts.defer_fork == true
     local fail_save_pids = opts.fail_save_pids or {}
+    local fail_ack_ids = opts.fail_ack_ids or {}
     local db_find_hook = opts.db_find_hook
+    local inbox_find_hook = opts.inbox_find_hook
+    local inbox_ack_hook = opts.inbox_ack_hook
     local db_update_calls = 0
 
     local cfg = {
@@ -250,7 +253,11 @@ local function setup_agent(opts)
                     return base_error.succ, doc and table.deep_copy(doc) or nil
                 end
                 if target == ".database" and cmd == "find" and col == "pending_ops" then
-                    return base_error.succ, table.deep_copy(pending_ops[filter.player_id] or {})
+                    local rows = table.deep_copy(pending_ops[filter.player_id] or {})
+                    if inbox_find_hook then
+                        inbox_find_hook(filter.player_id)
+                    end
+                    return base_error.succ, rows
                 end
                 return base_error.succ, { ok = true }
             end,
@@ -281,6 +288,12 @@ local function setup_agent(opts)
                     return base_error.succ, 1
                 end
                 if target == ".database" and cmd == "delete_one" and col == "pending_ops" then
+                    if inbox_ack_hook then
+                        inbox_ack_hook(arg1._id)
+                    end
+                    if fail_ack_ids[arg1._id] then
+                        return base_error.call_fail, 0
+                    end
                     for pid, list in pairs(pending_ops) do
                         local kept = {}
                         for i = 1, #list do
@@ -345,6 +358,7 @@ local function setup_agent(opts)
         rpc_calls = rpc_calls,
         audits = audits,
         fail_save_pids = fail_save_pids,
+        fail_ack_ids = fail_ack_ids,
         collect_delivered_frames = collect_delivered_frames,
         publish_datatable_reload = function(names)
             for _, list in pairs(multicast_subs) do
@@ -1173,18 +1187,42 @@ describe("agent service", function()
             seq = 3,
         }).ok)
 
-        -- 3. Agent:_on_grace_timeout 途中抛异常 -> <close> 自动清理 busy[pid]
+        -- 3. Agent:_on_grace_timeout 中 flush_save 抛异常 -> xpcall 捕获、保留玩家并排期重试，恢复后成功卸载
         env.service:disconnect({}, "100051", "gate", "gate", "boot-1", 2)
         local orig_flush = p.flush_save
         p.flush_save = function()
             error("simulated grace flush crash")
         end
-        local ok_grace = pcall(env.service.timer.advance, env.service.timer, 10)
-        assert.is_false(ok_grace)
+        env.service.timer:advance(10)
         assert.is_nil(env.service.busy["100051"])
         assert.is_true(p.logged_out)
         assert.are.equal(p, env.service.players["100051"])
+        assert.is_not_nil(p.grace_timer_id)
+
         p.flush_save = orig_flush
+        env.service.timer:advance(5)
+        assert.is_nil(env.service.players["100051"])
+
+        -- 4. Agent:_on_grace_timeout 在 flush_save 之外抛异常 -> <close> 忙锁仍自动释放
+        assert.is_true(env.service:login({}, {
+            player_id = "100051",
+            account = "crash_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 3,
+            seq = 4,
+        }).ok)
+        local p2 = env.service.players["100051"]
+        env.service:disconnect({}, "100051", "gate", "gate", "boot-1", 3)
+        local orig_check = p2.check_unsaved_mutations
+        p2.check_unsaved_mutations = function()
+            error("simulated post-save crash")
+        end
+        local ok_grace = pcall(env.service.timer.advance, env.service.timer, 10)
+        assert.is_false(ok_grace)
+        assert.is_nil(env.service.busy["100051"])
+        p2.check_unsaved_mutations = orig_check
     end)
 
     it("宽限期存盘失败滞留内存(logged_out=true)期间拒绝重连/推送/命令，全新登录可无损恢复脏数据", function()
@@ -1267,5 +1305,487 @@ describe("agent service", function()
         env.fail_save_pids["100060"] = nil
         assert.is_true(p:flush_save())
         assert.are.equal(55, env.db_players["100060"].modules.demo.echo_count)
+    end)
+
+    it("Agent:login 与 Agent:reconnect 在 fetch_inbox DB 让出之前绝不发送 LoginRes/ReconnectRes，恢复后复检前置条件", function()
+        local pause_inbox = true
+        local env = setup_agent({
+            defer_fork = true,
+            pending_ops = {
+                ["100070"] = {
+                    {
+                        _id = "op-login-1",
+                        player_id = "100070",
+                        kind = "demo_notice",
+                        payload = { from = "gm", message = "inbox-on-login" },
+                    },
+                },
+            },
+            inbox_find_hook = function()
+                if pause_inbox then
+                    coroutine.yield("paused_inbox_fetch")
+                end
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. Agent:login 在 fetch_inbox 让出期间：未注册玩家、未发任何帧（即使 flush_forks 也是 0 帧）
+        local co_login = coroutine.create(function()
+            return env.service:login({}, {
+                player_id = "100070",
+                account = "alice",
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "boot-1",
+                session_id = 1,
+                seq = 1,
+            })
+        end)
+        local ok1, tag1 = coroutine.resume(co_login)
+        assert.is_true(ok1)
+        assert.are.equal("paused_inbox_fetch", tag1)
+        env.flush_forks()
+        assert.are.equal(0, #env.gate_events)
+        assert.is_nil(env.service.players["100070"])
+
+        local ok2, login_res = coroutine.resume(co_login)
+        assert.is_true(ok2)
+        assert.is_true(login_res.ok)
+        local frames = env.collect_delivered_frames()
+        assert.are.equal(2, #frames)
+        assert.are.equal("LoginRes", frames[1].name)
+        assert.are.equal(0, frames[1].frame.sid)
+        assert.are.equal("NoticePush", frames[2].name)
+        assert.are.equal(1, frames[2].frame.sid)
+
+        -- 2. Agent:reconnect 在 fetch_inbox 让出期间不踢旧会话、不发 ReconnectRes；若前置条件失效则拒绝
+        local p = env.service.players["100070"]
+        local tok = p.resume_token
+        env.clear_events()
+        local co_rec_fail = coroutine.create(function()
+            return env.service:reconnect({}, {
+                player_id = "100070",
+                resume_token = tok,
+                last_sid = 1,
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "boot-1",
+                session_id = 2,
+                seq = 2,
+            })
+        end)
+        local ok_rf1, tag_rf1 = coroutine.resume(co_rec_fail)
+        assert.is_true(ok_rf1)
+        assert.are.equal("paused_inbox_fetch", tag_rf1)
+        env.flush_forks()
+        assert.are.equal(0, #env.gate_events)
+        assert.are.equal(1, p.session_id)
+
+        -- 让出期间模拟 resume_token 被置空（如并发致命踢人或状态变化）-> 恢复后复检失败返回 SESSION_EXPIRED
+        p.resume_token = nil
+        local ok_rf2, rec_fail_res = coroutine.resume(co_rec_fail)
+        assert.is_true(ok_rf2)
+        assert.is_false(rec_fail_res.ok)
+        assert.are.equal(game_error.SESSION_EXPIRED, rec_fail_res.code)
+        assert.are.equal(0, #env.gate_events)
+
+        -- 3. Agent:reconnect 在 fetch_inbox 让出期间遇到 self.closing=true -> 返回 SERVER_BUSY 且不发帧
+        p.resume_token = tok
+        local co_rec_close = coroutine.create(function()
+            return env.service:reconnect({}, {
+                player_id = "100070",
+                resume_token = tok,
+                last_sid = 1,
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "boot-1",
+                session_id = 3,
+                seq = 3,
+            })
+        end)
+        local ok_rc1, tag_rc1 = coroutine.resume(co_rec_close)
+        assert.is_true(ok_rc1)
+        assert.are.equal("paused_inbox_fetch", tag_rc1)
+        env.service.closing = true
+        local ok_rc2, rec_close_res = coroutine.resume(co_rec_close)
+        assert.is_true(ok_rc2)
+        assert.is_false(rec_close_res.ok)
+        assert.are.equal(game_error.SERVER_BUSY, rec_close_res.code)
+        assert.are.equal(0, #env.gate_events)
+        env.service.closing = false
+
+        -- 4. 正常重连：fetch_inbox 恢复后按序发 ReconnectRes(sid=0) -> 补帧 -> inbox NoticePush
+        env.service:disconnect({}, "100070", "gate", "gate", "boot-1", 1)
+        p:send_push("NoticePush", { from_player_id = "sys", message = "buffered-while-grace" })
+        env.pending_ops["100070"] = {
+            {
+                _id = "op-rec-1",
+                player_id = "100070",
+                kind = "demo_notice",
+                payload = { from = "gm", message = "inbox-on-reconnect" },
+            },
+        }
+        env.clear_events()
+        local co_rec_ok = coroutine.create(function()
+            return env.service:reconnect({}, {
+                player_id = "100070",
+                resume_token = tok,
+                last_sid = 1,
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "boot-1",
+                session_id = 4,
+                seq = 4,
+            })
+        end)
+        local ok_ro1, tag_ro1 = coroutine.resume(co_rec_ok)
+        assert.is_true(ok_ro1)
+        assert.are.equal("paused_inbox_fetch", tag_ro1)
+        env.flush_forks()
+        assert.are.equal(0, #env.gate_events)
+
+        local ok_ro2, rec_ok_res = coroutine.resume(co_rec_ok)
+        assert.is_true(ok_ro2)
+        assert.is_true(rec_ok_res.ok)
+        local rec_frames = env.collect_delivered_frames()
+        assert.are.equal(3, #rec_frames)
+        assert.are.equal("ReconnectRes", rec_frames[1].name)
+        assert.are.equal(0, rec_frames[1].frame.sid)
+        assert.are.equal("NoticePush", rec_frames[2].name)
+        assert.are.equal(2, rec_frames[2].frame.sid)
+        assert.are.equal("NoticePush", rec_frames[3].name)
+        assert.are.equal(3, rec_frames[3].frame.sid)
+    end)
+
+    it("Agent:login 在 Migrations.apply 失败时 fail-closed 不登记玩家且不发帧", function()
+        local Migrations = require("player.migrations")
+        local orig_list = Migrations.list
+        local should_fail = true
+        Migrations.list = {
+            {
+                id = "20260101_fail_once",
+                fn = function(p)
+                    if should_fail then
+                        error("migration boom")
+                    end
+                    p.flags.migrated = true
+                end,
+            },
+        }
+
+        local env = setup_agent()
+        finally(function()
+            Migrations.list = orig_list
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        local r_fail = env.service:login({}, {
+            player_id = "100071",
+            account = "mig_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        })
+        assert.is_false(r_fail.ok)
+        assert.are.equal(game_error.INTERNAL_ERROR, r_fail.code)
+        assert.is_nil(env.service.players["100071"])
+        assert.are.equal(0, env.service:online({}).loaded)
+        assert.are.equal(0, #env.gate_events)
+        assert.are.equal(0, env.get_update_calls())
+
+        -- 修复迁移后重新登录成功
+        should_fail = false
+        local r_ok = env.service:login({}, {
+            player_id = "100071",
+            account = "mig_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 2,
+        })
+        assert.is_true(r_ok.ok)
+        assert.is_true(env.service.players["100071"].flags.migrated)
+        assert.is_true(env.service.players["100071"].applied_migrations["20260101_fail_once"])
+    end)
+
+    it("生命周期钩子与 wake_inbox 均受 PLAYER_CALL_GUARD 保护，wake_inbox 先跨天再消费收件箱，停机先 on_logout 再 datatable.detach", function()
+        local trace = {}
+        local guard_observed = {}
+        local self_call_blocked = {}
+        local logout_saw_datatable = false
+        local Migrations = require("player.migrations")
+        local orig_list = Migrations.list
+
+        local function record_guard(stage, pid)
+            guard_observed[stage] = player_call.get_current_player()
+            local ok_self, err_self = pcall(player_call.call, pid, "demo", "deliver_notice", {})
+            self_call_blocked[stage] = (not ok_self) and tostring(err_self):find("禁止在玩家协程内", 1, true) ~= nil
+        end
+
+        Migrations.list = {
+            {
+                id = "20260102_guard_check",
+                fn = function(p)
+                    record_guard("migration", p.player_id)
+                end,
+            },
+        }
+
+        local GuardMod = setmetatable(class(), { __index = PlayerModule })
+        GuardMod.name = "guard_mod"
+        function GuardMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.daily_grants = 0
+        end
+
+        function GuardMod:on_create()
+            record_guard("on_create", self.player.player_id)
+        end
+
+        function GuardMod:on_new_day()
+            trace[#trace + 1] = "on_new_day"
+            self.daily_grants = 0
+            self:mark_dirty()
+        end
+
+        function GuardMod:on_inbox(op)
+            if op.kind == "daily_grant" then
+                record_guard("wake_inbox", self.player.player_id)
+                trace[#trace + 1] = "on_inbox"
+                self.daily_grants = self.daily_grants + (op.payload.amount or 1)
+                self:mark_dirty()
+                return true
+            end
+            return false
+        end
+
+        function GuardMod:on_disconnect()
+            record_guard("on_disconnect", self.player.player_id)
+        end
+
+        function GuardMod:on_logout()
+            local stage = self.player.agent.closing and "shutdown_logout" or "grace_logout"
+            record_guard(stage, self.player.player_id)
+            trace[#trace + 1] = stage
+            local tbl = datatable.get("demo")
+            if stage == "shutdown_logout" and tbl and tbl[1001] and tbl[1001].name == "Demo Alpha" then
+                logout_saw_datatable = true
+            end
+        end
+
+        function GuardMod:dump()
+            return { daily_grants = self.daily_grants }
+        end
+
+        local demo_mod = require("player.modules.demo")
+        local env = setup_agent({
+            modules = { demo_mod, GuardMod },
+            grace_period_sec = 10,
+        })
+        local orig_detach = datatable.detach
+        datatable.detach = function()
+            trace[#trace + 1] = "datatable_detach"
+            return orig_detach()
+        end
+        finally(function()
+            datatable.detach = orig_detach
+            Migrations.list = orig_list
+            env.scope:restore()
+        end)
+
+        -- 1. 创角登录触发 on_create 与 migration
+        assert.is_true(env.service:login({}, {
+            player_id = "100080",
+            account = "g1",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        }).ok)
+        assert.are.equal("100080", guard_observed.on_create)
+        assert.is_true(self_call_blocked.on_create)
+        assert.are.equal("100080", guard_observed.migration)
+        assert.is_true(self_call_blocked.migration)
+        local p1 = env.service.players["100080"]
+        p1.modules.guard_mod.daily_grants = 99
+
+        -- 2. 跨入次日后由 wake_inbox 唤醒：必须先执行 on_new_day 清零昨日，再消费今日收件箱
+        env.set_now(1704600000 + 86400)
+        env.pending_ops["100080"] = {
+            { _id = "op-daily-1", player_id = "100080", kind = "daily_grant", payload = { amount = 7 } },
+        }
+        env.service:wake_inbox({}, "100080")
+        assert.are.equal(7, p1.modules.guard_mod.daily_grants)
+        assert.are.same({ "on_new_day", "on_inbox" }, trace)
+
+        -- 3. 断线与宽限期超时触发 on_disconnect 与 grace_logout
+        env.service:disconnect({}, "100080", "gate", "gate", "boot-1", 1)
+        env.service.timer:advance(10)
+        assert.is_nil(env.service.players["100080"])
+
+        -- 4. 再登录一名玩家并执行 Agent:close()：验证 shutdown_logout 在 datatable.detach 之前执行且可读取配表
+        assert.is_true(env.service:login({}, {
+            player_id = "100081",
+            account = "g2",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 1,
+        }).ok)
+        assert.is_true(env.service:close())
+
+        for _, stage in ipairs({
+            "wake_inbox",
+            "on_disconnect",
+            "grace_logout",
+        }) do
+            assert.are.equal("100080", guard_observed[stage])
+            assert.is_true(self_call_blocked[stage])
+        end
+        for _, stage in ipairs({
+            "on_create",
+            "migration",
+            "shutdown_logout",
+        }) do
+            assert.are.equal("100081", guard_observed[stage])
+            assert.is_true(self_call_blocked[stage])
+        end
+        assert.is_true(logout_saw_datatable)
+        assert.are.equal("shutdown_logout", trace[#trace - 1])
+        assert.are.equal("datatable_detach", trace[#trace])
+        assert.is_nil(player_call.get_current_player())
+    end)
+
+    it("宽限期卸载遇到 inbox.ack 失败时滞留重试；响应编码失败回退错误帧不产生 sid 断层；周期存盘 ack 与 wake_inbox 并发不重复发奖", function()
+        local BadResMod = setmetatable(class(), { __index = PlayerModule })
+        BadResMod.name = "bad_res"
+        BadResMod.requests = {
+            NoticeReq = "on_bad_notice",
+        }
+        function BadResMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function BadResMod:on_bad_notice()
+            -- 返回非 table 令 protocol.encode_response 抛错，验证回退 send_error 不留 sid 断层
+            return "not-a-table"
+        end
+
+        local demo_mod = require("player.modules.demo")
+        -- 替换 demo.requests 避免 NoticeReq 冲突，独立构造注册模块
+        local DemoLite = setmetatable(class(), { __index = demo_mod })
+        DemoLite.name = "demo"
+        DemoLite.requests = { EchoReq = "on_echo" }
+        DemoLite.commands = demo_mod.commands
+        DemoLite.gm = demo_mod.gm
+
+        local pause_ack = false
+        local pause_fetch = false
+        local env = setup_agent({
+            modules = { DemoLite, BadResMod },
+            grace_period_sec = 5,
+            pending_ops = {
+                ["100090"] = {
+                    { _id = "op-race-1", player_id = "100090", kind = "demo_grant", payload = { count = 3 } },
+                },
+            },
+            inbox_ack_hook = function()
+                if pause_ack then
+                    coroutine.yield("paused_ack")
+                end
+            end,
+            inbox_find_hook = function()
+                if pause_fetch then
+                    coroutine.yield("paused_fetch")
+                end
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        assert.is_true(env.service:login({}, {
+            player_id = "100090",
+            account = "r1",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        }).ok)
+        local p = env.service.players["100090"]
+        assert.are.equal(3, p.modules.demo.echo_count)
+        assert.are.equal(0, p.head_sid)
+
+        -- 1. 响应编码失败回退 send_error，应拿到连续 sid = 1（无 sid 断层）
+        env.clear_events()
+        env.service:client(
+            {},
+            "100090",
+            "gate",
+            "gate",
+            "boot-1",
+            1,
+            protocol.id_of("NoticeReq"),
+            10,
+            protocol.encode_payload("NoticeReq", { target_player_id = "100091", message = "hi" })
+        )
+        local err_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #err_frames)
+        assert.are.equal(game_error.INTERNAL_ERROR, err_frames[1].frame.code)
+        assert.are.equal(1, err_frames[1].frame.sid)
+        assert.are.equal(1, p.head_sid)
+
+        -- 2. 周期存盘在队外 inbox.ack 让出期间，wake_inbox 并发 fetch 返回旧 op-race-1 与新 op-race-2 -> 不重复消费
+        env.pending_ops["100090"] = {
+            { _id = "op-race-1", player_id = "100090", kind = "demo_grant", payload = { count = 3 } },
+            { _id = "op-race-2", player_id = "100090", kind = "demo_grant", payload = { count = 4 } },
+        }
+        pause_ack = true
+        pause_fetch = true
+
+        local save_co = coroutine.create(function()
+            env.service:_on_periodic_save("100090", p)
+        end)
+        local ok_s1, tag_s1 = coroutine.resume(save_co)
+        assert.is_true(ok_s1)
+        assert.are.equal("paused_ack", tag_s1)
+
+        local wake_co = coroutine.create(function()
+            env.service:wake_inbox({}, "100090")
+        end)
+        local ok_w1, tag_w1 = coroutine.resume(wake_co)
+        assert.is_true(ok_w1)
+        assert.are.equal("paused_fetch", tag_w1)
+
+        -- ack 先完成（将 op-race-1 记入 recently_acked_inbox_ids），随后 wake_inbox 恢复
+        pause_ack = false
+        assert.is_true(coroutine.resume(save_co))
+        assert.is_true(p.recently_acked_inbox_ids["op-race-1"])
+        pause_fetch = false
+        assert.is_true(coroutine.resume(wake_co))
+        assert.are.equal(7, p.modules.demo.echo_count)
+        assert.is_nil(next(p.recently_acked_inbox_ids))
+
+        -- 3. 宽限期卸载时 inbox.ack 失败不得驱逐玩家，恢复后重试卸载成功
+        env.service:disconnect({}, "100090", "gate", "gate", "boot-1", 1)
+        env.fail_ack_ids["op-race-2"] = true
+        env.service.timer:advance(5)
+        assert.are.equal(p, env.service.players["100090"])
+        assert.is_true(p:has_dirty())
+
+        env.fail_ack_ids["op-race-2"] = nil
+        env.service.timer:advance(5)
+        assert.is_nil(env.service.players["100090"])
     end)
 end)

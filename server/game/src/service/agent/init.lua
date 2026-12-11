@@ -491,6 +491,9 @@ end
 function Agent:_enter_grace(player)
     player:detach_session()
     self:_set_player_state(player, "grace")
+    local prev = player_call.set_current_player(player.player_id)
+    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+    local _ = _pc_guard
     player:call_hook("on_disconnect")
     player:cancel_grace_timer()
     player.grace_gen = player.grace_gen + 1
@@ -527,15 +530,21 @@ function Agent:_on_grace_timeout(pid, expected_player, gen)
         local _busy_guard <close> = setmetatable({ owner = self, pid = pid, state = "unloading" }, BUSY_GUARD_MT)
         local _ = _busy_guard
 
+        local prev = player_call.set_current_player(pid)
+        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+        local _ = _pc_guard
+
         expected_player.grace_timer_id = nil
         if not expected_player.logged_out then
             expected_player:call_hook("on_logout")
             expected_player.logged_out = true
         end
 
-        local ok_save, save_err = expected_player:flush_save()
+        local ok_call, res_or_err, flush_err = xpcall(expected_player.flush_save, debug.traceback, expected_player)
+        local ok_save = ok_call and res_or_err == true
+        local save_err = ok_call and flush_err or res_or_err
         if not ok_save then
-            -- 落库失败绝不驱逐内存玩家，保留脏数据并定时重试。
+            -- 落库失败或异常绝不驱逐内存玩家，保留脏数据并定时重试。
             log.failure(
                 self.service_name,
                 "grace_save",
@@ -594,17 +603,13 @@ function Agent:login(_, req)
         local _busy_guard <close> = setmetatable({ owner = self, pid = pid, state = "logging_in" }, BUSY_GUARD_MT)
         local _ = _busy_guard
 
+        local prev = player_call.set_current_player(pid)
+        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+        local _ = _pc_guard
+
+        local is_new_loaded = self.players[pid] == nil
         local player = self.players[pid]
-        if player ~= nil then
-            if player:has_session() then
-                player:send_kick(game_error.KICK_DUPLICATE_LOGIN, true, "duplicate login")
-            end
-            player:cancel_grace_timer()
-            player.grace_gen = player.grace_gen + 1
-            player.logged_out = false
-            player.account = req.account or player.account
-            player.is_gm = req.is_gm == true
-        else
+        if is_new_loaded then
             local find_code, doc = network_rpc.call(".database", "find_one", "players", { player_id = pid })
             if find_code ~= base_error.succ then
                 return { ok = false, code = game_error.INTERNAL_ERROR, error = "load player db failed" }
@@ -634,14 +639,45 @@ function Agent:login(_, req)
                     return { ok = false, code = game_error.INTERNAL_ERROR, error = "load player failed" }
                 end
             end
-
-            if self.closing then
-                return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
-            end
-            self:_register_player(player)
         end
 
-        Migrations.apply(player)
+        local ok_mig, _, failed_mig = Migrations.apply(player)
+        if not ok_mig then
+            return {
+                ok = false,
+                code = game_error.INTERNAL_ERROR,
+                error = "player migration failed: " .. tostring(failed_mig or "unknown"),
+            }
+        end
+
+        if self.closing then
+            return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
+        end
+
+        -- 先完成收件箱 DB 拉取，再踢旧会话、绑定新会话并发送 LoginRes，避免让出期间提前冲刷 LoginRes。
+        local _drain_guard <close> = player:begin_inbox_drain()
+        local inbox_ops = _drain_guard and player:fetch_inbox() or nil
+
+        if self.closing then
+            return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
+        end
+        if not is_new_loaded and self.players[pid] ~= player then
+            return { ok = false, code = game_error.BUSY, error = "player state changed" }
+        end
+
+        if is_new_loaded then
+            self:_register_player(player)
+        else
+            if player:has_session() then
+                player:send_kick(game_error.KICK_DUPLICATE_LOGIN, true, "duplicate login")
+            end
+            player:cancel_grace_timer()
+            player.grace_gen = player.grace_gen + 1
+            player.logged_out = false
+            player.account = req.account or player.account
+            player.is_gm = req.is_gm == true
+        end
+
         player.last_login_at = clock.now()
         player:mark_meta_dirty()
 
@@ -659,7 +695,7 @@ function Agent:login(_, req)
         player:clear_replay_ring()
         player.resume_token = crypto.random_hex(32)
 
-        -- 顺序硬约束：先发 LoginRes(sid=0)，再跨天检查(NewDayPush)、拉取收件箱、触发 on_login 推送(sid=1..N)。
+        -- 顺序硬约束：先发 LoginRes(sid=0)，再同步跨天检查(NewDayPush)、消费收件箱、触发 on_login 推送(sid=1..N)。
         player:send_response("LoginRes", {
             player_id = pid,
             resume_token = player.resume_token,
@@ -668,12 +704,10 @@ function Agent:login(_, req)
             maintain_at = req.maintain_at or 0,
         }, req.seq or 0, { untracked = true })
 
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
-
         player:check_rollover()
-        player:drain_inbox()
+        if inbox_ops then
+            player:apply_inbox_ops(inbox_ops)
+        end
         player:call_hook("on_login")
 
         self:_schedule_periodic_save(player)
@@ -722,6 +756,24 @@ function Agent:reconnect(_, req)
             return { ok = false, code = game_error.SESSION_EXPIRED, error = "session expired" }
         end
 
+        -- 先完成收件箱 DB 拉取，再复检前置条件并发送 ReconnectRes，避免让出期间提前冲刷 ReconnectRes。
+        local _drain_guard <close> = player:begin_inbox_drain()
+        local inbox_ops = _drain_guard and player:fetch_inbox() or nil
+
+        if self.closing then
+            return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
+        end
+        if
+            self.players[pid] ~= player
+            or player.logged_out
+            or (player.state ~= "grace" and player.state ~= "online")
+            or type(player.resume_token) ~= "string"
+            or not crypto.equals(player.resume_token, req.resume_token)
+            or not player:can_replay(last_sid)
+        then
+            return { ok = false, code = game_error.SESSION_EXPIRED, error = "session expired" }
+        end
+
         -- 4G/WiFi 切换时旧连接可能尚未断开，先踢掉旧连接再绑定新连接。
         if player:has_session() then
             player:send_kick(game_error.KICK_DUPLICATE_LOGIN, true, "reconnected from new session")
@@ -744,7 +796,7 @@ function Agent:reconnect(_, req)
         local head_sid = player.head_sid
         local replay_frames = player:frames_since(last_sid)
 
-        -- 顺序硬约束：先发 ReconnectRes(sid=0)，再按序重放遗漏帧，最后跨天/收件箱/on_reconnect。
+        -- 顺序硬约束：先发 ReconnectRes(sid=0)，再按序重放遗漏帧，最后同步跨天/消费收件箱/on_reconnect。
         player:send_response("ReconnectRes", {
             player_id = pid,
             resume_token = player.resume_token,
@@ -761,7 +813,9 @@ function Agent:reconnect(_, req)
         local _ = _pc_guard
 
         player:check_rollover()
-        player:drain_inbox()
+        if inbox_ops then
+            player:apply_inbox_ops(inbox_ops)
+        end
         player:call_hook("on_reconnect")
 
         self:_flush_outbox_key(outbox_key(req.gate_node, req.gate_service, req.gate_boot))
@@ -1310,6 +1364,11 @@ function Agent:wake_inbox(_, pid)
     self.queue:run(pid, function()
         local player = self.players[pid]
         if player and not player.logged_out and (player.state == "online" or player.state == "grace") then
+            local prev = player_call.set_current_player(pid)
+            local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+            local _ = _pc_guard
+
+            player:check_rollover()
             player:drain_inbox()
         end
     end)
@@ -1369,6 +1428,10 @@ function Agent:_shutdown_one_player(pid, max_retries)
         if not player then
             return true
         end
+        local prev = player_call.set_current_player(pid)
+        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+        local _ = _pc_guard
+
         if player:has_session() then
             player:send_kick(game_error.KICK_SERVER_SHUTDOWN, false, "server shutting down")
         end
@@ -1417,7 +1480,6 @@ function Agent:close()
     if self.timer then
         self.timer:close()
     end
-    datatable.detach()
     self:_flush_all_outboxes()
 
     local pids = {}
@@ -1426,53 +1488,53 @@ function Agent:close()
     end
     table.sort(pids)
 
-    if #pids == 0 then
-        return true
-    end
-
-    local game_cfg = self.config and self.config.game or {}
-    local concurrency = game_cfg.shutdown_save_concurrency or 16
-    local max_retries = game_cfg.shutdown_save_retries or 3
-    local worker_count = #pids < concurrency and #pids or concurrency
-
-    local next_idx = 1
-    local active = 0
     local all_ok = true
-    local done_co = coroutine.running()
+    if #pids > 0 then
+        local game_cfg = self.config and self.config.game or {}
+        local concurrency = game_cfg.shutdown_save_concurrency or 16
+        local max_retries = game_cfg.shutdown_save_retries or 3
+        local worker_count = #pids < concurrency and #pids or concurrency
 
-    for _ = 1, worker_count do
-        active = active + 1
-        skynet.fork(function()
-            while true do
-                local idx = next_idx
-                if idx > #pids then
-                    break
-                end
-                next_idx = idx + 1
-                local ok_run, saved = xpcall(self._shutdown_one_player, debug.traceback, self, pids[idx], max_retries)
-                if not ok_run or not saved then
-                    all_ok = false
-                    if not ok_run then
-                        log.failure(
-                            self.service_name,
-                            "close_worker",
-                            string.format("player_id=%s err=%s", pids[idx], tostring(saved))
-                        )
+        local next_idx = 1
+        local active = 0
+        local done_co = coroutine.running()
+
+        for _ = 1, worker_count do
+            active = active + 1
+            skynet.fork(function()
+                while true do
+                    local idx = next_idx
+                    if idx > #pids then
+                        break
+                    end
+                    next_idx = idx + 1
+                    local ok_run, saved = xpcall(self._shutdown_one_player, debug.traceback, self, pids[idx], max_retries)
+                    if not ok_run or not saved then
+                        all_ok = false
+                        if not ok_run then
+                            log.failure(
+                                self.service_name,
+                                "close_worker",
+                                string.format("player_id=%s err=%s", pids[idx], tostring(saved))
+                            )
+                        end
                     end
                 end
-            end
-            active = active - 1
-            if active == 0 and done_co ~= nil then
-                skynet.wakeup(done_co)
-            end
-        end)
+                active = active - 1
+                if active == 0 and done_co ~= nil then
+                    skynet.wakeup(done_co)
+                end
+            end)
+        end
+
+        if active > 0 then
+            skynet.wait(done_co)
+        end
+
+        self:_flush_all_outboxes()
     end
 
-    if active > 0 then
-        skynet.wait(done_co)
-    end
-
-    self:_flush_all_outboxes()
+    datatable.detach()
     return all_ok
 end
 

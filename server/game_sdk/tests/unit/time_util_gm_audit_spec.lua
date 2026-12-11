@@ -70,15 +70,18 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
             bson_util.to_int_keys({ abc = 1 })
         end)
 
-        -- 合法嵌套文档与稠密数组通过
+        -- 合法嵌套文档与稠密数组通过（空串、单字节 NUL、非首字节 NUL 均合法）
         assert.is_true(bson_util.assert_bson_safe({
             player_id = "100001",
             tags = { "vip", "beta" },
             bag = { ["1001"] = { count = 3 } },
             empty = {},
+            empty_str = "",
+            single_nul = "\0",
+            mid_nul = "abc\0def",
         }))
 
-        -- 拒绝整数键 map、稀疏数组、混合表、循环引用与函数值
+        -- 拒绝整数键 map、稀疏数组、混合表、循环引用、函数值与首字节为 NUL 的多字节字符串值
         assert.error_matches(function()
             bson_util.assert_bson_safe({ items = { [1001] = 1 } })
         end, "稀疏数组")
@@ -91,6 +94,15 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         assert.error_matches(function()
             bson_util.assert_bson_safe({ fn = function() end })
         end, "function")
+        assert.error_matches(function()
+            bson_util.assert_bson_safe({ text = "\0A" })
+        end, "NUL")
+        assert.error_matches(function()
+            bson_util.assert_bson_safe({ spoof_null = "\0\10" })
+        end, "NUL")
+        assert.error_matches(function()
+            bson_util.assert_bson_safe({ list = { "ok", "\0\2payload" } })
+        end, "NUL")
 
         local cyc = {}
         cyc.self = cyc

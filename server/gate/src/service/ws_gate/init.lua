@@ -20,6 +20,7 @@ local Session = require("gate.session")
 local GATE_CLUSTER_SERVICE = "gate"
 local DEFAULT_CLOSE_FALLBACK_TICKS = 100
 local AUTH_TIMEOUT_GRACE_SEC = 5
+local MIN_AUTH_RPC_TIMEOUT_TICKS = 300
 
 ---@class ws_gate.GameLiveness
 ---@field healthy boolean 该 game 节点当前是否健康
@@ -57,6 +58,7 @@ local AUTH_TIMEOUT_GRACE_SEC = 5
 ---@field scan_timer_id integer? 1 秒超时扫描定时器 ID
 ---@field liveness_timer_id integer? game 探活定时器 ID
 ---@field game_liveness table<string, ws_gate.GameLiveness> 各 game 节点健康状态
+---@field reconnecting_nodes table<string, boolean> 正在执行异步单飞重连的 game 节点集合
 ---@field rr_cursor integer 登录选节点轮询游标
 ---@field frames_in_total integer 累计收帧计数（O(1)）
 ---@field frames_out_total integer 累计发帧计数（O(1)）
@@ -81,6 +83,12 @@ local accept_cleanup_mt = {
 local probe_guard_mt = {
     __close = function(guard)
         guard.state.probing = false
+    end,
+}
+
+local reconnect_guard_mt = {
+    __close = function(guard)
+        guard.service.reconnecting_nodes[guard.game_node] = nil
     end,
 }
 
@@ -202,6 +210,7 @@ function Gate:ctor()
     self.scan_timer_id = nil
     self.liveness_timer_id = nil
     self.game_liveness = {}
+    self.reconnecting_nodes = {}
     self.rr_cursor = 0
     self.frames_in_total = 0
     self.frames_out_total = 0
@@ -218,13 +227,61 @@ function Gate:_now()
     return skynet.now() / 100
 end
 
+---@return integer
+function Gate:_next_session_id()
+    return Session.next_id()
+end
+
+---@return integer
+function Gate:_auth_rpc_timeout_ticks()
+    return math.max(MIN_AUTH_RPC_TIMEOUT_TICKS, math.floor(self.login_timeout_sec * 100))
+end
+
+---@param session gate.Session
+---@return integer old_session_id
+---@return integer new_session_id
+function Gate:_rotate_session_id(session)
+    local old_id = session.session_id
+    local new_id = self:_next_session_id()
+    if self.sessions_by_id[old_id] == session then
+        self.sessions_by_id[old_id] = nil
+    end
+    session:rotate_session_id(new_id)
+    if not session.closed then
+        self.sessions_by_id[new_id] = session
+    end
+    return old_id, new_id
+end
+
+---单飞异步失效代理缓存并重连指定 game 节点，避免同步阻塞请求协程或触发集群重连风暴。
+---@param game_node string
+function Gate:_schedule_reconnect(game_node)
+    if self.closing or self.reconnecting_nodes[game_node] then
+        return
+    end
+    self.reconnecting_nodes[game_node] = true
+    local service = self
+    skynet.fork(function()
+        local guard <close> = setmetatable({ service = service, game_node = game_node }, reconnect_guard_mt)
+        local _ = guard
+        if service.closing then
+            return
+        end
+        network_rpc.invalidate(game_node)
+        pcall(nodes.reconnect, game_node)
+    end)
+end
+
 ---@param fd integer
 function Gate:_close_unstarted_fd(fd)
     if type(socket.close_fd) == "function" then
-        pcall(socket.close_fd, fd)
-    else
-        pcall(socket.close, fd)
+        -- Skynet socket.listen() 会提前写入 socket_pool[id]，此时 close_fd 会断言失败，需回退 socket.close。
+        local ok = pcall(socket.close_fd, fd)
+        if ok then
+            return
+        end
     end
+    pcall(socket.close, fd)
 end
 
 ---@param reason integer|string|nil
@@ -432,17 +489,28 @@ end
 ---@param game_node string
 ---@param rpc_code base_error
 ---@param res any
-function Gate:_finish_auth(session, seq, game_node, rpc_code, res)
+---@param auth_ctx { session_id: integer, player_id: string?, agent_service: string? }?
+function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
+    local auth_session_id = (auth_ctx and auth_ctx.session_id) or session.session_id
     if rpc_code ~= base_error.succ then
         log.failure(
             "ws_gate",
-            string.format("auth rpc node=%s session_id=%d", game_node, session.session_id),
+            string.format("auth rpc node=%s session_id=%d", game_node, auth_session_id),
             "code=" .. tostring(rpc_code)
         )
-        network_rpc.invalidate(game_node)
-        pcall(nodes.reconnect, game_node)
-        if session:cancel_auth(self:_now()) then
+        local cancelled = session:cancel_auth(self:_now())
+        if cancelled then
+            -- 轮换 session_id，彻底隔离迟到的旧鉴权下行帧或 KICK_DUPLICATE_LOGIN 自踢。
+            self:_rotate_session_id(session)
             self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "login service unavailable")
+        end
+        if auth_ctx and auth_ctx.player_id and auth_ctx.agent_service then
+            -- ReconnectReq 已知目标玩家与 agent：补发 disconnect 清理可能已绑定的幽灵在线态。
+            self:_send_disconnect(game_node, auth_ctx.agent_service, auth_ctx.player_id, auth_session_id)
+        end
+        if rpc_code == base_error.call_fail then
+            -- 仅在连接级调用失败时异步单飞重连；timeout 不重连以防止健康集群链路重连风暴。
+            self:_schedule_reconnect(game_node)
         end
         return
     end
@@ -472,20 +540,21 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res)
     local disconnected = self.closing
         or session.closed
         or session.state ~= "authing"
-        or self.sessions_by_id[session.session_id] ~= session
+        or session.session_id ~= auth_session_id
+        or self.sessions_by_id[auth_session_id] ~= session
         or (type(websocket.is_close) == "function" and websocket.is_close(session.fd))
         or (type(socket.disconnected) == "function" and socket.disconnected(session.fd))
 
     if disconnected then
         -- 鉴权在途期间连接断开或被踢：立即发送补偿 disconnect，防止玩家在 agent 泄漏在线态。
         self:_cleanup_session(session.fd, session, false)
-        self:_send_disconnect(target_game_node, agent_service, player_id, session.session_id)
+        self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
         log.info(
             "ws_gate",
             "auth_compensate",
             "鉴权期间连接已断开，已补偿 disconnect player_id=%s session_id=%d",
             player_id,
-            session.session_id
+            auth_session_id
         )
         return
     end
@@ -516,19 +585,25 @@ function Gate:_handle_login(session, seq, payload, now)
         return
     end
 
+    local session_id = session.session_id
     local req = {
         gate_node = self.node_name,
         gate_service = self.gate_service,
         gate_boot = self.boot_id,
-        session_id = session.session_id,
+        session_id = session_id,
         seq = seq,
         token = body.token or "",
         ip = session.ip,
         client_version = body.client_version or "",
         client_info = body.client_info,
     }
-    local rpc_code, res = network_rpc.call({ node = game_node, service = "@login" }, "login", req)
-    self:_finish_auth(session, seq, game_node, rpc_code, res)
+    local rpc_code, res = network_rpc.call_timeout(
+        { node = game_node, service = "@login" },
+        self:_auth_rpc_timeout_ticks(),
+        "login",
+        req
+    )
+    self:_finish_auth(session, seq, game_node, rpc_code, res, { session_id = session_id })
 end
 
 ---@param session gate.Session
@@ -550,7 +625,7 @@ function Gate:_handle_reconnect(session, seq, payload, now)
         return
     end
 
-    local game_node = route.locate(player_id, self.topology)
+    local game_node, agent_service = route.locate(player_id, self.topology)
     local liveness = self.game_liveness[game_node]
     if liveness and not liveness.healthy then
         self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "game node unavailable")
@@ -562,19 +637,29 @@ function Gate:_handle_reconnect(session, seq, payload, now)
         return
     end
 
+    local session_id = session.session_id
     local req = {
         gate_node = self.node_name,
         gate_service = self.gate_service,
         gate_boot = self.boot_id,
-        session_id = session.session_id,
+        session_id = session_id,
         seq = seq,
         player_id = player_id,
         resume_token = body.resume_token or "",
         last_sid = body.last_sid or 0,
         ip = session.ip,
     }
-    local rpc_code, res = network_rpc.call({ node = game_node, service = "@login" }, "reconnect", req)
-    self:_finish_auth(session, seq, game_node, rpc_code, res)
+    local rpc_code, res = network_rpc.call_timeout(
+        { node = game_node, service = "@login" },
+        self:_auth_rpc_timeout_ticks(),
+        "reconnect",
+        req
+    )
+    self:_finish_auth(session, seq, game_node, rpc_code, res, {
+        session_id = session_id,
+        player_id = player_id,
+        agent_service = agent_service,
+    })
 end
 
 ---直接在 websocket 读协程中按连接 FIFO 顺序处理上行帧，严禁逐帧 skynet.fork 破坏顺序。
@@ -916,12 +1001,11 @@ function Gate:_probe_game_node(game_node)
         tostring(rpc_code),
         state.fail_count
     )
-    network_rpc.invalidate(game_node)
-    pcall(nodes.reconnect, game_node)
     if state.fail_count >= self.fail_threshold then
         state.healthy = false
         self:_kick_game_node_sessions(game_node, "game server unavailable")
     end
+    self:_schedule_reconnect(game_node)
 end
 
 function Gate:_on_liveness_tick()
@@ -1043,11 +1127,27 @@ function Gate:init()
 
     cluster.register(self.gate_service)
 
-    self.listen_id = assert(socket.listen(ws.host, ws.port), "gate WebSocket 监听失败")
+    if self.closing then
+        error("ws_gate 启动期间已关闭")
+    end
+    local listen_id = assert(socket.listen(ws.host, ws.port), "gate WebSocket 监听失败")
+    if self.closing then
+        self:_close_unstarted_fd(listen_id)
+        error("ws_gate 启动期间已关闭")
+    end
     local service = self
-    socket.start(self.listen_id, function(fd, addr)
+    local started_id, start_err = socket.start(listen_id, function(fd, addr)
         service:_on_tcp_accept(fd, addr)
     end)
+    if not started_id then
+        self:_close_unstarted_fd(listen_id)
+        error("gate WebSocket 启动监听失败: " .. tostring(start_err))
+    end
+    if self.closing then
+        pcall(socket.close, listen_id)
+        error("ws_gate 启动期间已关闭")
+    end
+    self.listen_id = listen_id
 
     self.timer = Timer:new({ log_tag = "ws_gate" })
     self.scan_timer_id = self.timer:every(1, self, "_on_timeout_scan")

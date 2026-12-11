@@ -141,6 +141,24 @@ function Session:cancel_auth(now)
     return true
 end
 
+---轮换会话 ID（如鉴权 RPC 超时/异常回退后），防止迟到的旧 session_id 下行帧或自踢影响重试登录。
+---@param new_session_id integer?
+---@return integer old_session_id
+---@return integer new_session_id
+function Session:rotate_session_id(new_session_id)
+    if new_session_id ~= nil then
+        assert(
+            type(new_session_id) == "number" and new_session_id % 1 == 0 and new_session_id >= 1,
+            "Session session_id 必须是正整数"
+        )
+    else
+        new_session_id = Session.next_id()
+    end
+    local old_session_id = self.session_id
+    self.session_id = new_session_id
+    return old_session_id, new_session_id
+end
+
 ---仅允许从 `authing` 绑定到 `online`；若鉴权期间连接已关闭则返回 false。
 ---@param player_id string
 ---@param game_node string

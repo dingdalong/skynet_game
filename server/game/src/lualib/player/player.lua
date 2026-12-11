@@ -87,6 +87,7 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field saving boolean
 ---@field save_waiters thread[]
 ---@field draining_inbox boolean
+---@field recently_acked_inbox_ids table<string, true>
 ---@field pending_inbox_acks string[]
 ---@field processed_inbox_ids table<string, true>
 ---@field last_saved_snapshots table<string, table>
@@ -100,7 +101,9 @@ local SAVE_GUARD_MT = {
 
 local DRAIN_GUARD_MT = {
     __close = function(guard)
-        guard.player.draining_inbox = false
+        local player = guard.player
+        player.draining_inbox = false
+        player.recently_acked_inbox_ids = {}
     end,
 }
 
@@ -188,6 +191,7 @@ function Player:ctor(opts)
     self.save_waiters = {}
 
     self.draining_inbox = false
+    self.recently_acked_inbox_ids = {}
     self.pending_inbox_acks = {}
     self.processed_inbox_ids = {}
     self.last_saved_snapshots = {}
@@ -272,9 +276,6 @@ function Player:create_initial_doc()
     self.flags = {}
     self.applied_migrations = {}
 
-    local modules_doc = {}
-    local check_snapshots = self:_save_check_enabled() and {} or nil
-
     for i = 1, #self.registry.order do
         local name = self.registry.order[i].name
         local mod = self.modules[name]
@@ -287,7 +288,14 @@ function Player:create_initial_doc()
             )
             return false, create_err
         end
+    end
 
+    local modules_doc = {}
+    local check_snapshots = self:_save_check_enabled() and {} or nil
+
+    for i = 1, #self.registry.order do
+        local name = self.registry.order[i].name
+        local mod = self.modules[name]
         local ok_dump, dumped = xpcall(mod.dump, debug.traceback, mod)
         if not ok_dump then
             log.failure(
@@ -476,6 +484,9 @@ function Player:_remove_acked_inbox_ids(ack_ids)
         local id = ack_ids[i]
         acked_set[id] = true
         self.processed_inbox_ids[id] = nil
+        if self.draining_inbox then
+            self.recently_acked_inbox_ids[id] = true
+        end
     end
     local remaining = {}
     for i = 1, #self.pending_inbox_acks do
@@ -495,7 +506,8 @@ function Player:commit_save_snapshot(snapshot)
     local _guard <close> = setmetatable({ player = self }, SAVE_GUARD_MT)
     local _ = _guard
 
-    if next(snapshot.fields) ~= nil then
+    local wrote_fields = next(snapshot.fields) ~= nil
+    if wrote_fields then
         local code, matched = network_rpc.call_no_timeout(
             self.db_addr,
             "update_fields",
@@ -516,9 +528,6 @@ function Player:commit_save_snapshot(snapshot)
             )
             log.failure("player", "save", err)
             return false, err
-        end
-        if self.agent and self.agent._record_save then
-            self.agent:_record_save(true)
         end
     elseif snapshot.dump_failed then
         if self.agent and self.agent._record_save then
@@ -550,18 +559,27 @@ function Player:commit_save_snapshot(snapshot)
 
     -- 仅在玩家存档成功落库后确认删除已消费的收件箱操作，确保崩溃不丢消息。
     if #snapshot.ack_ids > 0 then
-        local ok_ack, ack_res = pcall(inbox.ack, snapshot.ack_ids, self.db_addr)
+        local ok_ack, ack_res, ack_err = pcall(inbox.ack, snapshot.ack_ids, self.db_addr)
         if ok_ack and ack_res ~= false then
             self:_remove_acked_inbox_ids(snapshot.ack_ids)
         else
+            local err = (not ok_ack and ack_res) or ack_err or "inbox ack failed"
             log.warn(
                 "player",
                 "inbox_ack",
                 "收件箱确认删除失败，将在下次存盘重试 player_id=%s err=%s",
                 self.player_id,
-                tostring(ack_res)
+                tostring(err)
             )
+            if self.agent and self.agent._record_save then
+                self.agent:_record_save(false)
+            end
+            return false, err
         end
+    end
+
+    if (wrote_fields or #snapshot.ack_ids > 0) and self.agent and self.agent._record_save then
+        self.agent:_record_save(true)
     end
 
     return true
@@ -674,16 +692,30 @@ function Player:check_rollover()
     return rolled_day, rolled_week
 end
 
----拉取并消费玩家延迟投递收件箱（`pending_ops`）；仅记录待确认 ID，待后续存盘成功后再删除。
----@param limit integer?
----@return integer processed_count
-function Player:drain_inbox(limit)
+---开启一次收件箱拉取/消费防重窗口，返回 Lua 5.5 `<close>` 守卫；若已在处理中则返回 `nil`。
+---在 `fetch_inbox()` 与 `apply_inbox_ops()` 跨让出点配合使用时，由调用方持有该守卫覆盖全过程，
+---确保期间队外 `inbox.ack()` 清理的 ID 均记入 `recently_acked_inbox_ids` 而不会重复消费。
+---@return table? guard
+function Player:begin_inbox_drain()
     if self.draining_inbox then
-        return 0
+        return nil
     end
     self.draining_inbox = true
-    local _guard <close> = setmetatable({ player = self }, DRAIN_GUARD_MT)
-    local _ = _guard
+    self.recently_acked_inbox_ids = {}
+    return setmetatable({ player = self }, DRAIN_GUARD_MT)
+end
+
+---仅执行异步 DB 查询拉取待处理收件箱条目，不修改玩家内存状态。
+---@param limit integer?
+---@return table[]? ops
+function Player:fetch_inbox(limit)
+    local manage_guard = not self.draining_inbox
+    if manage_guard then
+        self.draining_inbox = true
+        self.recently_acked_inbox_ids = {}
+    end
+    local _own_guard <close> = manage_guard and setmetatable({ player = self }, DRAIN_GUARD_MT) or nil
+    local _ = _own_guard
 
     local ok_fetch, ops = pcall(inbox.fetch, self.player_id, limit or DEFAULT_INBOX_BATCH_LIMIT, self.db_addr)
     if not ok_fetch or type(ops) ~= "table" then
@@ -692,14 +724,48 @@ function Player:drain_inbox(limit)
             "drain_inbox",
             string.format("player_id=%s err=%s", self.player_id, tostring(ops))
         )
+        return nil
+    end
+
+    if manage_guard and next(self.recently_acked_inbox_ids) ~= nil then
+        local filtered = {}
+        for i = 1, #ops do
+            local op = ops[i]
+            local op_id = op and (op._id or op.id)
+            if not (type(op_id) == "string" and self.recently_acked_inbox_ids[op_id]) then
+                filtered[#filtered + 1] = op
+            end
+        end
+        return filtered
+    end
+    return ops
+end
+
+---同步在内存中应用已拉取的收件箱条目；仅记录待确认 ID，待后续存盘成功后再删除。
+---@param ops table[]?
+---@return integer processed_count
+function Player:apply_inbox_ops(ops)
+    if type(ops) ~= "table" or #ops == 0 then
         return 0
     end
+    local manage_guard = not self.draining_inbox
+    if manage_guard then
+        self.draining_inbox = true
+        self.recently_acked_inbox_ids = {}
+    end
+    local _own_guard <close> = manage_guard and setmetatable({ player = self }, DRAIN_GUARD_MT) or nil
+    local _ = _own_guard
 
     local processed_count = 0
     for i = 1, #ops do
         local op = ops[i]
         local op_id = op and (op._id or op.id)
-        if type(op_id) == "string" and op_id ~= "" and not self.processed_inbox_ids[op_id] then
+        if
+            type(op_id) == "string"
+            and op_id ~= ""
+            and not self.processed_inbox_ids[op_id]
+            and not self.recently_acked_inbox_ids[op_id]
+        then
             local handled = false
             local failed = false
             for m = 1, #self.registry.order do
@@ -750,6 +816,21 @@ function Player:drain_inbox(limit)
     return processed_count
 end
 
+---拉取并消费玩家延迟投递收件箱（`pending_ops`）；仅记录待确认 ID，待后续存盘成功后再删除。
+---@param limit integer?
+---@return integer processed_count
+function Player:drain_inbox(limit)
+    local _guard <close> = self:begin_inbox_drain()
+    if not _guard then
+        return 0
+    end
+    local ops = self:fetch_inbox(limit)
+    if not ops then
+        return 0
+    end
+    return self:apply_inbox_ops(ops)
+end
+
 ---@return boolean
 function Player:has_session()
     return self.state == "online"
@@ -759,13 +840,17 @@ function Player:has_session()
         and self.session_id ~= nil
 end
 
----@param gate_node string
----@param gate_service string
----@param gate_boot string
----@param session_id integer
+---@param gate_node string?
+---@param gate_service string?
+---@param gate_boot string?
+---@param session_id integer?
 ---@return boolean
 function Player:matches_session(gate_node, gate_service, gate_boot, session_id)
-    return self.gate_node == gate_node
+    return self.session_id ~= nil
+        and self.gate_node ~= nil
+        and self.gate_service ~= nil
+        and self.gate_boot ~= nil
+        and self.gate_node == gate_node
         and self.gate_service == gate_service
         and self.gate_boot == gate_boot
         and self.session_id == session_id
@@ -893,18 +978,28 @@ function Player:_deliver_if_online(frame)
     end
 end
 
----分配下一个在 `uint32` 范围内（`1..0xFFFFFFFF`）单调递增的下行 `sid`；
----极长会话触及 `0xFFFFFFFF` 上限时重置回放环并回绕至 `1`，确保帧头编码不越界且跨界重连安全退回重新登录。
----@return integer
-function Player:_next_sid()
+---计算下一个在 `uint32` 范围内（`1..0xFFFFFFFF`）的下行 `sid`（纯只读，不修改任何状态）。
+---极长会话触及 `0xFFFFFFFF` 上限时标记 `wrapped = true`，待帧编码成功后再清空回放环并回绕至 `1`。
+---@return integer sid
+---@return boolean wrapped
+function Player:_peek_next_sid()
     if self.head_sid >= UINT32_MAX then
-        self:clear_replay_ring()
-        self.head_sid = 1
-        return 1
+        return 1, true
     end
-    local sid = self.head_sid + 1
+    return self.head_sid + 1, false
+end
+
+---在帧编码成功后提交下行 `sid`（若回绕则先重置回放环）、写入重连回放环并在在线时投递。
+---@param sid integer
+---@param wrapped boolean
+---@param frame string
+function Player:_commit_outbound_frame(sid, wrapped, frame)
+    if wrapped then
+        self:clear_replay_ring()
+    end
     self.head_sid = sid
-    return sid
+    self:_record_replay_frame(sid, frame)
+    self:_deliver_if_online(frame)
 end
 
 ---@param res_name string
@@ -918,10 +1013,9 @@ function Player:send_response(res_name, body, seq, opts)
         self:_deliver_if_online(frame)
         return frame
     end
-    local sid = self:_next_sid()
+    local sid, wrapped = self:_peek_next_sid()
     local frame = protocol.encode_response(res_name, body, seq, sid)
-    self:_record_replay_frame(sid, frame)
-    self:_deliver_if_online(frame)
+    self:_commit_outbound_frame(sid, wrapped, frame)
     return frame
 end
 
@@ -937,10 +1031,9 @@ function Player:send_error(code, seq, err_msg, msg_name, opts)
         self:_deliver_if_online(frame)
         return frame
     end
-    local sid = self:_next_sid()
+    local sid, wrapped = self:_peek_next_sid()
     local frame = protocol.encode_error(code, seq, sid, err_msg, msg_name)
-    self:_record_replay_frame(sid, frame)
-    self:_deliver_if_online(frame)
+    self:_commit_outbound_frame(sid, wrapped, frame)
     return frame
 end
 
@@ -948,10 +1041,9 @@ end
 ---@param body table
 ---@return string frame
 function Player:send_push(push_name, body)
-    local sid = self:_next_sid()
+    local sid, wrapped = self:_peek_next_sid()
     local frame = protocol.encode_push(push_name, body, sid)
-    self:_record_replay_frame(sid, frame)
-    self:_deliver_if_online(frame)
+    self:_commit_outbound_frame(sid, wrapped, frame)
     if self.agent and self.agent._record_push then
         self.agent:_record_push()
     end
@@ -962,7 +1054,7 @@ end
 ---@param payload string
 ---@return string frame
 function Player:send_raw_push(msg_id, payload)
-    local sid = self:_next_sid()
+    local sid, wrapped = self:_peek_next_sid()
     local frame = protocol.encode_frame({
         id = msg_id,
         seq = 0,
@@ -970,8 +1062,7 @@ function Player:send_raw_push(msg_id, payload)
         code = 0,
         payload = payload,
     })
-    self:_record_replay_frame(sid, frame)
-    self:_deliver_if_online(frame)
+    self:_commit_outbound_frame(sid, wrapped, frame)
     if self.agent and self.agent._record_push then
         self.agent:_record_push()
     end

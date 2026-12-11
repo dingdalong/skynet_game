@@ -8,6 +8,7 @@ local MAX_NONCE_BYTES = 128
 ---@class game.NonceEntry
 ---@field nonce string
 ---@field expire_at integer
+---@field seq integer
 
 ---@class game.SignedRequestOptions
 ---@field secret string?
@@ -22,9 +23,8 @@ local MAX_NONCE_BYTES = 128
 ---@field max_nonces integer
 ---@field now_fn (fun(): integer)?
 ---@field nonces table<string, integer>
----@field nonce_order table<integer, game.NonceEntry>
----@field nonce_head integer
----@field nonce_tail integer
+---@field nonce_heap game.NonceEntry[]
+---@field nonce_seq integer
 ---@field nonce_count integer
 ---@overload fun(opts?: game.SignedRequestOptions): game.SignedRequest
 local SignedRequest = class()
@@ -40,6 +40,16 @@ attach_metatable(SignedRequest, {
         return cls:new(opts)
     end,
 })
+
+---@param a game.NonceEntry
+---@param b game.NonceEntry
+---@return boolean
+local function entry_less(a, b)
+    if a.expire_at ~= b.expire_at then
+        return a.expire_at < b.expire_at
+    end
+    return a.seq < b.seq
+end
 
 ---@param headers table<string, any>
 ---@param lower_name string
@@ -134,9 +144,8 @@ function SignedRequest:ctor(opts)
     self.max_nonces = max_nonces
     self.now_fn = now_fn
     self.nonces = {}
-    self.nonce_order = {}
-    self.nonce_head = 1
-    self.nonce_tail = 0
+    self.nonce_heap = {}
+    self.nonce_seq = 0
     self.nonce_count = 0
 end
 
@@ -148,39 +157,95 @@ function SignedRequest:_now()
     return os.time()
 end
 
----@param now integer
-function SignedRequest:_evict_expired(now)
-    while self.nonce_head <= self.nonce_tail do
-        local entry = self.nonce_order[self.nonce_head]
-        if entry.expire_at >= now then
+---@param entry game.NonceEntry
+function SignedRequest:_heap_push(entry)
+    local heap = self.nonce_heap
+    local idx = #heap + 1
+    heap[idx] = entry
+    while idx > 1 do
+        local parent = idx // 2
+        if entry_less(heap[idx], heap[parent]) then
+            heap[idx], heap[parent] = heap[parent], heap[idx]
+            idx = parent
+        else
             break
         end
-        self.nonce_order[self.nonce_head] = nil
-        self.nonce_head = self.nonce_head + 1
-        if self.nonces[entry.nonce] == entry.expire_at then
-            self.nonces[entry.nonce] = nil
-            self.nonce_count = self.nonce_count - 1
+    end
+end
+
+---@return game.NonceEntry?
+function SignedRequest:_heap_pop()
+    local heap = self.nonce_heap
+    local n = #heap
+    if n == 0 then
+        return nil
+    end
+    local top = heap[1]
+    if n == 1 then
+        heap[1] = nil
+        return top
+    end
+    heap[1] = heap[n]
+    heap[n] = nil
+    n = n - 1
+    local idx = 1
+    while true do
+        local left = idx * 2
+        if left > n then
+            break
+        end
+        local smallest = left
+        local right = left + 1
+        if right <= n and entry_less(heap[right], heap[left]) then
+            smallest = right
+        end
+        if entry_less(heap[smallest], heap[idx]) then
+            heap[idx], heap[smallest] = heap[smallest], heap[idx]
+            idx = smallest
+        else
+            break
         end
     end
-    if self.nonce_head > self.nonce_tail then
-        self.nonce_head = 1
-        self.nonce_tail = 0
+    return top
+end
+
+function SignedRequest:_compact_heap()
+    local old = self.nonce_heap
+    self.nonce_heap = {}
+    for index = 1, #old do
+        local entry = old[index]
+        if self.nonces[entry.nonce] == entry.expire_at then
+            self:_heap_push(entry)
+        end
+    end
+end
+
+---@param now integer
+function SignedRequest:_evict_expired(now)
+    local heap = self.nonce_heap
+    while #heap > 0 do
+        local top = heap[1]
+        if self.nonces[top.nonce] ~= top.expire_at then
+            -- 惰性丢弃已失效或被覆盖的堆条目
+            self:_heap_pop()
+        elseif top.expire_at < now then
+            self:_heap_pop()
+            self.nonces[top.nonce] = nil
+            self.nonce_count = self.nonce_count - 1
+        else
+            break
+        end
     end
 end
 
 function SignedRequest:_evict_oldest()
-    while self.nonce_head <= self.nonce_tail and self.nonce_count >= self.max_nonces do
-        local entry = self.nonce_order[self.nonce_head]
-        self.nonce_order[self.nonce_head] = nil
-        self.nonce_head = self.nonce_head + 1
+    local heap = self.nonce_heap
+    while #heap > 0 and self.nonce_count >= self.max_nonces do
+        local entry = assert(self:_heap_pop())
         if self.nonces[entry.nonce] == entry.expire_at then
             self.nonces[entry.nonce] = nil
             self.nonce_count = self.nonce_count - 1
         end
-    end
-    if self.nonce_head > self.nonce_tail then
-        self.nonce_head = 1
-        self.nonce_tail = 0
     end
 end
 
@@ -249,13 +314,17 @@ function SignedRequest:verify(req)
     end
 
     local expire_at = ts + self.window_sec
+    self.nonce_seq = self.nonce_seq + 1
     self.nonces[nonce] = expire_at
-    self.nonce_tail = self.nonce_tail + 1
-    self.nonce_order[self.nonce_tail] = {
+    self:_heap_push({
         nonce = nonce,
         expire_at = expire_at,
-    }
+        seq = self.nonce_seq,
+    })
     self.nonce_count = self.nonce_count + 1
+    if #self.nonce_heap > self.max_nonces * 2 then
+        self:_compact_heap()
+    end
     return true, nil
 end
 

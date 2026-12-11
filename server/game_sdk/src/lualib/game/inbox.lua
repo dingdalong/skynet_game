@@ -6,6 +6,7 @@ local DEFAULT_COLLECTION = "pending_ops"
 local DEFAULT_DB_ADDR = ".database"
 local DEFAULT_TTL_SEC = 7 * 86400
 local DEFAULT_FETCH_LIMIT = 50
+local MAX_BSON_DATE_TS = 0xFFFFFFFF
 
 ---@class game.InboxOp
 ---@field id string 幂等唯一键（映射为 `_id`）
@@ -95,6 +96,11 @@ function Inbox.enqueue(player_id, op, opts)
     local bson_mod = (opts and opts.bson) or require("bson")
     local now = (opts and opts.now) or clock.now()
     assert(type(now) == "number" and math.type(now) == "integer", "now 必须是整数时间戳")
+    local expire_ts = now + ttl
+    assert(
+        expire_ts >= now and expire_ts >= 0 and expire_ts <= MAX_BSON_DATE_TS,
+        "inbox expire_ts 超出 bson.date 32 位范围 [0, 0xFFFFFFFF]: " .. tostring(expire_ts)
+    )
 
     local code, doc, last_err = rpc.call_no_timeout(db_addr, "find_and_modify", collection, {
         query = { _id = op.id },
@@ -105,7 +111,7 @@ function Inbox.enqueue(player_id, op, opts)
                 kind = op.kind,
                 payload = op.payload or {},
                 created_at = now,
-                expire_at = bson_mod.date(now + ttl),
+                expire_at = bson_mod.date(expire_ts),
             },
         },
         upsert = true,

@@ -263,6 +263,11 @@ describe("game.protocol & game.error", function()
             protocol.encode_frame({ seq = 1.5 })
         end)
 
+        -- encode_error 严禁 code == 0（避免静默发出空成功帧）
+        assert.error_matches(function()
+            protocol.encode_error(0, 1, 0, "should fail")
+        end, "不能为 0")
+
         -- 非法消息名或错配方向立即报错
         assert.has_error(function()
             protocol.encode_payload("BadMessage", {})

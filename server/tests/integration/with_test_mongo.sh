@@ -3,9 +3,27 @@ set -eu
 cd "$(dirname "$0")/../../.."
 
 # 启动独立测试 MongoDB 容器并共享其网络命名空间，保证 127.0.0.1 回环完全隔离、无端口冲突。
+is_truthy() {
+    case "${1:-}" in
+        1|true|TRUE|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 random_hex() {
     od -An -N "$1" -tx1 /dev/urandom | tr -d ' \n'
 }
+mongo_image="${MONGO_TEST_IMAGE:-mongo:8.0}"
+pull_policy="missing"
+if is_truthy "${OFFLINE:-0}"; then
+    pull_policy="never"
+    if ! docker image inspect "$mongo_image" >/dev/null 2>&1; then
+        printf '缺少离线测试 MongoDB 镜像：%s\n' "$mongo_image" >&2
+        printf '%s\n' "请在有网环境执行 make -C server export-env 导出，再在本机执行 make -C server import-env 导入。" >&2
+        exit 1
+    fi
+fi
+
 project="skynet-game-test-mongo-$(random_hex 8)"
 container="${project}-mongodb"
 runner="${project}-runner"
@@ -27,12 +45,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 docker run -d \
+    --pull="$pull_policy" \
     --name "$container" \
     --network none \
     --label "io.skynet.test-project=$project" \
     -e MONGO_INITDB_ROOT_USERNAME=root \
     -e "MONGO_INITDB_ROOT_PASSWORD=$MONGO_ROOT_PASSWORD" \
-    mongo:8.0 >/dev/null
+    "$mongo_image" >/dev/null
 
 attempt=0
 ready=0
@@ -50,6 +69,7 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 docker run --rm --init \
+    --pull="$pull_policy" \
     --name "$runner" \
     --network "container:$container" \
     --label "io.skynet.test-project=$project" \

@@ -6,6 +6,21 @@ local player_call = require("game.player_call")
 
 local DEMO_ITEM_ID = 1001
 local MAX_MESSAGE_BYTES = 1024
+local UINT32_MAX = 0xFFFFFFFF
+
+---@param value any
+---@return integer?
+local function to_uint32(value)
+    local num = tonumber(value)
+    if type(num) ~= "number" or num ~= num or num == math.huge or num == -math.huge then
+        return nil
+    end
+    local int_val = math.tointeger(num)
+    if int_val == nil or int_val < 0 or int_val > UINT32_MAX then
+        return nil
+    end
+    return int_val
+end
 
 ---示例玩法模块：展示客户端请求、配表读取、脏标记持久化、跨玩家通信、GM、跨天与收件箱的标准写法。
 ---@class game.DemoModule: game.PlayerModule
@@ -86,8 +101,8 @@ end
 ---@return string? err_msg
 function DemoModule:on_echo(req)
     local message = req and req.message or ""
-    if type(message) ~= "string" or message == "" or #message > MAX_MESSAGE_BYTES then
-        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 bytes"
+    if type(message) ~= "string" or message == "" or #message > MAX_MESSAGE_BYTES or message:find("\0", 1, true) then
+        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 bytes without NUL"
     end
 
     local demo_table = datatable.get("demo")
@@ -117,8 +132,8 @@ function DemoModule:on_notice(req)
     if type(target_player_id) ~= "string" or target_player_id == "" then
         return nil, game_error.BAD_REQUEST, "target_player_id required"
     end
-    if type(message) ~= "string" or message == "" or #message > MAX_MESSAGE_BYTES then
-        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 bytes"
+    if type(message) ~= "string" or message == "" or #message > MAX_MESSAGE_BYTES or message:find("\0", 1, true) then
+        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 bytes without NUL"
     end
 
     -- 跨玩家发送必须使用非阻塞 send，避免双人互相调用形成死锁。
@@ -146,12 +161,11 @@ end
 ---@return integer? err_code
 ---@return string? err_msg
 function DemoModule:gm_set_count(args)
-    local raw = args and args.count
-    local count = tonumber(raw)
-    if type(count) ~= "number" or count % 1 ~= 0 or count < 0 then
-        return nil, game_error.BAD_REQUEST, "count must be a non-negative integer"
+    local count = to_uint32(args and args.count)
+    if count == nil then
+        return nil, game_error.BAD_REQUEST, "count must be an integer in 0..4294967295"
     end
-    self.echo_count = math.tointeger(count) or count
+    self.echo_count = count
     self:mark_dirty()
     return { echo_count = self.echo_count }
 end
@@ -170,8 +184,12 @@ function DemoModule:on_inbox(op)
     local kind = op and op.kind
     local payload = (op and type(op.payload) == "table") and op.payload or {}
     if kind == "demo_grant" then
-        local delta = tonumber(payload.count) or 1
-        self.echo_count = self.echo_count + math.floor(delta)
+        local raw_count = payload.count
+        local delta = raw_count == nil and 1 or to_uint32(raw_count)
+        if delta == nil or (self.echo_count + delta) > UINT32_MAX then
+            return false
+        end
+        self.echo_count = self.echo_count + delta
         self.inbox_count = self.inbox_count + 1
         self:mark_dirty()
         return true

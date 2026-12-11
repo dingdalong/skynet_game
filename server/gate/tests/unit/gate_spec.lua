@@ -105,6 +105,8 @@ local function setup_gate(opts)
         warnings = {},
         rpc_call_handler = opts.rpc_call_handler,
         ws_accept_handler = opts.ws_accept_handler,
+        socket_listen_handler = opts.socket_listen_handler,
+        socket_start_handler = opts.socket_start_handler,
     }
 
     local FakeTimer = {}
@@ -147,12 +149,18 @@ local function setup_gate(opts)
             error = function() end,
         },
         ["skynet.socket"] = {
-            listen = function()
+            listen = function(host, port)
+                if state.socket_listen_handler then
+                    return state.socket_listen_handler(host, port)
+                end
                 return 1
             end,
-            start = function(_, cb)
+            start = function(fd, cb)
                 state.listen_cb = cb
-                return 1
+                if state.socket_start_handler then
+                    return state.socket_start_handler(fd, cb)
+                end
+                return fd
             end,
             close = function(fd)
                 state.socket_closes[#state.socket_closes + 1] = fd
@@ -198,6 +206,19 @@ local function setup_gate(opts)
             call = function(target, method, ...)
                 local args = table.pack(...)
                 state.rpc_calls[#state.rpc_calls + 1] = { target = target, method = method, args = args }
+                if state.rpc_call_handler then
+                    return state.rpc_call_handler(target, method, ...)
+                end
+                return base_error.succ, { ok = true }
+            end,
+            call_timeout = function(target, timeout_ticks, method, ...)
+                local args = table.pack(...)
+                state.rpc_calls[#state.rpc_calls + 1] = {
+                    target = target,
+                    timeout_ticks = timeout_ticks,
+                    method = method,
+                    args = args,
+                }
                 if state.rpc_call_handler then
                     return state.rpc_call_handler(target, method, ...)
                 end
@@ -373,6 +394,14 @@ describe("gate node", function()
         assert.error_matches(function()
             game_config.build(common, { gate = { ws = { max_frame_bytes = 300000 } } }, schema)
         end, "gate.ws.max_frame_bytes")
+
+        assert.error_matches(function()
+            game_config.build(common, { gate = { ws = { max_frame_bytes = protocol.HEADER_SIZE - 1 } } }, schema)
+        end, "gate.ws.max_frame_bytes")
+
+        local min_frame_cfg = game_config.build(common, { gate = { ws = { max_frame_bytes = protocol.HEADER_SIZE } } },
+            schema)
+        assert.are.equal(protocol.HEADER_SIZE, min_frame_cfg.gate.ws.max_frame_bytes)
 
         assert.error_matches(function()
             game_config.build(common, {
@@ -1110,17 +1139,44 @@ describe("gate node", function()
         assert.are.equal("100040", comp1.args[1])
         assert.are.equal(s1.session_id, comp1.args[5])
 
-        -- 2. LoginReq 期间 RPC 超时 -> invalidate + reconnect + 回退 connected + 返回 SERVER_BUSY
+        -- 2. LoginReq 期间 RPC 超时 -> 不触发同步/异步 reconnect，轮换 session_id 隔离迟到下发/自踢，回退 connected + 返回 SERVER_BUSY
         mode = "login_rpc_timeout"
         local s2 = h.connect_client(102)
+        local s2_old_id = s2.session_id
         h.service:_on_message(102, protocol.encode_request("LoginReq", { token = "tok-2" }, 2), "binary")
         assert.are.equal("connected", s2.state)
-        assert.are.same({ "game" }, h.state.invalidates)
-        assert.are.same({ "game" }, h.state.reconnects)
+        assert.are.equal(1000, h.state.rpc_calls[2].timeout_ticks)
+        assert.is_true(s2.session_id > s2_old_id)
+        assert.is_nil(h.service.sessions_by_id[s2_old_id])
+        assert.are.equal(s2, h.service.sessions_by_id[s2.session_id])
+        assert.are.equal(1, h.service.active_count)
+        assert.are.same({}, h.state.invalidates)
+        assert.are.same({}, h.state.reconnects)
         local busy_frame = protocol.decode_frame(h.state.sent_frames[1].frame)
         assert.are.equal(game_error.SERVER_BUSY, busy_frame.code)
         assert.are.equal(2, busy_frame.seq)
         assert.are.equal(1, #h.state.rpc_sends)
+
+        -- 旧 session_id 的迟到 LoginRes 与 KICK_DUPLICATE_LOGIN 绝不会命中或误踢当前连接
+        local late_login_res = protocol.encode_response("LoginRes", {
+            player_id = "100041",
+            resume_token = "late-tok",
+            server_version = "0.1.0",
+            server_time = 1000,
+            maintain_at = 0,
+        }, 2, 0)
+        assert.is_true(h.service:deliver({}, h.service.boot_id, {
+            { session_id = s2_old_id, frame = late_login_res },
+        }))
+        assert.are.equal(1, #h.state.sent_frames)
+        local late_kick = protocol.encode_push("KickPush", {
+            reason = game_error.KICK_DUPLICATE_LOGIN,
+            fatal = true,
+            message = "duplicate",
+        }, 0)
+        assert.is_false(h.service:kick({}, h.service.boot_id, s2_old_id, late_kick, "KICK_DUPLICATE_LOGIN"))
+        assert.is_false(s2.closed)
+        assert.are.equal("connected", s2.state)
 
         -- 3. LoginReq 鉴权期间 gate 执行 close() -> 必须补偿 disconnect 且不得绑定 online
         mode = "login_during_close"
@@ -1138,5 +1194,338 @@ describe("gate node", function()
             end
         end
         assert.is_true(found_comp)
+    end)
+
+    it("ws_gate:init() 期间并发 close() 不会在 socket.start() 产生死锁且安全回收监听句柄", function()
+        -- 场景 1：close() 发生在 socket.start() 让出期间 -> close() 不提前关闭未启动 listen_id，init() 返回后自行关闭并报错
+        local start_saw_listen_id = nil
+        local close_socket_count_during_start = nil
+
+        assert.is_true(protobuf.load("../../proto"))
+        protocol.reset()
+        game_error.reset()
+        local cfg = make_config()
+        local socket_closes = {}
+        local socket_close_fds = {}
+        local timers_created = 0
+        local FakeTimer = {}
+        FakeTimer.__index = FakeTimer
+        function FakeTimer:new()
+            timers_created = timers_created + 1
+            return setmetatable({}, FakeTimer)
+        end
+
+        function FakeTimer:every()
+            return 1
+        end
+
+        function FakeTimer:close() end
+
+        local service_ref
+        local mode = "close_during_start"
+        local scope = Scope.new({
+            skynet = {
+                now = function()
+                    return 10000
+                end,
+                time = function()
+                    return 1700000000
+                end,
+                fork = function(fn)
+                    fn()
+                end,
+                timeout = function() end,
+                error = function() end,
+            },
+            ["skynet.socket"] = {
+                listen = function()
+                    if mode == "close_during_listen" then
+                        service_ref:close()
+                    end
+                    return 77
+                end,
+                start = function(fd)
+                    start_saw_listen_id = service_ref.listen_id
+                    if mode == "start_fail" then
+                        return nil, "start failed"
+                    end
+                    if mode == "close_during_start" then
+                        service_ref:close()
+                        close_socket_count_during_start = #socket_closes
+                    end
+                    return fd
+                end,
+                close = function(fd)
+                    socket_closes[#socket_closes + 1] = fd
+                end,
+                close_fd = function(fd)
+                    if mode == "close_during_listen" then
+                        -- 模拟 Skynet socket.listen() 已登记 socket_pool[id]，close_fd 触发断言
+                        error("Use socket.close instead")
+                    end
+                    socket_close_fds[#socket_close_fds + 1] = fd
+                end,
+                shutdown = function() end,
+                disconnected = function()
+                    return false
+                end,
+            },
+            ["http.websocket"] = {
+                accept = function()
+                    return true
+                end,
+                write = function() end,
+                close = function() end,
+                is_close = function()
+                    return false
+                end,
+            },
+            ["skynet.cluster"] = {
+                register = function() end,
+            },
+            ["network.rpc"] = {
+                call = function()
+                    return base_error.succ, { ok = true }
+                end,
+                call_timeout = function()
+                    return base_error.succ, { ok = true }
+                end,
+                send = function()
+                    return base_error.succ
+                end,
+                invalidate = function() end,
+            },
+            ["network.nodes"] = {
+                reconnect = function()
+                    return true
+                end,
+            },
+            ["helper.protobuf"] = {
+                attach = function() end,
+                encode = protobuf.encode,
+                decode = protobuf.decode,
+            },
+            ["helper.timer"] = FakeTimer,
+            ["etc.cfg"] = cfg,
+            log = {
+                debug = function() end,
+                info = function() end,
+                warn = function() end,
+                error = function() end,
+                failure = function() end,
+            },
+            ws_gate = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Gate = require("ws_gate")
+        service_ref = Gate:new()
+        assert.error_matches(function()
+            service_ref:init()
+        end, "启动期间已关闭")
+        assert.is_nil(start_saw_listen_id)
+        assert.are.equal(0, close_socket_count_during_start)
+        assert.are.same({ 77 }, socket_closes)
+        assert.is_nil(service_ref.listen_id)
+        assert.are.equal(0, timers_created)
+
+        -- 场景 2：close() 发生在 socket.listen() 让出期间 -> close_fd 因 socket_pool 已登记抛错后自动回退 socket.close，不进入 socket.start()
+        mode = "close_during_listen"
+        socket_closes = {}
+        socket_close_fds = {}
+        start_saw_listen_id = "not_called"
+        service_ref = Gate:new()
+        assert.error_matches(function()
+            service_ref:init()
+        end, "启动期间已关闭")
+        assert.are.equal("not_called", start_saw_listen_id)
+        assert.are.same({ 77 }, socket_closes)
+        assert.are.same({}, socket_close_fds)
+        assert.is_nil(service_ref.listen_id)
+        assert.are.equal(0, timers_created)
+
+        -- 场景 3：socket.start() 失败返回 nil, err -> 经 close_fd 清理未启动句柄并抛错
+        mode = "start_fail"
+        socket_closes = {}
+        socket_close_fds = {}
+        service_ref = Gate:new()
+        assert.error_matches(function()
+            service_ref:init()
+        end, "启动监听失败")
+        assert.are.same({}, socket_closes)
+        assert.are.same({ 77 }, socket_close_fds)
+        assert.is_nil(service_ref.listen_id)
+        assert.are.equal(0, timers_created)
+    end)
+
+    it("ReconnectReq 超时补偿 disconnect 且轮换 session_id；call_fail 与探活采用异步单飞重连且先标不健康再重连", function()
+        local rpc_mode = "reconnect_timeout"
+        local h
+        h = setup_gate({
+            defer_forks = true,
+            config = {
+                gate = {
+                    ws = { login_timeout_sec = 2 },
+                    liveness = { ping_interval_sec = 5, fail_threshold = 2 },
+                },
+            },
+            rpc_call_handler = function(_target, method, req)
+                if method == "ping" then
+                    return base_error.timeout
+                end
+                if rpc_mode == "reconnect_timeout" then
+                    return base_error.timeout
+                end
+                if rpc_mode == "reconnect_timeout_closed" then
+                    h.service:_cleanup_session(202, h.service.sessions_by_id[req.session_id], true)
+                    return base_error.timeout
+                end
+                if rpc_mode == "login_call_fail" then
+                    return base_error.call_fail
+                end
+                return base_error.succ, {
+                    ok = true,
+                    player_id = "100201",
+                    game_node = "game",
+                    agent_service = "agent_1",
+                }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        -- 1. login_timeout_sec = 2 时 auth call_timeout 保底 300 ticks；ReconnectReq 超时补偿 disconnect、轮换 session_id 且不重连
+        local target_node, target_agent = route.locate("100200", h.cfg.topology)
+        local s1 = h.connect_client(201)
+        local s1_old_id = s1.session_id
+        h.service:_on_message(
+            201,
+            protocol.encode_request("ReconnectReq", {
+                player_id = "100200",
+                resume_token = "rt-1",
+                last_sid = 1,
+            }, 1),
+            "binary"
+        )
+        assert.are.equal(300, h.state.rpc_calls[1].timeout_ticks)
+        assert.are.equal("connected", s1.state)
+        assert.is_true(s1.session_id > s1_old_id)
+        assert.is_nil(h.service.sessions_by_id[s1_old_id])
+        assert.are.equal(s1, h.service.sessions_by_id[s1.session_id])
+        assert.are.same({}, h.state.reconnects)
+        assert.are.same({}, h.state.invalidates)
+        assert.are.equal(0, #h.state.deferred_forks)
+        assert.are.equal(1, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[1].method)
+        assert.are.equal(target_node, h.state.rpc_sends[1].target.node)
+        assert.are.equal("@" .. target_agent, h.state.rpc_sends[1].target.service)
+        assert.are.equal("100200", h.state.rpc_sends[1].args[1])
+        assert.are.equal(s1_old_id, h.state.rpc_sends[1].args[5])
+
+        -- 2. ReconnectReq 超时且客户端在途断连时，仍补发旧 session_id 的 disconnect
+        rpc_mode = "reconnect_timeout_closed"
+        local s2 = h.connect_client(202)
+        local s2_old_id = s2.session_id
+        h.service:_on_message(
+            202,
+            protocol.encode_request("ReconnectReq", {
+                player_id = "100200",
+                resume_token = "rt-2",
+                last_sid = 2,
+            }, 2),
+            "binary"
+        )
+        assert.is_true(s2.closed)
+        assert.are.equal(2, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[2].method)
+        assert.are.equal(s2_old_id, h.state.rpc_sends[2].args[5])
+
+        -- 3. LoginReq 遇 call_fail：先回 SERVER_BUSY，仅异步单飞触发一次 invalidate + reconnect
+        rpc_mode = "login_call_fail"
+        local s3 = h.connect_client(203)
+        local s4 = h.connect_client(204)
+        h.service:_on_message(203, protocol.encode_request("LoginReq", { token = "t3" }, 3), "binary")
+        h.service:_on_message(204, protocol.encode_request("LoginReq", { token = "t4" }, 4), "binary")
+        assert.are.equal("connected", s3.state)
+        assert.are.equal("connected", s4.state)
+        -- 错误帧已同步发送，且重连尚未同步阻塞执行，两次并发 call_fail 仅入队一个单飞协程
+        assert.are.equal(3, #h.state.sent_frames)
+        assert.are.equal(0, #h.state.reconnects)
+        assert.are.equal(0, #h.state.invalidates)
+        assert.are.equal(1, #h.state.deferred_forks)
+        h.flush_forks()
+        assert.are.same({ "game" }, h.state.invalidates)
+        assert.are.same({ "game" }, h.state.reconnects)
+
+        -- 重试登录使用轮换后的新 session_id 正常绑定在线
+        rpc_mode = "ok"
+        local retry_id = s3.session_id
+        h.service:_on_message(203, protocol.encode_request("LoginReq", { token = "t3-ok" }, 5), "binary")
+        assert.are.equal("online", s3.state)
+        assert.are.equal(retry_id, h.state.rpc_calls[#h.state.rpc_calls].args[1].session_id)
+
+        -- 4. _probe_game_node 达到 fail_threshold 时先标记不健康并踢出在线会话，再异步单飞执行 reconnect
+        h.state.reconnects = {}
+        h.state.invalidates = {}
+        h.service:_probe_game_node("game")
+        assert.is_true(h.service.game_liveness.game.healthy)
+        assert.are.equal(0, #h.state.reconnects)
+        assert.are.equal(1, #h.state.deferred_forks)
+
+        -- 第二次失败达到 fail_threshold=2：立即标不健康并踢出 s3，且因上一次异步重连尚在途不会重复入队重连
+        h.service:_probe_game_node("game")
+        assert.is_false(h.service.game_liveness.game.healthy)
+        assert.is_true(s3.closed)
+        assert.are.equal(0, #h.state.reconnects)
+        -- deferred_forks 仅有 1 个单飞重连 + 1 个 s3 异步关连
+        h.flush_forks()
+        assert.are.same({ "game" }, h.state.invalidates)
+        assert.are.same({ "game" }, h.state.reconnects)
+    end)
+
+    it("gate/src/main.lua 先执行 nodes.open 再启动 ws_gate 与 admin", function()
+        local events = {}
+        local fake_cfg = {
+            protocol = { schema_dir = "../../proto" },
+            cluster = { port = 19001 },
+            admin = { enabled = true },
+        }
+        local fake_instance = {
+            launch = function(_, name, count, _params, reg_name)
+                events[#events + 1] = string.format("launch:%s:%d:%s", name, count, tostring(reg_name))
+            end,
+        }
+        local scope = Scope.new({
+            node = {
+                init = function(cb)
+                    cb(fake_instance)
+                end,
+            },
+            ["helper.protobuf"] = {
+                load = function(dir)
+                    events[#events + 1] = "protobuf.load:" .. dir
+                end,
+            },
+            ["network.nodes"] = {
+                open = function(port)
+                    events[#events + 1] = "nodes.open:" .. tostring(port)
+                end,
+            },
+            ["etc.cfg"] = fake_cfg,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        dofile("src/main.lua")
+        assert.are.same({
+            "protobuf.load:../../proto",
+            "nodes.open:19001",
+            "launch:ws_gate:1:.ws_gate",
+            "launch:admin:1:.admin",
+        }, events)
     end)
 end)

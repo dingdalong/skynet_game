@@ -76,6 +76,45 @@ describe("game.inbox, game.datatable & service.admin", function()
         assert.are.equal("delete_one", calls[4].cmd)
         assert.are.same({ _id = "op-1" }, calls[4].arg)
         assert.are.same({ _id = "op-2" }, calls[5].arg)
+
+        -- bson.date 32 位上限边界：0xFFFFFFFF 允许，超界与溢出拒绝
+        local boundary_doc = inbox.enqueue("100001", {
+            id = "op-max-ts",
+            kind = "mail",
+            ttl_sec = 1,
+        }, {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 0xFFFFFFFE,
+            wake = false,
+        })
+        assert.are.same({ __bson_date = 0xFFFFFFFF }, assert(boundary_doc).expire_at)
+
+        assert.error_matches(function()
+            inbox.enqueue("100001", {
+                id = "op-overflow-ts",
+                kind = "mail",
+                ttl_sec = 1,
+            }, {
+                rpc = fake_rpc,
+                bson = fake_bson,
+                now = 0xFFFFFFFF,
+                wake = false,
+            })
+        end, "0xFFFFFFFF")
+
+        assert.error_matches(function()
+            inbox.enqueue("100001", {
+                id = "op-huge-ttl",
+                kind = "mail",
+                ttl_sec = math.maxinteger,
+            }, {
+                rpc = fake_rpc,
+                bson = fake_bson,
+                now = 1700000000,
+                wake = false,
+            })
+        end, "0xFFFFFFFF")
     end)
 
     it("game.datatable 沙箱加载、datacheck 校验原子发布并经组播热失效本地缓存", function()
@@ -423,6 +462,262 @@ describe("game.inbox, game.datatable & service.admin", function()
         agent_dt.reset()
         login_dt.reset()
         main_dt.reset()
+    end)
+
+    it("game.datatable.get() 在 sharetable.query 让出期间遭遇重载不缓存旧视图并自动重查新版本", function()
+        local current_store = { alpha = { version = 1 } }
+        local query_calls = 0
+        local paused_co = nil
+
+        local deps = {
+            sharetable = {
+                query = function(name)
+                    query_calls = query_calls + 1
+                    local snapshot = table.deep_copy(current_store[name])
+                    if query_calls == 1 then
+                        paused_co = coroutine.running()
+                        coroutine.yield("query_wait")
+                    end
+                    return snapshot
+                end,
+            },
+        }
+
+        local scope = Scope.new({
+            log = { failure = function() end },
+            ["game.datatable"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local dt = require("game.datatable")
+        dt.set_deps(deps)
+
+        -- 1. 协程 A 查询 alpha 挂起在 sharetable.query（已读到 v1）
+        local got_a
+        local co_a = coroutine.create(function()
+            got_a = dt.get("alpha")
+        end)
+        local ok1, y1 = coroutine.resume(co_a)
+        assert.is_true(ok1)
+        assert.are.equal("query_wait", y1)
+        assert.are.equal(1, query_calls)
+
+        -- 挂起期间发生热重载：底层更新为 v2 并通过组播递增 versions.alpha
+        current_store.alpha = { version = 2 }
+        dt._on_multicast({ names = { "alpha" } })
+
+        -- 恢复协程 A：发现 version 已变化，丢弃旧 v1 并重查 v2，最终返回并缓存 v2
+        local ok2 = coroutine.resume(assert(paused_co))
+        assert.is_true(ok2)
+        assert.are.equal(2, query_calls)
+        assert.are.equal(2, got_a.version)
+        assert.are.equal(got_a, dt.get("alpha"))
+        assert.are.equal(2, query_calls)
+
+        -- 2. 若让出期间另一协程已将最新版本写入缓存，恢复后直接复用缓存不再重复查
+        dt._on_multicast({ names = { "alpha" } })
+        current_store.alpha = { version = 3 }
+        query_calls = 0
+        local got_c
+        local co_c = coroutine.create(function()
+            got_c = dt.get("alpha")
+        end)
+        local ok3, y3 = coroutine.resume(co_c)
+        assert.is_true(ok3)
+        assert.are.equal("query_wait", y3)
+
+        current_store.alpha = { version = 4 }
+        dt._on_multicast({ names = { "alpha" } })
+        local cached_v4 = dt.get("alpha")
+        assert.are.equal(4, cached_v4.version)
+        assert.are.equal(2, query_calls)
+
+        local ok4 = coroutine.resume(assert(paused_co))
+        assert.is_true(ok4)
+        assert.are.equal(cached_v4, got_c)
+        assert.are.equal(2, query_calls)
+
+        dt.reset()
+        assert.is_nil(dt._state.versions.alpha)
+    end)
+
+    it("game.datatable 发布前预校验 skynet.pack 安全性（无环、深度<=31、合法类型、无 NaN 键）确保零部分发布", function()
+        local tmp_dir = string.format("/tmp/skynet_game_dt_pack_%d_%d", os.time(), math.random(100000, 999999))
+        assert(lfs.mkdir(tmp_dir))
+        local function write_tmp(name, content)
+            local f = assert(io.open(tmp_dir .. "/" .. name, "wb"))
+            assert(f:write(content))
+            f:close()
+        end
+        finally(function()
+            os.remove(tmp_dir .. "/alpha.lua")
+            os.remove(tmp_dir .. "/beta.lua")
+            lfs.rmdir(tmp_dir)
+        end)
+
+        local store = {}
+        local loadtable_calls = 0
+        local publish_calls = 0
+        local dc_data = {}
+
+        local deps = {
+            sharetable = {
+                loadtable = function(name, tbl)
+                    loadtable_calls = loadtable_calls + 1
+                    store[name] = table.deep_copy(tbl)
+                end,
+                query = function(name)
+                    return store[name] and table.deep_copy(store[name]) or nil
+                end,
+            },
+            datacenter = {
+                set = function(g, k, v)
+                    dc_data[g .. "." .. k] = v
+                end,
+                get = function(g, k)
+                    return dc_data[g .. "." .. k]
+                end,
+            },
+            multicast = {
+                new = function(conf)
+                    return {
+                        channel = conf and conf.channel or 301,
+                        subscribe = function() end,
+                        unsubscribe = function() end,
+                        publish = function()
+                            publish_calls = publish_calls + 1
+                        end,
+                    }
+                end,
+            },
+        }
+
+        local scope = Scope.new({
+            log = { failure = function() end },
+            ["game.datatable"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local dt = require("game.datatable")
+        dt.set_deps(deps)
+
+        -- 辅助函数：构造指定层数嵌套表（depth=1 为单层表 { leaf = "ok" }）
+        local function make_nested(depth)
+            local cur = { leaf = "ok" }
+            for _ = 2, depth do
+                cur = { child = cur }
+            end
+            return cur
+        end
+
+        -- 1. 合法基准（含 depth = 31 边界）允许 load_dir 成功发布
+        write_tmp("alpha.lua", "return { v = 1 }\n")
+        write_tmp("beta.lua", "return { v = 1 }\n")
+        local loaded = dt.load_dir(tmp_dir, {
+            validators = {
+                beta = function()
+                    return make_nested(31)
+                end,
+            },
+        })
+        assert.are.same({ "alpha", "beta" }, loaded)
+        assert.are.equal(2, loadtable_calls)
+
+        -- 2. reload 批次中 alpha 合法而 beta 含循环引用 / 超深度(32) / 函数 / 协程 / userdata / NaN 键 -> 全部零发布
+        write_tmp("alpha.lua", "return { v = 2 }\n")
+
+        -- (a) 循环引用（来自配表源码）
+        write_tmp("beta.lua", "local t = {}; t.self = t; return t\n")
+        local r_cyc, err_cyc = dt.reload(tmp_dir, { "alpha", "beta" })
+        assert.is_nil(r_cyc)
+        assert.is_truthy(err_cyc and err_cyc:find("循环引用", 1, true))
+        assert.are.equal(2, loadtable_calls)
+        assert.are.equal(0, publish_calls)
+        assert.are.equal(1, store.alpha.v)
+
+        -- (b) 嵌套深度 32 超限
+        write_tmp("beta.lua", "return { ok = true }\n")
+        local r_depth, err_depth = dt.reload(tmp_dir, { "alpha", "beta" }, {
+            validators = {
+                beta = function()
+                    return make_nested(32)
+                end,
+            },
+        })
+        assert.is_nil(r_depth)
+        assert.is_truthy(err_depth and err_depth:find("嵌套深度超限", 1, true))
+        assert.are.equal(2, loadtable_calls)
+        assert.are.equal(0, publish_calls)
+
+        -- (c) 函数值
+        write_tmp("beta.lua", "return { fn = function() return 1 end }\n")
+        local r_fn, err_fn = dt.reload(tmp_dir, { "alpha", "beta" })
+        assert.is_nil(r_fn)
+        assert.is_truthy(err_fn and err_fn:find("function", 1, true))
+        assert.are.equal(2, loadtable_calls)
+        assert.are.equal(0, publish_calls)
+
+        -- (d) thread 与 userdata（由 datacheck 返回）
+        write_tmp("beta.lua", "return { ok = true }\n")
+        local r_th, err_th = dt.reload(tmp_dir, { "alpha", "beta" }, {
+            validators = {
+                beta = function()
+                    return { co = coroutine.create(function() end) }
+                end,
+            },
+        })
+        assert.is_nil(r_th)
+        assert.is_truthy(err_th and err_th:find("thread", 1, true))
+        assert.are.equal(2, loadtable_calls)
+
+        local r_ud, err_ud = dt.reload(tmp_dir, { "alpha", "beta" }, {
+            validators = {
+                beta = function()
+                    return { handle = io.stdout }
+                end,
+            },
+        })
+        assert.is_nil(r_ud)
+        assert.is_truthy(err_ud and err_ud:find("userdata", 1, true))
+        assert.are.equal(2, loadtable_calls)
+
+        -- (e) NaN 键（经 __pairs 产出）
+        local r_nan, err_nan = dt.reload(tmp_dir, { "alpha", "beta" }, {
+            validators = {
+                beta = function()
+                    return setmetatable({}, {
+                        __pairs = function()
+                            local done = false
+                            return function()
+                                if done then
+                                    return nil
+                                end
+                                done = true
+                                return 0 / 0, "bad"
+                            end
+                        end,
+                    })
+                end,
+            },
+        })
+        assert.is_nil(r_nan)
+        assert.is_truthy(err_nan and err_nan:find("NaN", 1, true))
+        assert.are.equal(2, loadtable_calls)
+        assert.are.equal(0, publish_calls)
+
+        -- 3. load_dir 遇第二张表不安全时，第一张合法表同样不得发布
+        local calls_before = loadtable_calls
+        write_tmp("beta.lua", "return { bad = function() end }\n")
+        assert.error_matches(function()
+            dt.load_dir(tmp_dir)
+        end, "function")
+        assert.are.equal(calls_before, loadtable_calls)
+
+        dt.reset()
     end)
 
     it("service.admin 提供 /healthz、1s TTL 单飞 /metrics 与签名校验 POST /gm/:command", function()

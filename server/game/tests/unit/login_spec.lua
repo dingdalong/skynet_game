@@ -114,6 +114,7 @@ local function setup_login(opts)
     local reload_hook = opts.reload_hook
     local inbox_hook = opts.inbox_hook
     local player_gm_hook = opts.player_gm_hook
+    local reconnect_hook = opts.reconnect_hook
 
     local cfg = {
         runtime = { env = opts.env or "dev" },
@@ -194,6 +195,9 @@ local function setup_login(opts)
         ["network.nodes"] = {
             reconnect = function(node_name)
                 reconnected_nodes[#reconnected_nodes + 1] = node_name
+                if reconnect_hook then
+                    reconnect_hook(node_name)
+                end
                 return true
             end,
         },
@@ -434,15 +438,18 @@ describe("login service", function()
             }
         end
 
-        -- 非法令牌 -> UNAUTHORIZED
+        -- 非法令牌 -> UNAUTHORIZED（不得触发集群 _query_online_stats 扇出）
+        local sel_before_bad = #env.select_calls
         local r_bad_tok = env.service:login({}, req_for("bob", "1.2.0", "invalid"))
         assert.is_false(r_bad_tok.ok)
         assert.are.equal(game_error.UNAUTHORIZED, r_bad_tok.code)
+        assert.are.equal(sel_before_bad, #env.select_calls)
 
-        -- 版本过低 -> VERSION_TOO_OLD
+        -- 版本过低 -> VERSION_TOO_OLD（不得触发集群 _query_online_stats 扇出）
         local r_old_ver = env.service:login({}, req_for("bob", "1.1.9"))
         assert.is_false(r_old_ver.ok)
         assert.are.equal(game_error.VERSION_TOO_OLD, r_old_ver.code)
+        assert.are.equal(sel_before_bad, #env.select_calls)
 
         -- 封禁账号 -> BANNED
         local r_ban = env.service:login({}, req_for("banned_user", "1.2.0"))
@@ -885,5 +892,70 @@ describe("login service", function()
         mode = "ok"
         local r_ok = env.service:login({}, req)
         assert.is_true(r_ok.ok)
+    end)
+
+    it("网关失联超 25s 清理 gates 后重新接入仍触发 nodes.reconnect 与 rpc.invalidate，且先更新 gates 再让出", function()
+        local gate_boot_during_reconnect
+        local env
+        env = setup_login({
+            gate_timeout_sec = 25,
+            reconnect_hook = function()
+                local entry = env.service.gates["gate\0gate"]
+                gate_boot_during_reconnect = entry and entry.gate_boot or nil
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        local function connected_gates_metric()
+            local families = env.service:metrics(".login")
+            for i = 1, #families do
+                if families[i].name == "login_gates_connected" then
+                    return families[i].samples[1].value
+                end
+            end
+            return nil
+        end
+
+        local topo_hash = route.topology_hash(env.cfg.topology)
+
+        -- 1. 首次 ping 注册 boot-A（不触发 reconnect）
+        env.service:ping({}, "gate", "gate", "boot-A", topo_hash)
+        assert.are.equal(1, connected_gates_metric())
+        assert.are.equal(0, #env.reconnected_nodes)
+        assert.are.equal(0, #env.invalidated_nodes)
+
+        -- 2. 超时 > 25s -> _check_stale_gates 清除 self.gates 但保留 last_gate_boots
+        env.set_monotonic_ticks(1000 + 3000)
+        env.service.timer:advance(5)
+        assert.is_nil(next(env.service.gates))
+        assert.are.equal(0, connected_gates_metric())
+        assert.are.equal("boot-A", env.service.last_gate_boots["gate\0gate"])
+        assert.are.equal(1, #env.invalidated_nodes)
+
+        -- 3. 网关以新 boot-B 重启接入 -> 先刷新 self.gates 再调用 nodes.reconnect + rpc.invalidate
+        env.service:ping({}, "gate", "gate", "boot-B", topo_hash)
+        assert.are.equal("boot-B", gate_boot_during_reconnect)
+        assert.are.equal(1, connected_gates_metric())
+        assert.are.same({ "gate" }, env.reconnected_nodes)
+        assert.are.equal(2, #env.invalidated_nodes)
+
+        -- 正常心跳不重复触发 reconnect
+        env.service:ping({}, "gate", "gate", "boot-B", topo_hash)
+        assert.are.equal(1, #env.reconnected_nodes)
+
+        -- 4. 再次失联 > 25s 后以相同 boot-B 恢复（如网络分区恢复）-> 同样触发 nodes.reconnect + rpc.invalidate
+        env.set_monotonic_ticks(1000 + 3000 + 3000)
+        env.service.timer:advance(5)
+        assert.are.equal(0, connected_gates_metric())
+
+        gate_boot_during_reconnect = nil
+        env.service:ping({}, "gate", "gate", "boot-B", topo_hash)
+        assert.are.equal("boot-B", gate_boot_during_reconnect)
+        assert.are.equal(1, connected_gates_metric())
+        assert.are.same({ "gate", "gate" }, env.reconnected_nodes)
+        assert.are.equal(4, #env.invalidated_nodes)
     end)
 end)

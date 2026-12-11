@@ -74,7 +74,11 @@ local function check_table(node, path, visited, depth)
         local value_type = type(value)
         if value_type == "table" then
             check_table(value, child_path, visited, depth + 1)
-        elseif value_type ~= "string" and value_type ~= "number" and value_type ~= "boolean" then
+        elseif value_type == "string" then
+            if #value > 1 and value:byte(1) == 0 then
+                error("BSON 禁止以 NUL 字节开头的多字节字符串值（避免误判为 BSON 子类型标签）: " .. child_path)
+            end
+        elseif value_type ~= "number" and value_type ~= "boolean" then
             error(string.format("BSON 禁止 %s 类型值: %s", value_type, child_path))
         end
     end

@@ -369,6 +369,7 @@ end
 function Protocol.encode_error(code, seq, sid, err_msg, msg_name)
     ensure_attached()
     local code_num = assert_int32(code, "code")
+    assert(code_num ~= 0, "错误帧 code 不能为 0")
     local seq_num = assert_uint32(seq or 0, "seq")
     local sid_num = assert_uint32(sid or 0, "sid")
     local id = 0

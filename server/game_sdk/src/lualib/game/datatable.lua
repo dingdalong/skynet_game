@@ -1,5 +1,7 @@
 local DATACENTER_GROUP = "game"
 local DATACENTER_KEY = "datatable_channel"
+local MAX_PACK_DEPTH = 31
+local MAX_GET_RETRIES = 8
 
 local modname = ...
 local existing = (type(modname) == "string" and package.loaded[modname]) or package.loaded["game.datatable"]
@@ -18,6 +20,7 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 
 ---@class game.DataTableState
 ---@field cache table<string, table>
+---@field versions table<string, integer>
 ---@field channel table?
 ---@field channel_id integer?
 ---@field on_reload (fun(names: string[]))?
@@ -28,6 +31,7 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 local state = (type(existing) == "table" and type(existing._state) == "table") and existing._state
     or {
         cache = {},
+        versions = {},
         channel = nil,
         channel_id = nil,
         on_reload = nil,
@@ -36,6 +40,9 @@ local state = (type(existing) == "table" and type(existing._state) == "table") a
         table_names = {},
         reload_queue = nil,
     }
+if type(state.versions) ~= "table" then
+    state.versions = {}
+end
 
 ---@class game.DataTable
 ---@field _state game.DataTableState
@@ -69,6 +76,55 @@ end
 ---@param msg string
 local function fail(msg)
     error(msg, 0)
+end
+
+---@param name string
+local function invalidate_table(name)
+    state.cache[name] = nil
+    state.versions[name] = (state.versions[name] or 0) + 1
+end
+
+---在发布至 sharetable 前预校验 `skynet.pack` 安全性（无环、深度 <= 31、键值仅允许 string/number/boolean/table、无 NaN 键）。
+---@param value any
+---@param path string
+---@param ancestors table<table, boolean>
+---@param depth integer
+local function validate_pack_value(value, path, ancestors, depth)
+    local value_type = type(value)
+    if value_type == "string" or value_type == "number" or value_type == "boolean" then
+        return
+    end
+    if value_type ~= "table" then
+        fail(string.format("配表包含 skynet.pack 不支持的 %s 类型值: %s", value_type, path))
+    end
+    if depth > MAX_PACK_DEPTH then
+        fail(string.format("配表嵌套深度超限（max=%d）: %s", MAX_PACK_DEPTH, path))
+    end
+    if ancestors[value] then
+        fail("配表包含循环引用: " .. path)
+    end
+    ancestors[value] = true
+    for key, item in pairs(value) do
+        local key_type = type(key)
+        local child_path
+        if key_type == "string" then
+            child_path = path .. "." .. key
+        elseif key_type == "number" then
+            if key ~= key then
+                fail("配表包含 NaN 键: " .. path)
+            end
+            child_path = string.format("%s[%s]", path, tostring(key))
+        elseif key_type == "boolean" then
+            child_path = string.format("%s[%s]", path, tostring(key))
+        elseif key_type == "table" then
+            validate_pack_value(key, path .. "[<key>]", ancestors, depth + 1)
+            child_path = path .. "[<table>]"
+        else
+            fail(string.format("配表包含 skynet.pack 不支持的 %s 类型键: %s", key_type, path))
+        end
+        validate_pack_value(item, child_path, ancestors, depth + 1)
+    end
+    ancestors[value] = nil
 end
 
 ---@param opts game.DataTableOptions?
@@ -222,6 +278,7 @@ local function load_and_validate(clean_dir, name, opts)
             data = transformed
         end
     end
+    validate_pack_value(data, name, {}, 1)
     return data
 end
 
@@ -255,7 +312,7 @@ function DataTable.load_dir(dir, opts)
         local name = names[index]
         sharetable.loadtable(name, staged[name])
         state.table_names[name] = true
-        state.cache[name] = nil
+        invalidate_table(name)
     end
 
     if state.pub_channel == nil then
@@ -334,7 +391,7 @@ local function reload_impl(dir, names, opts)
         local name = target_names[index]
         sharetable.loadtable(name, staged[name])
         state.table_names[name] = true
-        state.cache[name] = nil
+        invalidate_table(name)
     end
 
     if state.pub_channel == nil then
@@ -385,7 +442,7 @@ function DataTable._on_multicast(msg)
     for index = 1, #msg.names do
         local name = msg.names[index]
         if type(name) == "string" then
-            state.cache[name] = nil
+            invalidate_table(name)
         end
     end
     if type(state.on_reload) == "function" then
@@ -438,10 +495,24 @@ function DataTable.get(name, opts)
         return cached
     end
     local sharetable = get_dep("sharetable", "skynet.sharetable", opts)
-    local tbl = sharetable.query(name)
-    assert(type(tbl) == "table", "配表不存在或尚未加载: " .. name)
-    state.cache[name] = tbl
-    return tbl
+    ---@type table?
+    local tbl
+    for _ = 1, MAX_GET_RETRIES do
+        local ver = state.versions[name] or 0
+        tbl = sharetable.query(name)
+        assert(type(tbl) == "table", "配表不存在或尚未加载: " .. name)
+        if (state.versions[name] or 0) == ver then
+            state.cache[name] = tbl
+            return tbl
+        end
+        -- sharetable.query 让出期间收到重载或失效通知：优先复用已被其他协程写入的最新缓存，否则重查。
+        local latest = state.cache[name]
+        if latest ~= nil then
+            return latest
+        end
+    end
+    -- 极端连续重载下避免把可能过期的表写入缓存，直接返回最后一次查询结果。
+    return assert(tbl)
 end
 
 ---在服务 `close()` 中退订配表组播通道并清空本 VM 缓存。
@@ -461,6 +532,7 @@ function DataTable.reset()
     state.channel_id = nil
     state.deps = nil
     state.reload_queue = nil
+    clear_table(state.versions)
     clear_table(state.table_names)
 end
 

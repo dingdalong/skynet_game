@@ -1,5 +1,6 @@
 local Schema = {}
 
+local MIN_FRAME_BYTES = 16
 local MAX_SKYNET_WS_FRAME_BYTES = 256 * 1024
 
 ---@param loader table
@@ -146,7 +147,7 @@ function Schema.validate(config, loader)
     assert(path:sub(1, 1) == "/", "服务器配置 gate.ws.path 必须以 / 开头")
     loader.boolean_field(ws.trust_proxy, "gate.ws.trust_proxy")
     loader.integer_field(ws.max_connections, "gate.ws.max_connections", 1)
-    loader.integer_field(ws.max_frame_bytes, "gate.ws.max_frame_bytes", 1, MAX_SKYNET_WS_FRAME_BYTES)
+    loader.integer_field(ws.max_frame_bytes, "gate.ws.max_frame_bytes", MIN_FRAME_BYTES, MAX_SKYNET_WS_FRAME_BYTES)
     finite_number_field(ws.login_timeout_sec, "gate.ws.login_timeout_sec", false)
     finite_number_field(ws.idle_timeout_sec, "gate.ws.idle_timeout_sec", false)
     finite_number_field(ws.rate_capacity, "gate.ws.rate_capacity", false)

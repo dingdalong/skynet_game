@@ -156,6 +156,70 @@ describe("game.auth, game.signed_request & game.id", function()
         assert.are.equal("missing_secret", err_ns)
     end)
 
+    it("game.signed_request 最小堆按 expire_at 淘汰，乱序时间戳不会队头阻塞导致合法 Nonce 被提前淘汰重放", function()
+        local now = 1700000100
+        local secret = "admin-hmac-key"
+        local verifier = SignedRequest({
+            secret = secret,
+            window_sec = 60,
+            max_nonces = 2,
+            now_fn = function()
+                return now
+            end,
+        })
+
+        local function make_req(ts, nonce)
+            return {
+                method = "POST",
+                path = "/gm/reward",
+                raw_query = "",
+                body = "",
+                headers = SignedRequest.sign("POST", "/gm/reward", "", "", secret, ts, nonce),
+            }
+        end
+
+        -- 1. 先插入未来偏移时间戳请求 A（expire_at = now + 110），再插入过去偏移时间戳请求 B（expire_at = now + 10）
+        local req_a = make_req(now + 50, "nonce-future-a")
+        local req_b = make_req(now - 50, "nonce-past-b")
+        assert.is_true(verifier:verify(req_a))
+        assert.is_true(verifier:verify(req_b))
+        assert.are.equal(2, verifier.nonce_count)
+
+        -- 2. 时间推进 11 秒：B 已过期（expire_at = 1700000110 < 1700000111），A 仍在有效窗内（expire_at = 1700000210）
+        now = now + 11
+        local req_c = make_req(now, "nonce-c")
+        assert.is_true(verifier:verify(req_c))
+        assert.are.equal(2, verifier.nonce_count)
+        assert.is_nil(verifier.nonces["nonce-past-b"])
+        assert.is_not_nil(verifier.nonces["nonce-future-a"])
+        assert.is_not_nil(verifier.nonces["nonce-c"])
+
+        -- 3. 合法未过期的 A 未被提前淘汰，重放 A 必须被拒绝
+        local ok_replay_a, err_replay_a = verifier:verify(req_a)
+        assert.is_false(ok_replay_a)
+        assert.are.equal("replay_nonce", err_replay_a)
+
+        -- 4. 缓存满且均未过期时，再插入 D 必须优先淘汰最早过期的 C（expire_at = now + 60），继续保留更晚过期的 A
+        local req_d = make_req(now + 5, "nonce-d")
+        assert.is_true(verifier:verify(req_d))
+        assert.are.equal(2, verifier.nonce_count)
+        assert.is_nil(verifier.nonces["nonce-c"])
+        assert.is_not_nil(verifier.nonces["nonce-future-a"])
+        assert.is_not_nil(verifier.nonces["nonce-d"])
+        local ok_replay_a2, err_replay_a2 = verifier:verify(req_a)
+        assert.is_false(ok_replay_a2)
+        assert.are.equal("replay_nonce", err_replay_a2)
+
+        -- 5. 大量乱序插入与过期复用下，堆容量严格有界（ts=now+30, window=60 -> expire_at=now+90，故每轮推进 100s）
+        for i = 1, 20 do
+            now = now + 100
+            assert.is_true(verifier:verify(make_req(now + 30, "reuse-a")))
+            assert.is_true(verifier:verify(make_req(now - 30, "reuse-b-" .. i)))
+        end
+        assert.is_true(#verifier.nonce_heap <= verifier.max_nonces * 2)
+        assert.are.equal(verifier.nonce_count, #verifier.nonce_heap)
+    end)
+
     it("game.id 按号段从 100001 分配字符串 ID，并发补段遵循二次检查只请求一次数据库", function()
         local counters = {}
         local db_calls = 0

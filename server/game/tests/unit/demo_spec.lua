@@ -158,4 +158,87 @@ describe("player.modules.demo", function()
         mod2:load(dumped)
         assert.are.same(dumped, mod2:dump())
     end)
+
+    it("拒绝含 NUL 字节的文本消息，并在 gm_set_count 与 demo_grant 严格校验 uint32 整数边界", function()
+        local sent_player_calls = {}
+        local scope = Scope.new({
+            ["game.player_call"] = {
+                send = function(target_id, mod_name, cmd_name, args)
+                    sent_player_calls[#sent_player_calls + 1] = {
+                        target_id = target_id,
+                        mod_name = mod_name,
+                        cmd_name = cmd_name,
+                        args = args,
+                    }
+                end,
+            },
+            ["player.modules.demo"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local DemoModule = require("player.modules.demo")
+        local dirty_calls = 0
+        local fake_player = {
+            player_id = "100001",
+            mark_dirty = function()
+                dirty_calls = dirty_calls + 1
+            end,
+            send_push = function() end,
+        }
+        local mod = DemoModule:new(fake_player, "demo")
+
+        -- on_echo 与 on_notice 必须拒绝任何 NUL 字节（含 lua-bson 前导 NUL 子类型陷阱）
+        for _, bad_msg in ipairs({ "\0A", "\0\n", "hello\0world" }) do
+            local r1, c1 = mod:on_echo({ message = bad_msg })
+            assert.is_nil(r1)
+            assert.are.equal(game_error.DEMO_INVALID_TEXT, c1)
+
+            local r2, c2 = mod:on_notice({ target_player_id = "100002", message = bad_msg })
+            assert.is_nil(r2)
+            assert.are.equal(game_error.DEMO_INVALID_TEXT, c2)
+        end
+        assert.are.equal(0, dirty_calls)
+        assert.are.equal(0, #sent_player_calls)
+
+        -- gm_set_count 接受 0..0xFFFFFFFF，拒绝越界、浮点、NaN 与 Inf
+        local ok_zero = mod:gm_set_count({ count = 0 })
+        assert.are.same({ echo_count = 0 }, ok_zero)
+        local ok_max = mod:gm_set_count({ count = 0xFFFFFFFF })
+        assert.are.same({ echo_count = 0xFFFFFFFF }, ok_max)
+
+        for _, bad_val in ipairs({ -1, 1.5, 0x100000000, 1e20, math.huge, -math.huge, 0 / 0, "inf", "nan", "abc" }) do
+            local res, code = mod:gm_set_count({ count = bad_val })
+            assert.is_nil(res)
+            assert.are.equal(game_error.BAD_REQUEST, code)
+        end
+        assert.are.equal(0xFFFFFFFF, mod.echo_count)
+
+        -- demo_grant：溢出 uint32 上限时拒绝；重置后拒绝非法数字，允许合法整数与缺省 count=1
+        local dirty_before_bad = dirty_calls
+        assert.is_false(mod:on_inbox({ _id = "op-overflow", kind = "demo_grant", payload = { count = 1 } }))
+        assert.are.equal(0xFFFFFFFF, mod.echo_count)
+        assert.are.equal(0, mod.inbox_count)
+        assert.are.equal(dirty_before_bad, dirty_calls)
+
+        assert.are.same({ echo_count = 10 }, mod:gm_set_count({ count = 10 }))
+        dirty_before_bad = dirty_calls
+        for _, bad_delta in ipairs({ -1, 1.5, 0x100000000, 1e20, math.huge, -math.huge, 0 / 0, "inf", "nan", "bad" }) do
+            assert.is_false(mod:on_inbox({
+                _id = "op-bad",
+                kind = "demo_grant",
+                payload = { count = bad_delta },
+            }))
+        end
+        assert.are.equal(10, mod.echo_count)
+        assert.are.equal(0, mod.inbox_count)
+        assert.are.equal(dirty_before_bad, dirty_calls)
+
+        assert.is_true(mod:on_inbox({ _id = "op-default", kind = "demo_grant", payload = {} }))
+        assert.are.equal(11, mod.echo_count)
+        assert.is_true(mod:on_inbox({ _id = "op-str", kind = "demo_grant", payload = { count = "9" } }))
+        assert.are.equal(20, mod.echo_count)
+        assert.are.equal(2, mod.inbox_count)
+    end)
 end)

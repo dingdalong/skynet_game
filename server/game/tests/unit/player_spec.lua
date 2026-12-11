@@ -644,6 +644,7 @@ describe("player.player and migrations", function()
         assert.is_true(player:has_dirty())
         assert.are.same({ "flaky" }, player:dirty_module_names())
         assert.are.equal(0, #ack_calls)
+        assert.are.equal(0, save_metrics.ok)
         assert.are.equal(1, save_metrics.fail)
 
         -- flaky 返回非 BSON 安全数据时同样保留 dirty_rev > saved_rev 并阻断 inbox.ack
@@ -652,6 +653,7 @@ describe("player.player and migrations", function()
         assert.is_false(ok2)
         assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
         assert.are.equal(0, #ack_calls)
+        assert.are.equal(0, save_metrics.ok)
         assert.are.equal(2, save_metrics.fail)
 
         -- 恢复后重试落盘成功，推进 saved_rev 并 ack 收件箱
@@ -660,6 +662,8 @@ describe("player.player and migrations", function()
         assert.are.equal(player.module_dirty_rev.flaky, player.module_saved_rev.flaky)
         assert.is_false(player:has_dirty())
         assert.are.same({ { "op-flaky-1" } }, ack_calls)
+        assert.are.equal(1, save_metrics.ok)
+        assert.are.equal(2, save_metrics.fail)
     end)
 
     it("存盘 RPC 抛异常时 <close> 守卫释放 saving 锁、保留 dirty_rev > saved_rev 并唤醒等待者", function()
@@ -778,5 +782,369 @@ describe("player.player and migrations", function()
         local env = schema.env(fake_loader)
         assert.are.equal(3, env.game.replay_ring_size)
         assert.are.equal(4096, env.game.replay_ring_max_bytes)
+    end)
+
+    it("并发 inbox.fetch 与队外 inbox.ack 交错时通过 recently_acked_inbox_ids 杜绝重复消费", function()
+        local fetch_stage = 1
+        local ops_stage1 = {
+            { _id = "op-1", player_id = "100001", kind = "demo_grant", payload = { count = 10 } },
+        }
+        -- 模拟 MongoDB find 在 delete_one 之前求值，因而返回了旧的 op-1 与新的 op-2
+        local ops_stage2 = {
+            { _id = "op-1", player_id = "100001", kind = "demo_grant", payload = { count = 10 } },
+            { _id = "op-2", player_id = "100001", kind = "demo_grant", payload = { count = 5 } },
+        }
+        local fetch_co
+        local ack_co
+        local acked_batches = {}
+
+        local scope = Scope.new({
+            skynet = {
+                time = function() return 1700000000 end,
+                wait = function() coroutine.yield() end,
+                wakeup = function() end,
+            },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.inbox"] = {
+                fetch = function()
+                    if fetch_stage == 1 then
+                        return ops_stage1
+                    end
+                    fetch_co = coroutine.running()
+                    coroutine.yield("paused_in_fetch")
+                    return ops_stage2
+                end,
+                ack = function(ids)
+                    ack_co = coroutine.running()
+                    coroutine.yield("paused_in_ack")
+                    acked_batches[#acked_batches + 1] = table.deep_copy(ids)
+                    return #ids
+                end,
+            },
+            ["network.rpc"] = {
+                call_no_timeout = function()
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config(),
+        })
+        assert.is_true(player:create_initial_doc())
+
+        -- 1. 首次拉取消费 op-1（echo_count = 10），准备异步存盘并在 inbox.ack 处让出
+        assert.are.equal(1, player:drain_inbox())
+        assert.are.equal(10, player.modules.demo.echo_count)
+        local snap = assert(player:begin_async_save())
+        local save_co = coroutine.create(function()
+            return player:commit_save_snapshot(snap)
+        end)
+        local ok_s1, tag_s1 = coroutine.resume(save_co)
+        assert.is_true(ok_s1)
+        assert.are.equal("paused_in_ack", tag_s1)
+        assert.are.equal(save_co, ack_co)
+
+        -- 2. 并发执行 drain_inbox()，在 inbox.fetch() 让出期间由队外存盘完成 ack({"op-1"})
+        fetch_stage = 2
+        local drain_co = coroutine.create(function()
+            return player:drain_inbox()
+        end)
+        local ok_d1, tag_d1 = coroutine.resume(drain_co)
+        assert.is_true(ok_d1)
+        assert.are.equal("paused_in_fetch", tag_d1)
+        assert.are.equal(drain_co, fetch_co)
+        assert.is_true(player.draining_inbox)
+
+        -- 队外 inbox.ack 先返回，从 processed_inbox_ids 删除 op-1 并写入 recently_acked_inbox_ids
+        local ok_s2, save_res = coroutine.resume(save_co)
+        assert.is_true(ok_s2)
+        assert.is_true(save_res)
+        assert.is_nil(player.processed_inbox_ids["op-1"])
+        assert.is_true(player.recently_acked_inbox_ids["op-1"])
+
+        -- 3. drain_inbox 恢复拿到 {op-1, op-2}：必须跳过 op-1，仅消费 op-2（echo_count = 15，非 25）
+        local ok_d2, processed = coroutine.resume(drain_co)
+        assert.is_true(ok_d2)
+        assert.are.equal(1, processed)
+        assert.are.equal(15, player.modules.demo.echo_count)
+        assert.are.equal(2, player.modules.demo.inbox_count)
+        assert.is_false(player.draining_inbox)
+        assert.is_nil(next(player.recently_acked_inbox_ids))
+        assert.are.same({ { "op-1" } }, acked_batches)
+
+        -- 4. 独立调用 fetch_inbox() + apply_inbox_ops() 同样在 fetch 期间拦截并发 ack
+        local snap2 = assert(player:begin_async_save())
+        local save_co2 = coroutine.create(function()
+            return player:commit_save_snapshot(snap2)
+        end)
+        assert.is_true(coroutine.resume(save_co2))
+        local standalone_ops
+        local fetch_only_co = coroutine.create(function()
+            standalone_ops = player:fetch_inbox()
+        end)
+        assert.is_true(coroutine.resume(fetch_only_co))
+        assert.is_true(player.draining_inbox)
+        -- 存盘 ack op-2 在独立 fetch_inbox 让出期间完成
+        assert.is_true(coroutine.resume(save_co2))
+        assert.is_true(coroutine.resume(fetch_only_co))
+        assert.is_false(player.draining_inbox)
+        assert.is_nil(next(player.recently_acked_inbox_ids))
+        -- 返回结果中 op-2 已被过滤，再应用仅剩未处理的 ID（此处 op-1 若还在 DB 则验证 op-2 不重复）
+        local ids_returned = {}
+        for i = 1, #standalone_ops do
+            ids_returned[standalone_ops[i]._id] = true
+        end
+        assert.is_nil(ids_returned["op-2"])
+    end)
+
+    it("create_initial_doc 分两轮执行全部 on_create 再统一 dump，不丢失跨模块创角修改", function()
+        local ModA = setmetatable(class(), { __index = PlayerModule })
+        ModA.name = "mod_a"
+        function ModA:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.starter_gold = 0
+        end
+
+        function ModA:on_create()
+            self.starter_gold = 100
+        end
+
+        function ModA:dump()
+            return { starter_gold = self.starter_gold }
+        end
+
+        local ModB = setmetatable(class(), { __index = PlayerModule })
+        ModB.name = "mod_b"
+        function ModB:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.granted = false
+        end
+
+        function ModB:on_create()
+            self.granted = true
+            local mod_a = self.player.modules["mod_a"]
+            mod_a.starter_gold = mod_a.starter_gold + 50
+            mod_a:mark_dirty()
+        end
+
+        function ModB:dump()
+            return { granted = self.granted }
+        end
+
+        local inserted_doc
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {
+                call_no_timeout = function(_addr, cmd, _col, doc)
+                    assert.are.equal("insert", cmd)
+                    inserted_doc = table.deep_copy(doc)
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build({ ModA, ModB }, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config({ save_data_check = true }),
+        })
+
+        assert.is_true(player:create_initial_doc())
+        assert.is_table(inserted_doc)
+        assert.are.equal(150, inserted_doc.modules.mod_a.starter_gold)
+        assert.is_true(inserted_doc.modules.mod_b.granted)
+        assert.is_false(player:has_dirty())
+        assert.are.same({}, player:check_unsaved_mutations())
+    end)
+
+    it("commit_save_snapshot 在 inbox.ack 失败时返回 false，重试跳过 update_fields 仅重试 inbox.ack", function()
+        local pending_ops = {
+            { _id = "op-ack-1", player_id = "100001", kind = "demo_grant", payload = { count = 4 } },
+        }
+        local ack_mode = "throw"
+        local update_calls = 0
+        local ack_calls = 0
+        local save_metrics = { ok = 0, fail = 0 }
+
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.inbox"] = {
+                fetch = function()
+                    return pending_ops
+                end,
+                ack = function(ids)
+                    ack_calls = ack_calls + 1
+                    if ack_mode == "throw" then
+                        error("ack rpc timeout")
+                    end
+                    if ack_mode == "false" then
+                        return false, "ack rejected"
+                    end
+                    return #ids
+                end,
+            },
+            ["network.rpc"] = {
+                call_no_timeout = function(_addr, cmd)
+                    if cmd == "update_fields" then
+                        update_calls = update_calls + 1
+                    end
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            agent = {
+                _record_save = function(_, ok)
+                    if ok then
+                        save_metrics.ok = save_metrics.ok + 1
+                    else
+                        save_metrics.fail = save_metrics.fail + 1
+                    end
+                end,
+            },
+            config = make_config(),
+        })
+        assert.is_true(player:create_initial_doc())
+        assert.are.equal(1, player:drain_inbox())
+
+        -- 首次存盘：update_fields 成功推进 saved_rev，但 inbox.ack 抛错 -> 必须返回 false
+        local ok1, err1 = player:flush_save()
+        assert.is_false(ok1)
+        assert.is_truthy(tostring(err1):find("ack rpc timeout", 1, true))
+        assert.are.equal(1, update_calls)
+        assert.are.equal(1, ack_calls)
+        assert.are.equal(player.module_dirty_rev.demo, player.module_saved_rev.demo)
+        assert.is_true(player:has_dirty())
+        assert.are.equal(0, save_metrics.ok)
+        assert.are.equal(1, save_metrics.fail)
+
+        -- 第二次重试：inbox.ack 返回 false -> 跳过 update_fields，仍返回 false
+        ack_mode = "false"
+        local ok2, err2 = player:flush_save()
+        assert.is_false(ok2)
+        assert.are.equal("ack rejected", err2)
+        assert.are.equal(1, update_calls)
+        assert.are.equal(2, ack_calls)
+        assert.is_true(player:has_dirty())
+        assert.are.equal(0, save_metrics.ok)
+        assert.are.equal(2, save_metrics.fail)
+
+        -- 第三次重试恢复成功：仍跳过 update_fields，仅完成 inbox.ack 并清理脏状态
+        ack_mode = "ok"
+        assert.is_true(player:flush_save())
+        assert.are.equal(1, update_calls)
+        assert.are.equal(3, ack_calls)
+        assert.is_false(player:has_dirty())
+        assert.are.equal(1, save_metrics.ok)
+        assert.are.equal(2, save_metrics.fail)
+    end)
+
+    it("send_* 编码失败时不推进 head_sid、不清空回放环且不产生 sid 断层；matches_session 拒绝空会话", function()
+        local push_metric_count = 0
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {},
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            agent = {
+                _record_push = function()
+                    push_metric_count = push_metric_count + 1
+                end,
+            },
+            config = make_config({ replay_ring_size = 8 }),
+        })
+
+        -- 未绑定会话时，matches_session 对全 nil 4 元组必须返回 false
+        assert.is_false(player:matches_session(nil, nil, nil, nil))
+        player:bind_session("gate", "gate", "boot-1", 7, "127.0.0.1")
+        assert.is_true(player:matches_session("gate", "gate", "boot-1", 7))
+        player:detach_session()
+        assert.is_false(player:matches_session(nil, nil, nil, nil))
+
+        -- 1. 初始 head_sid=0 时，编码失败绝不推进 head_sid 或破坏 can_replay(0)
+        assert.has_error(function()
+            player:send_push("NonExistentPush", {})
+        end)
+        assert.are.equal(0, player.head_sid)
+        assert.is_true(player:can_replay(0))
+        assert.are.equal(0, push_metric_count)
+
+        assert.has_error(function()
+            player:send_response("NonExistentRes", {}, 1)
+        end)
+        assert.are.equal(0, player.head_sid)
+
+        assert.has_error(function()
+            player:send_error(game_error.INTERNAL_ERROR, 1, "bad", "NonExistentRes")
+        end)
+        assert.are.equal(0, player.head_sid)
+
+        assert.has_error(function()
+            player:send_raw_push(-1, "")
+        end)
+        assert.are.equal(0, player.head_sid)
+
+        -- 正常发送拿到连续 sid = 1，无断层
+        local f1 = assert(protocol.decode_frame(player:send_push("NoticePush", { from_player_id = "s", message = "ok" })))
+        assert.are.equal(1, f1.sid)
+        assert.are.equal(1, player.head_sid)
+        assert.are.equal(1, push_metric_count)
+
+        -- 2. head_sid 处于 0xFFFFFFFF 边界时，编码失败绝不清空已有 replay_ring
+        player.head_sid = 0xFFFFFFFF
+        assert.are.equal(1, #player:frames_since(0))
+        assert.has_error(function()
+            player:send_push("NonExistentPush", {})
+        end)
+        assert.are.equal(0xFFFFFFFF, player.head_sid)
+        assert.are.equal(1, #player:frames_since(0))
+
+        -- 合法发送才在编码成功后回绕至 sid = 1 并重置旧环
+        local f_wrap = assert(
+            protocol.decode_frame(player:send_push("NoticePush", { from_player_id = "s", message = "wrap" }))
+        )
+        assert.are.equal(1, f_wrap.sid)
+        assert.are.equal(1, player.head_sid)
+        assert.are.equal(1, player:oldest_sid())
     end)
 end)

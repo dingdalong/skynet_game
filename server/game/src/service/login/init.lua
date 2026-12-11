@@ -51,6 +51,7 @@ local VALID_LOG_LEVELS = {
 ---@field login_bucket helper.TokenBucket?
 ---@field timer helper.Timer?
 ---@field gates table<string, game.GateLivenessEntry>
+---@field last_gate_boots table<string, string>
 ---@field maintenance_state game.MaintenanceState
 ---@field in_flight_accounts table<string, boolean>
 ---@field gate_check_timer_id integer?
@@ -172,6 +173,7 @@ function Login:ctor()
     self.login_bucket = nil
     self.timer = nil
     self.gates = {}
+    self.last_gate_boots = {}
     self.maintenance_state = {
         enabled = false,
         maintain_at = 0,
@@ -298,8 +300,9 @@ function Login:_check_stale_gates()
     end
     for i = 1, #expired do
         local item = expired[i]
-        self.gates[item.key] = nil
         local entry = item.entry
+        self.last_gate_boots[item.key] = entry.gate_boot
+        self.gates[item.key] = nil
         log.warn(
             "login",
             "gate_timeout",
@@ -352,12 +355,6 @@ function Login:login(_, req)
         return { ok = false, code = game_error.SERVER_BUSY, error = "login rate limited" }
     end
 
-    local stats = self:_query_online_stats()
-    if stats.online >= self.config.game.max_online then
-        self.login_fail_total = self.login_fail_total + 1
-        return { ok = false, code = game_error.SERVER_BUSY, error = "server online limit reached" }
-    end
-
     local auth_ok, account_or_err = auth.verify(req.token, self.config.auth)
     if not auth_ok then
         self.login_fail_total = self.login_fail_total + 1
@@ -377,6 +374,12 @@ function Login:login(_, req)
     self.in_flight_accounts[account] = true
     local _guard <close> = setmetatable({ owner = self, account = account }, ACCOUNT_GUARD_MT)
     local _ = _guard
+
+    local stats = self:_query_online_stats()
+    if stats.online >= self.config.game.max_online then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "server online limit reached" }
+    end
 
     local find_code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
     if find_code ~= base_error.succ then
@@ -531,6 +534,17 @@ function Login:ping(_, gate_node, gate_service, gate_boot, remote_topo_hash)
 
     local key = gate_key(gate_node, gate_service)
     local prev = self.gates[key]
+    local last_boot = self.last_gate_boots[key]
+
+    -- 先刷新活跃网关与最近 boot，避免 nodes.reconnect 让出期间被重复触发或误判超时。
+    self.gates[key] = {
+        gate_node = gate_node,
+        gate_service = gate_service,
+        gate_boot = gate_boot,
+        last_seen = self:_monotonic_sec(),
+    }
+    self.last_gate_boots[key] = gate_boot
+
     if prev and prev.gate_boot ~= gate_boot then
         log.warn(
             "login",
@@ -544,14 +558,19 @@ function Login:ping(_, gate_node, gate_service, gate_boot, remote_topo_hash)
         nodes.reconnect(gate_node)
         network_rpc.invalidate(gate_node)
         self:_notify_gate_lost(gate_node, gate_service, prev.gate_boot)
+    elseif prev == nil and last_boot ~= nil then
+        log.warn(
+            "login",
+            "ping",
+            "失联网关重新接入，刷新集群连接 gate_node=%s gate_service=%s old_boot=%s new_boot=%s",
+            gate_node,
+            gate_service,
+            last_boot,
+            gate_boot
+        )
+        nodes.reconnect(gate_node)
+        network_rpc.invalidate(gate_node)
     end
-
-    self.gates[key] = {
-        gate_node = gate_node,
-        gate_service = gate_service,
-        gate_boot = gate_boot,
-        last_seen = self:_monotonic_sec(),
-    }
 
     return {
         game_node = self.config.node.name,
