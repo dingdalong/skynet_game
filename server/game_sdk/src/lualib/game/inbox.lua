@@ -1,5 +1,5 @@
 local base_error = require("base_error")
-local clock = require("game.clock")
+local bson_util = require("game.bson_util")
 local route = require("game.route")
 
 local DEFAULT_COLLECTION = "pending_ops"
@@ -7,6 +7,11 @@ local DEFAULT_DB_ADDR = ".database"
 local DEFAULT_TTL_SEC = 7 * 86400
 local DEFAULT_FETCH_LIMIT = 50
 local MAX_BSON_DATE_TS = 0xFFFFFFFF
+local ACK_BATCH_SIZE = 256
+
+---@class game.InboxCursor
+---@field created_at integer
+---@field id string
 
 ---@class game.InboxOp
 ---@field id string 幂等唯一键（映射为 `_id`）
@@ -22,10 +27,19 @@ local MAX_BSON_DATE_TS = 0xFFFFFFFF
 ---@field rpc table?
 ---@field bson table?
 ---@field now integer?
+---@field after game.InboxCursor? 分页游标（跳过早于等于该位置的条目）
+---@field filter_expired boolean? 是否在查询侧过滤已过期条目（默认 true）
 ---@field wake boolean? 是否向目标玩家 agent 发送 `wake_inbox` 唤醒（默认 true）
 
 ---@class game.Inbox
 local Inbox = {}
+
+---@param value any
+---@param label string
+local function assert_safe_string(value, label)
+    assert(type(value) == "string" and value ~= "", label .. " 必须是非空字符串")
+    assert(not value:find("%z") and utf8.len(value) ~= nil, label .. " 不能包含 NUL 或非法 UTF-8")
+end
 
 ---@param opts game.InboxOptions?
 ---@return game.TopologyConfig? topology
@@ -52,6 +66,7 @@ end
 ---@return network.RpcAddress db_addr
 ---@return string collection
 ---@return table rpc
+---@return game.InboxOptions? opts
 local function resolve_db_context(db_addr_or_opts, extra_opts)
     local opts = extra_opts
     ---@type network.RpcAddress?
@@ -71,21 +86,25 @@ local function resolve_db_context(db_addr_or_opts, extra_opts)
     local final_db = resolved_db or DEFAULT_DB_ADDR
     local collection = (opts and opts.collection) or DEFAULT_COLLECTION
     local rpc = (opts and opts.rpc) or require("network.rpc")
-    return final_db, collection, rpc
+    return final_db, collection, rpc, opts
 end
 
 ---幂等投递离线/延迟操作至 `pending_ops`（`$setOnInsert` 避免重复键异常），并唤醒目标玩家 agent。
+---TTL `expire_at` 始终基于真实墙钟 `os.time()`，与 MongoDB 服务端 TTL 清理时钟一致。
 ---@param player_id string
 ---@param op game.InboxOp
 ---@param opts game.InboxOptions?
 ---@return table? doc
 ---@return boolean created
 function Inbox.enqueue(player_id, op, opts)
-    assert(type(player_id) == "string" and player_id ~= "", "player_id 必须是非空字符串")
+    assert_safe_string(player_id, "player_id")
     assert(type(op) == "table", "inbox op 必须是 table")
-    assert(type(op.id) == "string" and op.id ~= "", "inbox op.id 必须是非空字符串")
-    assert(type(op.kind) == "string" and op.kind ~= "", "inbox op.kind 必须是非空字符串")
+    assert_safe_string(op.id, "inbox op.id")
+    assert_safe_string(op.kind, "inbox op.kind")
     assert(op.payload == nil or type(op.payload) == "table", "inbox op.payload 必须是 table 或 nil")
+    if op.payload ~= nil then
+        bson_util.assert_bson_safe(op.payload, "inbox.payload")
+    end
 
     local ttl = op.ttl_sec or DEFAULT_TTL_SEC
     assert(type(ttl) == "number" and math.type(ttl) == "integer" and ttl >= 1, "inbox op.ttl_sec 必须是正整数")
@@ -94,7 +113,7 @@ function Inbox.enqueue(player_id, op, opts)
     local collection = (opts and opts.collection) or DEFAULT_COLLECTION
     local rpc = (opts and opts.rpc) or require("network.rpc")
     local bson_mod = (opts and opts.bson) or require("bson")
-    local now = (opts and opts.now) or clock.now()
+    local now = (opts and opts.now) or os.time()
     assert(type(now) == "number" and math.type(now) == "integer", "now 必须是整数时间戳")
     local expire_ts = now + ttl
     assert(
@@ -118,6 +137,16 @@ function Inbox.enqueue(player_id, op, opts)
         new = true,
     })
     assert(code == base_error.succ, "inbox enqueue 写入失败 id=" .. op.id .. " code=" .. tostring(code))
+    if type(doc) == "table" and doc.player_id ~= nil and doc.player_id ~= player_id then
+        error(
+            string.format(
+                "inbox op.id 归属冲突 id=%s existing_player_id=%s target_player_id=%s",
+                op.id,
+                tostring(doc.player_id),
+                player_id
+            )
+        )
+    end
 
     if not opts or opts.wake ~= false then
         local topology, local_node, route_rpc = resolve_route_context(opts)
@@ -135,21 +164,52 @@ function Inbox.enqueue(player_id, op, opts)
     return doc, created
 end
 
----按 `created_at` 升序拉取指定玩家待处理操作。
+---按 `(created_at, _id)` 升序拉取指定玩家待处理操作；支持游标 `opts.after` 续拉与过期条目过滤。
 ---@param player_id string
 ---@param limit integer?
 ---@param db_addr (network.RpcAddress|game.InboxOptions)?
 ---@param opts game.InboxOptions?
 ---@return table[]
 function Inbox.fetch(player_id, limit, db_addr, opts)
-    assert(type(player_id) == "string" and player_id ~= "", "player_id 必须是非空字符串")
+    assert_safe_string(player_id, "player_id")
     local max_rows = limit or DEFAULT_FETCH_LIMIT
     assert(
         type(max_rows) == "number" and math.type(max_rows) == "integer" and max_rows >= 1,
         "inbox fetch limit 必须是正整数"
     )
-    local resolved_db, collection, rpc = resolve_db_context(db_addr, opts)
-    local code, rows = rpc.call(resolved_db, "find", collection, { player_id = player_id }, {
+    local resolved_db, collection, rpc, resolved_opts = resolve_db_context(db_addr, opts)
+    local filter = {
+        player_id = player_id,
+    }
+    if not resolved_opts or resolved_opts.filter_expired ~= false then
+        local now = (resolved_opts and resolved_opts.now) or os.time()
+        if type(now) == "number" and math.type(now) == "integer" and now >= 0 and now <= MAX_BSON_DATE_TS then
+            local bson_mod = (resolved_opts and resolved_opts.bson) or nil
+            if bson_mod == nil then
+                local ok_bson, loaded_bson = pcall(require, "bson")
+                if ok_bson and type(loaded_bson) == "table" and type(loaded_bson.date) == "function" then
+                    bson_mod = loaded_bson
+                end
+            end
+            if bson_mod ~= nil then
+                filter.expire_at = { ["$gt"] = bson_mod.date(now) }
+            end
+        end
+    end
+    local after = resolved_opts and resolved_opts.after or nil
+    if after ~= nil then
+        assert(type(after) == "table", "inbox fetch after 必须是 table")
+        assert(
+            type(after.created_at) == "number" and math.type(after.created_at) == "integer",
+            "inbox fetch after.created_at 必须是整数"
+        )
+        assert_safe_string(after.id, "inbox fetch after.id")
+        filter["$or"] = {
+            { created_at = { ["$gt"] = after.created_at } },
+            { created_at = after.created_at,              _id = { ["$gt"] = after.id } },
+        }
+    end
+    local code, rows = rpc.call(resolved_db, "find", collection, filter, {
         sort = { { "created_at", 1 }, { "_id", 1 } },
         limit = max_rows,
     })
@@ -157,7 +217,7 @@ function Inbox.fetch(player_id, limit, db_addr, opts)
     return type(rows) == "table" and rows or {}
 end
 
----确认并删除已随玩家存档落盘的操作 ID（必须在玩家存档成功后再调用）。
+---批量确认并删除已随玩家存档落盘的操作 ID（必须在玩家存档成功后再调用）。
 ---@param op_ids string[]
 ---@param db_addr (network.RpcAddress|game.InboxOptions)?
 ---@param opts game.InboxOptions?
@@ -169,12 +229,21 @@ function Inbox.ack(op_ids, db_addr, opts)
     end
     local resolved_db, collection, rpc = resolve_db_context(db_addr, opts)
     local deleted = 0
-    for index = 1, #op_ids do
-        local id = op_ids[index]
-        assert(type(id) == "string" and id ~= "", "op_ids 元素必须是非空字符串")
-        local code, count = rpc.call_no_timeout(resolved_db, "delete_one", collection, { _id = id })
-        assert(code == base_error.succ, "inbox ack 删除失败 id=" .. id .. " code=" .. tostring(code))
+    local idx = 1
+    while idx <= #op_ids do
+        local batch = {}
+        local last = math.min(#op_ids, idx + ACK_BATCH_SIZE - 1)
+        for i = idx, last do
+            local id = op_ids[i]
+            assert_safe_string(id, "op_ids 元素")
+            batch[#batch + 1] = id
+        end
+        local code, count = rpc.call_no_timeout(resolved_db, "delete_many", collection, {
+            _id = { ["$in"] = batch },
+        })
+        assert(code == base_error.succ, "inbox ack 删除失败 count=" .. #batch .. " code=" .. tostring(code))
         deleted = deleted + (count or 0)
+        idx = last + 1
     end
     return deleted
 end

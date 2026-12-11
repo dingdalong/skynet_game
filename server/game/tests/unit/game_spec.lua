@@ -43,7 +43,7 @@ describe("game config and main", function()
         assert.are.equal(19202, common.admin.port)
         assert.are.equal(2, common.topology.agents_per_game)
         assert.is_true(common.auth.required)
-        assert.are.equal(60, common.game.grace_period_sec)
+        assert.are.equal(300, common.game.session_timeout_sec)
         assert.are.equal(128, common.game.replay_ring_size)
         assert.are.equal(262144, common.game.replay_ring_max_bytes)
 
@@ -81,6 +81,14 @@ describe("game config and main", function()
                 gm = { client_enabled = true },
             }, schema, nil)
         end)
+
+        -- 非法 min_client_version 启动期 fail-fast（不静默放行）
+        assert.error_matches(function()
+            game_config.build(common, {
+                auth = { secret = "test-secret" },
+                game = { min_client_version = "release-2.0" },
+            }, schema, nil)
+        end, "min_client_version")
     end)
 
     it("Schema.env 支持游戏节点专属环境变量覆盖", function()
@@ -95,9 +103,8 @@ describe("game config and main", function()
             GAME_CLUSTER_PORT = "29002",
             GATE_ADDR = "10.0.0.2:29001",
             GAME_ADMIN_PORT = "29202",
-            GAME_GRACE_PERIOD_SEC = "15",
+            GAME_SESSION_TIMEOUT_SEC = "15",
             GAME_SAVE_INTERVAL_SEC = "120",
-            GAME_GATE_TIMEOUT_SEC = "30",
             GAME_MAX_ONLINE = "5000",
             GAME_MIN_CLIENT_VERSION = "1.2.0",
             GAME_SAVE_DATA_CHECK = "true",
@@ -123,9 +130,8 @@ describe("game config and main", function()
         assert.are.equal(29002, env.cluster.port)
         assert.are.equal("10.0.0.2:29001", env.cluster.peers.gate)
         assert.are.equal(29202, env.admin.port)
-        assert.are.equal(15, env.game.grace_period_sec)
+        assert.are.equal(15, env.game.session_timeout_sec)
         assert.are.equal(120, env.game.save_interval_sec)
-        assert.are.equal(30, env.game.gate_timeout_sec)
         assert.are.equal(5000, env.game.max_online)
         assert.are.equal("1.2.0", env.game.min_client_version)
         assert.is_true(env.game.save_data_check)

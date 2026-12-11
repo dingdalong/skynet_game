@@ -55,6 +55,9 @@ local function check_table(node, path, visited, depth)
         local child_path
         if key_type == "string" then
             assert(not key:find("%z"), "BSON 字符串键不能包含 NUL 字节: " .. path)
+            assert(utf8.len(key) ~= nil, "BSON 字符串键必须是合法 UTF-8: " .. path)
+            assert(key:sub(1, 1) ~= "$", "BSON 字符串键不能以 '$' 开头: " .. path)
+            assert(not key:find(".", 1, true), "BSON 字符串键不能包含 '.': " .. path)
             has_string_key = true
             child_path = path .. "." .. key
         elseif key_type == "number" then
@@ -78,6 +81,9 @@ local function check_table(node, path, visited, depth)
             if #value > 1 and value:byte(1) == 0 then
                 error("BSON 禁止以 NUL 字节开头的多字节字符串值（避免误判为 BSON 子类型标签）: " .. child_path)
             end
+            if utf8.len(value) == nil then
+                error("BSON 字符串值必须是合法 UTF-8: " .. child_path)
+            end
         elseif value_type ~= "number" and value_type ~= "boolean" then
             error(string.format("BSON 禁止 %s 类型值: %s", value_type, child_path))
         end
@@ -85,6 +91,9 @@ local function check_table(node, path, visited, depth)
 
     if has_string_key and int_key_count > 0 then
         error("BSON 禁止混合字符串键与整数键: " .. path)
+    end
+    if depth == 1 and int_key_count > 0 then
+        error("BSON 根文档不能是数组或包含整数键: " .. path)
     end
     if int_key_count > 0 and max_int_key ~= int_key_count then
         error(

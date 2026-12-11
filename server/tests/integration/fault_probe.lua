@@ -200,7 +200,7 @@ local function login_with_retry_after_restart(client, ws_url, token, opts, timeo
     end
 end
 
----场景 1（gate 硬杀重启 gate_lost + SB-002 重连 + gate_boot 隔离）与场景 2（game 硬杀重启 SERVER_RESTARTED 保活踢出）。
+---场景 1（gate 硬杀重启 SB-002 重连 + gate_boot 隔离 + 租约接管重连）与场景 2（game 硬杀重启 SERVER_RESTARTED 保活踢出）。
 ---@param ws_url string
 ---@param auth_secret string
 ---@param admin_secret string
@@ -213,7 +213,7 @@ local function run_crash_drills(ws_url, auth_secret, admin_secret, game_admin_ho
 
     local ok, err = xpcall(function()
         httpc.timeout = HTTP_TIMEOUT_TICKS
-        local expire = os.time() + 600
+        local expire = os.time() + 240
         local token_a = auth.sign_hmac("fault_s1_alice", expire, auth_secret)
         local token_b = auth.sign_hmac("fault_s1_bob", expire, auth_secret)
         local token_c = auth.sign_hmac("fault_s2_charlie", expire, auth_secret)
@@ -243,7 +243,7 @@ local function run_crash_drills(ws_url, auth_secret, admin_secret, game_admin_ho
         wait_barrier(barrier_dir, "s1_gate_restarted", 1500)
 
         assert(client_a:wait_close(500), "S1 gate 硬杀后 Client A 旧连接应断开")
-        wait_online_state(game_admin_host, admin_secret, 0, 1, 500, "S1 gate_lost 将 A 切入宽限期")
+        wait_online_state(game_admin_host, admin_secret, nil, 1, 500, "S1 gate 硬杀后 A 保留内存租约待接管")
 
         -- Client B 登录新 gate（在新 gate 上分配 session_id=1，与 A 在旧 gate 的 session_id=1 碰撞）
         client_b:connect()
@@ -366,9 +366,9 @@ local function run_grace_and_race(ws_url, auth_secret, admin_secret, game_admin_
 
     local ok, err = xpcall(function()
         httpc.timeout = HTTP_TIMEOUT_TICKS
-        local expire = os.time() + 600
+        local expire = os.time() + 240
 
-        -- ===== 场景 3：宽限期到期（grace_period_sec=2）存盘卸载与 SESSION_EXPIRED =====
+        -- ===== 场景 3：租约到期（session_timeout_sec=2）存盘卸载、SESSION_EXPIRED 与不断连静默超期自动回收 =====
         local token_s3 = auth.sign_hmac("fault_s3_grace", expire, auth_secret)
         client:connect()
         local login_frame, login_res = assert(client:login(token_s3, {
@@ -388,8 +388,8 @@ local function run_grace_and_race(ws_url, auth_secret, admin_secret, game_admin_
         wait_online_state(game_admin_host, admin_secret, 1, 1, 300, "S3 断线前在线态")
         client:close()
 
-        -- 等待宽限期到期触发 on_logout + flush_save + unload（online==0 且 loaded==0）
-        wait_online_state(game_admin_host, admin_secret, 0, 0, 800, "S3 宽限期到期存盘卸载")
+        -- 等待租约到期触发 on_logout + flush_save + unload（online==0 且 loaded==0）
+        wait_online_state(game_admin_host, admin_secret, 0, 0, 800, "S3 断线后租约到期存盘卸载")
 
         -- 到期后发送 ReconnectReq -> 必须返回 ErrorCode.SESSION_EXPIRED (410)
         client:connect()
@@ -398,7 +398,7 @@ local function run_grace_and_race(ws_url, auth_secret, admin_secret, game_admin_
             resume_token = tok_s3,
             last_sid = last_sid_s3,
         }))
-        support.equal(rec_frame.code, game_error.SESSION_EXPIRED, "S3 宽限期到期后重连应返回 SESSION_EXPIRED (410)")
+        support.equal(rec_frame.code, game_error.SESSION_EXPIRED, "S3 租约到期后重连应返回 SESSION_EXPIRED (410)")
         support.equal(rec_body, nil)
 
         -- 同一连接上重新 LoginReq 应成功，且持久化 count 从 1 续接至 2
@@ -411,10 +411,14 @@ local function run_grace_and_race(ws_url, auth_secret, admin_secret, game_admin_
 
         local echo2_frame, echo2 = assert(client:request("EchoReq", { message = "s3-after-grace-expire" }))
         support.equal(echo2_frame.code, game_error.OK)
-        support.equal(echo2.count, 2, "S3 宽限期卸载落盘后重登 Echo 计数应续接至 2")
+        support.equal(echo2.count, 2, "S3 租约卸载落盘后重登 Echo 计数应续接至 2")
 
-        client:close()
-        wait_online_state(game_admin_host, admin_secret, 0, nil, 300, "S3 结束断线确认")
+        -- 不断开 WS 也不发心跳：验证 agent 租约到期自动踢出 KICK_IDLE_TIMEOUT 并卸载（不依赖 disconnect 通知）
+        local idle_kick = assert(client:wait_push("KickPush", 600), "S3 静默超过 session_timeout_sec 应收到 KICK_IDLE_TIMEOUT")
+        support.equal(idle_kick.body.reason, game_error.KICK_IDLE_TIMEOUT)
+        support.equal(idle_kick.body.fatal, false)
+        assert(client:wait_close(500), "S3 静默超时后网关应关闭连接")
+        wait_online_state(game_admin_host, admin_secret, 0, 0, 500, "S3 静默超时后完全卸载")
 
         -- ===== 场景 6：真实 MongoDB 并发首次登录建号竞态 + BUSY 过渡防卡死 =====
         local token_race = auth.sign_hmac("fault_s6_concurrent_new", expire, auth_secret)
@@ -521,7 +525,7 @@ local function run_replay_ring(ws_url, auth_secret, admin_secret, game_admin_hos
 
     local ok, err = xpcall(function()
         httpc.timeout = HTTP_TIMEOUT_TICKS
-        local expire = os.time() + 600
+        local expire = os.time() + 240
         local token_a = auth.sign_hmac("fault_s4_alice", expire, auth_secret)
         local token_b = auth.sign_hmac("fault_s4_bob", expire, auth_secret)
 

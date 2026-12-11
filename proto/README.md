@@ -9,7 +9,13 @@
 - **默认地址**：`ws://<host>:19100/ws`（路径由 `gate.ws.path` 配置，须严格匹配，不带路径前缀容错）。
 - **仅接受 Binary 帧**：所有协议消息必须以 WebSocket `binary` 帧收发；发送 `text` 等非二进制帧会收到 `ErrorCode.BAD_REQUEST (400)` 并累计协议违规次数（默认达 `max_violations = 5` 触发 `KICK_PROTOCOL_ERROR` 断连）。
 - **单帧大小上限**：受 `gate.ws.max_frame_bytes` 限制（默认 `65536` 字节，Skynet WebSocket 帧硬上限 `256 KiB`）；超限返回 `ErrorCode.PAYLOAD_TOO_LARGE (413)` 并计一次协议违规。
-- **心跳与超时**：建连后须在 `login_timeout_sec`（默认 `10s`）内完成 `LoginReq` 或 `ReconnectReq`；在线期间建议定期发送 `PingReq` 保持活跃，避免超过 `idle_timeout_sec`（默认 `60s`）触发 `KICK_IDLE_TIMEOUT (4007)`。注意 `PingReq` 同样计入单连接令牌桶限流（默认容量 `30`、速率 `15/s`）。
+- **心跳、断连探测与超时**：
+  - 建连后须在 `login_timeout_sec`（默认 `10s`）内完成 `LoginReq` 或 `ReconnectReq`；未登录阶段的 `PingReq` 由 `gate` 本地回复。
+  - 登录进入在线态后，`PingReq` 由 `gate` 转发至 `agent` 处理并返回 `PingRes(sid = 0)`，同时刷新网关连接空闲超时（`gate.ws.idle_timeout_sec`，默认 `60s`）与服务端玩家会话租约（`game.session_timeout_sec`，默认 `300s`）。
+  - **客户端心跳与主动重连规则**：
+    - 在线期间建议按固定周期（如每 `10~15s`）发送一次 `PingReq`（注意 `PingReq` 同样计入单连接令牌桶限流，默认容量 `30`、速率 `15/s`）。
+    - **连续 3 个心跳周期未收到 `PingRes`**（例如弱网假死、TCP 半开或网关与逻辑服间网络抖动），客户端应**主动断开当前 WebSocket 连接**，新建连接并发送 `ReconnectReq` 恢复会话；重连时**可以且允许切换至任意一台健康网关节点**，服务端 `agent` 会无缝接管内存中的玩家对象并补发断线期间遗漏帧。
+    - 若在线连接上收到 `ErrorCode.SESSION_EXPIRED (410)`（例如逻辑服重启或会话租约已到期），客户端须**主动关闭旧连接**（已登录连接在同一 WS 上直接重发 `LoginReq` 会被网关拒绝），清空 `resume_token` / `last_sid` 后重建连接发起 `LoginReq`。
 - **Skynet `http/websocket.lua` 的 `Sec-WebSocket-Protocol` 怪癖**：
   - Skynet 内置 `http.websocket` 服务端要求 `Sec-WebSocket-Version: 13`。
   - 若客户端在握手请求中携带了 `Sec-WebSocket-Protocol` 请求头，Skynet 源码会强制检查其中必须包含 `"chat"`，否则直接拒绝握手并返回 HTTP `400 Sec-WebSocket-Protocol need include chat`。
@@ -80,7 +86,7 @@ for byte in utf8_bytes("game." + MessageName):
 | 框架 `400..503` | `UNAUTHORIZED` | `401` | 未登录发送业务请求，或登录凭据校验失败 |
 | 框架 `400..503` | `FORBIDDEN` | `403` | 无权限操作（如未授权客户端调用 `GmReq` 或生产环境禁用的操作） |
 | 框架 `400..503` | `NOT_FOUND` | `404` | 未注册的消息 ID、未知 GM 命令或目标记录不存在 |
-| 框架 `400..503` | `SESSION_EXPIRED` | `410` | 重连会话过期、令牌无效、`last_sid` 越界/回放环断档或会话已失效；**须清空重连态退回 `LoginReq`** |
+| 框架 `400..503` | `SESSION_EXPIRED` | `410` | 重连会话过期、令牌无效、`last_sid` 越界/回放环断档或在线会话已失效；**须清空重连态退回 `LoginReq`（若当前连接处于已登录态须先断开旧 WS 再重建连接）** |
 | 框架 `400..503` | `PAYLOAD_TOO_LARGE` | `413` | 单帧总长度超过 `gate.ws.max_frame_bytes` |
 | 框架 `400..503` | `RATE_LIMITED` | `429` | 触发网关单连接令牌桶限流，应放缓发送频率 |
 | 框架 `400..503` | `INTERNAL_ERROR` | `500` | 服务端内部异常或数据库读写失败 |
@@ -93,7 +99,7 @@ for byte in utf8_bytes("game." + MessageName):
 | 踢下线 `4001+` | `KICK_DUPLICATE_LOGIN` | `4001` | **致命**：账号在另一连接登录或重连顶号 |
 | 踢下线 `4001+` | `KICK_SERVER_SHUTDOWN` | `4002` | 可重连：逻辑服正在优雅停机 |
 | 踢下线 `4001+` | `KICK_GATE_SHUTDOWN` | `4003` | 可重连：网关节点正在停机 |
-| 踢下线 `4001+` | `KICK_SERVER_RESTARTED` | `4004` | 可重连：所属逻辑服失联或重启 |
+| 踢下线 `4001+` | `KICK_SERVER_RESTARTED` | `4004` | 可重连：所属逻辑服已重启 |
 | 踢下线 `4001+` | `KICK_BANNED` | `4005` | **致命**：在线期间被封禁 |
 | 踢下线 `4001+` | `KICK_ADMIN` | `4006` | **致命**：管理员强制踢下线 |
 | 踢下线 `4001+` | `KICK_IDLE_TIMEOUT` | `4007` | 可重连：未登录超时或在线空闲超时 |
@@ -137,26 +143,27 @@ sequenceDiagram
     A-->>G: LoginRes(player_id, resume_token, server_version, server_time, maintain_at) [seq=1, sid=0]
     A-->>G: 可选 NewDayPush / on_login 推送 [seq=0, sid=1..N]
     G-->>C: 下行帧（先 LoginRes，后 sid=1..N）
-    Note over C,A: 网络断开 -> 玩家进入宽限期(默认 60s)，期间推送继续入回放环
-    C->>G: 新建 WebSocket，发送 ReconnectReq(player_id, resume_token, last_sid) [seq=1]
+    Note over C,A: 断线或连续 3 个心跳周期未收到 PingRes -> 客户端主动断开旧连接；会话租约期(默认 300s)内推送继续入回放环
+    C->>G: 新建 WebSocket（可换任意网关），发送 ReconnectReq(player_id, resume_token, last_sid) [seq=1]
     G->>A: reconnect RPC
-    alt 宽限期内 + token 匹配 + last_sid 未越界且未断档
+    alt 租约期内 + token 匹配 + last_sid 未越界且未断档
         A-->>G: ReconnectRes(player_id, new_resume_token, server_time, head_sid) [seq=1, sid=0]
         A-->>G: 重放回放环中所有 sid > last_sid 的帧
         G-->>C: 下行帧（客户端更新 resume_token 与 last_sid）
-    else 宽限期已过 / 节点重启 / token 失效 / last_sid 断档或越界
+    else 租约已过期 / 节点重启 / token 失效 / last_sid 断档或越界
         A-->>G: ErrorCode.SESSION_EXPIRED (410) [seq=1, sid=0]
         G-->>C: 错误帧 -> 客户端清空 resume_token/last_sid，回退发送 LoginReq
     end
 ```
 
+- **客户端心跳探活与跨网关重连**：客户端在线期间按周期发 `PingReq`；只要**连续 3 个心跳周期未收到 `PingRes`**，即判定当前链路异常，主动关闭当前 WebSocket 并按退避策略重连（可切换到任意一台健康网关）发送 `ReconnectReq`。无论旧网关是否存活、旧断线通知是否到达，只要仍在 `game.session_timeout_sec`（默认 `300s`）租约期内，目标 `agent` 都会直接接管玩家对象、顶掉旧绑定并按 `last_sid` 补帧。
 - 每次重连成功后服务端都会**轮换** `resume_token`（64 字符十六进制串，由 32 字节随机数十六进制编码生成），旧 `resume_token` 立即失效；客户端必须持久化覆盖最新的 `resume_token`。
-- 若 4G/WiFi 切换导致旧连接尚未断开而新连接已发起 `ReconnectReq`，服务端会向旧连接发送 `KickPush(KICK_DUPLICATE_LOGIN, fatal=true)` 并无缝绑定新连接。
+- 若 4G/WiFi 切换或跨网关重连时旧连接尚未断开，服务端会向旧连接发送 `KickPush(KICK_DUPLICATE_LOGIN, fatal=true)` 并无缝绑定新连接。
 - 若登录或重连收到 `ErrorCode.BUSY (1001)`，表示服务端正在处理同一账号/玩家的过渡态（加载、重连或卸载），客户端等待短暂随机退避（如 `100~300ms`）后重试即可。
 
 ### 5.3 上行不去重与幂等性指引
 
-- 下行回放环（`sid`）保证了**服务端到客户端**在宽限期内的可靠补帧；但服务端**不对客户端上行 `seq` 做跨连接去重缓存**。
+- 下行回放环（`sid`）保证了**服务端到客户端**在会话租约期内的可靠补帧；但服务端**不对客户端上行 `seq` 做跨连接去重缓存**。
 - 当客户端发送某条业务请求后在收到 `*Res` 前发生断线，重连后无法仅靠传输层判断该请求是否已执行完毕：
   - **只读查询或天然幂等操作**（如拉取列表、设置目标状态）：重连后直接重发即可。
   - **非幂等写操作**（如扣除道具、发奖领取、商城下单）：协议层应携带业务幂等键（如 `client_req_id`）或在重连后先校验服务端权威状态，避免无条件重发造成重复扣费或重复执行。

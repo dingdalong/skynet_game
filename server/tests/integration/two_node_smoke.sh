@@ -62,6 +62,7 @@ start_nodes() {
 
     (
         cd "$server_dir/game"
+        export GAME_ENV="dev"
         export NODE_CONTROL_DIR="$ctrl_game"
         export DATA_DIR="$data_dir"
         export MONGO_HOST="${MONGO_HOST:-127.0.0.1}"
@@ -81,6 +82,7 @@ start_nodes() {
 
     (
         cd "$server_dir/gate"
+        export GAME_ENV="dev"
         export NODE_CONTROL_DIR="$ctrl_gate"
         export ADMIN_SECRET_FILE="$admin_secret_file"
         export GATE_ADMIN_PORT="19201"

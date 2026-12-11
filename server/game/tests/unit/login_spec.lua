@@ -126,7 +126,6 @@ local function setup_login(opts)
             max_online = opts.max_online or 100,
             login_rate_capacity = opts.rate_capacity or 50,
             login_rate_per_sec = opts.rate_per_sec or 50,
-            gate_timeout_sec = opts.gate_timeout_sec or 25,
             min_client_version = opts.min_client_version or "",
         },
     }
@@ -140,6 +139,9 @@ local function setup_login(opts)
             end,
             now = function()
                 return monotonic_ticks
+            end,
+            fork = function(fn)
+                fn()
             end,
         },
         ["skynet.cluster"] = {
@@ -244,6 +246,17 @@ local function setup_login(opts)
                 end
                 return res
             end,
+            call_timeout = function(target, _timeout_ticks, cmd, ...)
+                agent_calls[#agent_calls + 1] = { target = target, cmd = cmd, args = table.pack(...) }
+                if cmd == "login" and agent_login_hook then
+                    return agent_login_hook(target, ...)
+                end
+                if cmd == "login" or cmd == "reconnect" then
+                    local req = ...
+                    return base_error.succ, { ok = true, player_id = req.player_id }
+                end
+                return base_error.succ, true
+            end,
             call = function(target, cmd, ...)
                 if target == ".main" then
                     main_calls[#main_calls + 1] = { target = target, cmd = cmd, args = table.pack(...) }
@@ -324,6 +337,9 @@ local function setup_login(opts)
 
     local Login = require("login")
     local service = Login:new()
+    service.wall_time_fn = function()
+        return now_sec
+    end
     service:init()
 
     return {
@@ -350,6 +366,8 @@ local function setup_login(opts)
         end,
         set_online = function(n)
             online_total = n
+            service.cached_online_stats = nil
+            service.cached_online_at = -1
         end,
     }
 end
@@ -533,9 +551,8 @@ describe("login service", function()
         assert.is_true(env.service:login({}, req).ok)
     end)
 
-    it("ping 感知网关重启与超时失联并广播 gate_lost，支持 reconnect/set_ban/gm_execute", function()
+    it("ping 感知网关重启并异步重连集群通道，支持 reconnect/set_ban/gm_execute", function()
         local env = setup_login({
-            gate_timeout_sec = 25,
             accounts = {
                 alice = { account = "alice", player_id = "100001", ban_until = 0, is_gm = false },
             },
@@ -551,24 +568,24 @@ describe("login service", function()
         assert.is_true(p1.topology_match)
         assert.are.equal(0, #env.reconnected_nodes)
 
-        -- gate_boot 变更 -> nodes.reconnect + rpc.invalidate + 向所有本地 agent 发 gate_lost
+        -- gate_boot 变更 -> nodes.reconnect + rpc.invalidate（不再广播 gate_lost）
         local p2 = env.service:ping({}, "gate", "gate", "boot-B", "wrong-hash")
         assert.is_false(p2.topology_match)
         assert.are.same({ "gate" }, env.reconnected_nodes)
         assert.are.same({ "gate" }, env.invalidated_nodes)
-        assert.are.equal(2, #env.sends)
-        assert.are.equal("gate_lost", env.sends[1].cmd)
-        assert.are.equal("boot-A", env.sends[1].args[3])
-
-        -- 网关心跳超时 -> _check_stale_gates 清理并广播 gate_lost
-        env.set_monotonic_ticks(1000 + 3000) -- +30s > 25s
-        env.service.timer:advance(5)
-        assert.is_nil(next(env.service.gates))
-        assert.are.equal(4, #env.sends)
-        assert.are.equal("boot-B", env.sends[3].args[3])
+        assert.are.equal(0, #env.sends)
 
         -- reconnect 路由转发
-        local rec = env.service:reconnect({}, { player_id = "100001", resume_token = "tok", last_sid = 0 })
+        local rec = env.service:reconnect({}, {
+            player_id = "100001",
+            resume_token = "tok",
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-B",
+            session_id = 1,
+            seq = 1,
+        })
         assert.is_true(rec.ok)
         assert.are.equal("100001", rec.player_id)
 
@@ -598,7 +615,8 @@ describe("login service", function()
 
         local families = env.service:metrics(".login")
         assert.is_table(families)
-        assert.is_true(#families >= 2)
+        assert.is_true(#families >= 1)
+        assert.are.equal("login_requests_total", families[1].name)
     end)
 
     it("全量 11 条服级 GM 命令：参数校验、封禁/解封、维护通知、重载回滚、时钟偏移 prod 拦截、玩家命令白名单与收件箱", function()
@@ -857,12 +875,14 @@ describe("login service", function()
             token = auth.sign_hmac("alice_edge", 1700000300, AUTH_SECRET),
         }
 
-        -- 1. agent RPC 超时 -> INTERNAL_ERROR 且忙锁释放
+        -- 1. agent RPC 超时 -> INTERNAL_ERROR、忙锁释放（不依赖补偿 disconnect）
+        local sends_before = #env.sends
         local r_timeout = env.service:login({}, req)
         assert.is_false(r_timeout.ok)
         assert.are.equal(game_error.INTERNAL_ERROR, r_timeout.code)
         assert.is_nil(env.service.in_flight_accounts["alice_edge"])
         assert.are.equal(1, env.service.login_fail_total)
+        assert.are.equal(sends_before, #env.sends)
 
         -- 2. agent 返回 BUSY -> 透传 BUSY 且忙锁释放
         mode = "busy"
@@ -894,13 +914,12 @@ describe("login service", function()
         assert.is_true(r_ok.ok)
     end)
 
-    it("网关失联超 25s 清理 gates 后重新接入仍触发 nodes.reconnect 与 rpc.invalidate，且先更新 gates 再让出", function()
+    it("网关重启或长时间断网恢复后重新接入触发 nodes.reconnect 与 rpc.invalidate，且先更新记录再让出", function()
         local gate_boot_during_reconnect
         local env
         env = setup_login({
-            gate_timeout_sec = 25,
             reconnect_hook = function()
-                local entry = env.service.gates["gate\0gate"]
+                local entry = env.service.gate_boots["gate\0gate"]
                 gate_boot_during_reconnect = entry and entry.gate_boot or nil
             end,
         })
@@ -909,53 +928,157 @@ describe("login service", function()
             env.scope:restore()
         end)
 
-        local function connected_gates_metric()
-            local families = env.service:metrics(".login")
-            for i = 1, #families do
-                if families[i].name == "login_gates_connected" then
-                    return families[i].samples[1].value
-                end
-            end
-            return nil
-        end
-
         local topo_hash = route.topology_hash(env.cfg.topology)
 
         -- 1. 首次 ping 注册 boot-A（不触发 reconnect）
         env.service:ping({}, "gate", "gate", "boot-A", topo_hash)
-        assert.are.equal(1, connected_gates_metric())
         assert.are.equal(0, #env.reconnected_nodes)
         assert.are.equal(0, #env.invalidated_nodes)
 
-        -- 2. 超时 > 25s -> _check_stale_gates 清除 self.gates 但保留 last_gate_boots
-        env.set_monotonic_ticks(1000 + 3000)
-        env.service.timer:advance(5)
-        assert.is_nil(next(env.service.gates))
-        assert.are.equal(0, connected_gates_metric())
-        assert.are.equal("boot-A", env.service.last_gate_boots["gate\0gate"])
-        assert.are.equal(1, #env.invalidated_nodes)
-
-        -- 3. 网关以新 boot-B 重启接入 -> 先刷新 self.gates 再调用 nodes.reconnect + rpc.invalidate
+        -- 2. 网关以新 boot-B 重启接入 -> 先刷新 self.gate_boots 再调用 nodes.reconnect + rpc.invalidate
         env.service:ping({}, "gate", "gate", "boot-B", topo_hash)
         assert.are.equal("boot-B", gate_boot_during_reconnect)
-        assert.are.equal(1, connected_gates_metric())
         assert.are.same({ "gate" }, env.reconnected_nodes)
-        assert.are.equal(2, #env.invalidated_nodes)
+        assert.are.equal(1, #env.invalidated_nodes)
 
         -- 正常心跳不重复触发 reconnect
         env.service:ping({}, "gate", "gate", "boot-B", topo_hash)
         assert.are.equal(1, #env.reconnected_nodes)
 
-        -- 4. 再次失联 > 25s 后以相同 boot-B 恢复（如网络分区恢复）-> 同样触发 nodes.reconnect + rpc.invalidate
-        env.set_monotonic_ticks(1000 + 3000 + 3000)
-        env.service.timer:advance(5)
-        assert.are.equal(0, connected_gates_metric())
-
+        -- 3. 同一网关断网 > 20s 后以相同 boot-B 恢复 -> 刷新集群通道且绝不拉黑该网关
+        env.set_monotonic_ticks(1000 + 3000)
         gate_boot_during_reconnect = nil
         env.service:ping({}, "gate", "gate", "boot-B", topo_hash)
         assert.are.equal("boot-B", gate_boot_during_reconnect)
-        assert.are.equal(1, connected_gates_metric())
         assert.are.same({ "gate", "gate" }, env.reconnected_nodes)
-        assert.are.equal(4, #env.invalidated_nodes)
+        assert.are.equal(2, #env.invalidated_nodes)
+    end)
+
+    it("先验签再扣桶、1s 在线人数缓存避免逐登录扇出、登录并发封禁二次复检与 reconnect 限流补偿", function()
+        local ban_during_agent_login = false
+        local env
+        env = setup_login({
+            max_online = 10,
+            rate_capacity = 2,
+            rate_per_sec = 0,
+            accounts = {
+                gm_vip = { account = "gm_vip", player_id = "100201", ban_until = 0, is_gm = true },
+            },
+            agent_login_hook = function(_target, req)
+                if ban_during_agent_login and req.account == "race_victim" then
+                    env.accounts["race_victim"].ban_until = 1700009999
+                end
+                return base_error.succ, { ok = true, player_id = req.player_id }
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. 假票据连发 10 次绝不消耗 login_bucket
+        for i = 1, 10 do
+            local bad = env.service:login({}, {
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "b1",
+                session_id = i,
+                seq = i,
+                token = "attacker:1700000300:" .. string.rep("0", 64),
+            })
+            assert.is_false(bad.ok)
+            assert.are.equal(game_error.UNAUTHORIZED, bad.code)
+        end
+        assert.are.equal(2, env.service.login_bucket.available)
+
+        -- 2. 在线人数满时，GM 仍豁免放行，且同一秒内连续登录复用 1s 缓存不重复扇出 select_call
+        env.set_online(10)
+        local sel_before = #env.select_calls
+        local gm_ok = env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b1",
+            session_id = 100,
+            seq = 1,
+            token = auth.sign_hmac("gm_vip", 1700000300, AUTH_SECRET),
+        })
+        assert.is_true(gm_ok.ok)
+        assert.are.equal(sel_before, #env.select_calls)
+
+        env.service.login_bucket.available = 10
+        env.set_online(0)
+        local t1 = auth.sign_hmac("u1", 1700000300, AUTH_SECRET)
+        local t2 = auth.sign_hmac("u2", 1700000300, AUTH_SECRET)
+        assert.is_true(env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b1",
+            session_id = 101,
+            seq = 1,
+            token = t1,
+        }).ok)
+        local sel_after_u1 = #env.select_calls
+        assert.is_true(env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b1",
+            session_id = 102,
+            seq = 1,
+            token = t2,
+        }).ok)
+        assert.are.equal(sel_after_u1, #env.select_calls)
+
+        -- 3. 登录在途并发封号：agent:login 返回后复检 ban_until 立即踢出并返回 BANNED
+        ban_during_agent_login = true
+        local kicked_count = 0
+        local orig_calls = #env.agent_calls
+        local r_race = env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b1",
+            session_id = 103,
+            seq = 1,
+            token = auth.sign_hmac("race_victim", 1700000300, AUTH_SECRET),
+        })
+        assert.is_false(r_race.ok)
+        assert.are.equal(game_error.BANNED, r_race.code)
+        for i = orig_calls + 1, #env.agent_calls do
+            if env.agent_calls[i].cmd == "kick" then
+                kicked_count = kicked_count + 1
+            end
+        end
+        assert.are.equal(1, kicked_count)
+
+        -- 4. reconnect 使用独立 reconnect_bucket：刷干重连桶不影响真实登录
+        env.service.login_bucket.available = 2
+        env.service.reconnect_bucket.available = 0
+        local r_rec_lim = env.service:reconnect({}, {
+            player_id = "100001",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b1",
+            session_id = 104,
+            seq = 1,
+            resume_token = "rt",
+            last_sid = 0,
+        })
+        assert.is_false(r_rec_lim.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_rec_lim.code)
+        assert.are.equal(2, env.service.login_bucket.available)
+
+        -- 5. 在线缓存过期后登录只读缓存不惊群，刷新由 1 秒定时器单飞完成
+        env.set_monotonic_ticks(1000 + 500)
+        local sel_before_stale = #env.select_calls
+        assert.is_true(env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b1",
+            session_id = 105,
+            seq = 1,
+            token = auth.sign_hmac("u3", 1700000300, AUTH_SECRET),
+        }).ok)
+        assert.are.equal(sel_before_stale, #env.select_calls)
+        env.service.timer:advance(1)
+        assert.are.equal(sel_before_stale + 1, #env.select_calls)
     end)
 end)

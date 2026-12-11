@@ -12,7 +12,7 @@ local Scope = require("testkit.modules")
 ---@return table
 local function make_config(extra_game)
     local game_cfg = {
-        grace_period_sec = 60,
+        session_timeout_sec = 300,
         replay_ring_size = 128,
         replay_ring_max_bytes = 262144,
         save_interval_sec = 300,
@@ -22,7 +22,6 @@ local function make_config(extra_game)
         max_online = 1000,
         login_rate_capacity = 200,
         login_rate_per_sec = 100,
-        gate_timeout_sec = 25,
         min_client_version = "",
         save_data_check = false,
     }
@@ -560,7 +559,7 @@ describe("player.player and migrations", function()
         assert.is_false(player:has_dirty())
     end)
 
-    it("部分模块 dump 失败或返回非 BSON 安全数据时保留对应 dirty_rev > saved_rev 且阻断 inbox ack", function()
+    it("部分模块 dump 失败或返回非 BSON 安全数据时整次拒写（防撕裂与双倍发奖）且保留全部脏标记与阻断 inbox ack", function()
         local flaky_mode = "throw"
         local FlakyMod = setmetatable(class(), { __index = PlayerModule })
         FlakyMod.name = "flaky"
@@ -583,6 +582,7 @@ describe("player.player and migrations", function()
             { _id = "op-flaky-1", player_id = "100001", kind = "demo_grant", payload = { count = 2 } },
         }
         local ack_calls = {}
+        local update_calls = 0
         local save_metrics = { ok = 0, fail = 0 }
 
         local scope = Scope.new({
@@ -598,7 +598,10 @@ describe("player.player and migrations", function()
                 end,
             },
             ["network.rpc"] = {
-                call_no_timeout = function()
+                call_no_timeout = function(_addr, cmd)
+                    if cmd == "update_fields" then
+                        update_calls = update_calls + 1
+                    end
                     return base_error.succ, 1
                 end,
             },
@@ -630,7 +633,7 @@ describe("player.player and migrations", function()
         assert.is_true(player:create_initial_doc())
         assert.are.equal(1, player:drain_inbox())
 
-        -- demo 与 _meta 正常落盘，但 flaky dump 抛错：flaky 保持 dirty_rev > saved_rev 且阻断 inbox.ack
+        -- flaky dump 抛错时：整次拒写，不调用 update_fields，保留 _meta/demo/flaky 脏标记且阻断 inbox.ack
         player:mark_meta_dirty()
         player.modules.flaky.value = 10
         player.modules.flaky:mark_dirty()
@@ -638,27 +641,31 @@ describe("player.player and migrations", function()
 
         local ok1 = player:flush_save()
         assert.is_false(ok1)
-        assert.are.equal(player.meta_dirty_rev, player.meta_saved_rev)
-        assert.are.equal(player.module_dirty_rev.demo, player.module_saved_rev.demo)
+        assert.are.equal(0, update_calls)
+        assert.is_true(player.meta_dirty_rev > player.meta_saved_rev)
+        assert.is_true(player.module_dirty_rev.demo > player.module_saved_rev.demo)
         assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
         assert.is_true(player:has_dirty())
-        assert.are.same({ "flaky" }, player:dirty_module_names())
         assert.are.equal(0, #ack_calls)
         assert.are.equal(0, save_metrics.ok)
         assert.are.equal(1, save_metrics.fail)
 
-        -- flaky 返回非 BSON 安全数据时同样保留 dirty_rev > saved_rev 并阻断 inbox.ack
+        -- flaky 返回非 BSON 安全数据时同样整次拒写并阻断 inbox.ack
         flaky_mode = "unsafe"
         local ok2 = player:flush_save()
         assert.is_false(ok2)
+        assert.are.equal(0, update_calls)
         assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
         assert.are.equal(0, #ack_calls)
         assert.are.equal(0, save_metrics.ok)
         assert.are.equal(2, save_metrics.fail)
 
-        -- 恢复后重试落盘成功，推进 saved_rev 并 ack 收件箱
+        -- 恢复后重试一次性原子落盘成功，推进全部 saved_rev 并 ack 收件箱
         flaky_mode = "ok"
         assert.is_true(player:flush_save())
+        assert.are.equal(1, update_calls)
+        assert.are.equal(player.meta_dirty_rev, player.meta_saved_rev)
+        assert.are.equal(player.module_dirty_rev.demo, player.module_saved_rev.demo)
         assert.are.equal(player.module_dirty_rev.flaky, player.module_saved_rev.flaky)
         assert.is_false(player:has_dirty())
         assert.are.same({ { "op-flaky-1" } }, ack_calls)
@@ -1146,5 +1153,113 @@ describe("player.player and migrations", function()
         assert.are.equal(1, f_wrap.sid)
         assert.are.equal(1, player.head_sid)
         assert.are.equal(1, player:oldest_sid())
+    end)
+
+    it("新建角色预标全部已有迁移、宽限期跨天写入回放环、收件箱游标分页越过毒消息并一次拉空百条", function()
+        local now_ts = 1704600000
+        local all_ops = {}
+        -- 前 64 条均为未知 kind 毒消息，后 40 条为正常 demo_grant（总数 104 > 64）
+        for i = 1, 64 do
+            all_ops[#all_ops + 1] = {
+                _id = string.format("poison-%03d", i),
+                player_id = "100001",
+                kind = "unknown_poison",
+                payload = {},
+                created_at = 1000 + i,
+            }
+        end
+        for i = 1, 40 do
+            all_ops[#all_ops + 1] = {
+                _id = string.format("good-%03d", i),
+                player_id = "100001",
+                kind = "demo_grant",
+                payload = { count = 1 },
+                created_at = 2000 + i,
+            }
+        end
+
+        local migration_ran = false
+        local scope = Scope.new({
+            skynet = { time = function() return now_ts end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.inbox"] = {
+                fetch = function(_pid, limit, _db, opts)
+                    local after = opts and opts.after
+                    local out = {}
+                    for i = 1, #all_ops do
+                        local op = all_ops[i]
+                        local pass = true
+                        if after then
+                            pass = (op.created_at > after.created_at)
+                                or (op.created_at == after.created_at and op._id > after.id)
+                        end
+                        if pass then
+                            out[#out + 1] = op
+                            if #out >= limit then
+                                break
+                            end
+                        end
+                    end
+                    return out
+                end,
+                ack = function(ids)
+                    return #ids
+                end,
+            },
+            ["network.rpc"] = {
+                call_no_timeout = function()
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.migrations"] = {
+                list = {
+                    {
+                        id = "20260101_legacy_comp",
+                        fn = function()
+                            migration_ran = true
+                        end,
+                    },
+                },
+                apply = require("player.migrations").apply,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local Mig = require("player.migrations")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "newbie",
+            registry = reg,
+            config = make_config(),
+        })
+
+        -- 1. 首次建档直接将 Migrations.list 标记已应用，不会误跑历史迁移
+        assert.is_true(player:create_initial_doc())
+        assert.is_true(player.applied_migrations["20260101_legacy_comp"])
+        local ok_mig, applied = Mig.apply(player, Mig.list)
+        assert.is_true(ok_mig)
+        assert.are.equal(0, applied)
+        assert.is_false(migration_ran)
+
+        -- 2. 收件箱分页越过 64 条毒消息，一次拉取消费全部 40 条正常消息
+        assert.are.equal(40, player:drain_inbox(64))
+        assert.are.equal(40, player.modules.demo.echo_count)
+        assert.is_true(player.skipped_inbox_ids["poison-001"])
+
+        -- 3. 宽限期跨天必须写入 replay_ring（重连可补发 NewDayPush）
+        player.state = "grace"
+        player:detach_session()
+        now_ts = now_ts + 86400
+        local rolled_day = player:check_rollover()
+        assert.is_true(rolled_day)
+        local replay = player:frames_since(0)
+        assert.are.equal(1, #replay)
+        local f = assert(protocol.decode_frame(replay[1]))
+        assert.are.equal("NewDayPush", protocol.name_of(f.id))
     end)
 end)

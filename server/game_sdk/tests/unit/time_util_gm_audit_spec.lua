@@ -103,6 +103,18 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         assert.error_matches(function()
             bson_util.assert_bson_safe({ list = { "ok", "\0\2payload" } })
         end, "NUL")
+        assert.error_matches(function()
+            bson_util.assert_bson_safe({ text = "\xff\xfe" })
+        end, "UTF%-8")
+        assert.error_matches(function()
+            bson_util.assert_bson_safe({ ["$set"] = 1 })
+        end, "%$")
+        assert.error_matches(function()
+            bson_util.assert_bson_safe({ ["a.b"] = 1 })
+        end, "%.")
+        assert.error_matches(function()
+            bson_util.assert_bson_safe({ "root_array" })
+        end, "根文档")
 
         local cyc = {}
         cyc.self = cyc
@@ -115,9 +127,9 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         local logged = {}
         local scope = Scope.new({
             ["game.audit"] = false,
-            log = {
-                info = function(tag, fmt, ...)
-                    logged[#logged + 1] = { tag = tag, msg = string.format(fmt, ...) }
+            skynet = {
+                error = function(line)
+                    logged[#logged + 1] = line
                 end,
             },
         })
@@ -167,18 +179,34 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         assert.is_false(ok_unk)
         assert.are.equal("unknown_command", err_unk)
 
-        -- 四次调用全部产生合法 JSON 审计日志，软失败准确标记 ok=false/code/error
+        -- 四次调用全部通过 skynet.error 输出合法 JSON 审计日志（不受 log.level 过滤）
         assert.are.equal(4, #logged)
         for index = 1, 4 do
-            assert.are.equal("audit", logged[index].tag)
-            local decoded = assert(cjson.decode(logged[index].msg))
+            local json_part = assert(logged[index]:match("^%[audit%] (.+)$"))
+            local decoded = assert(cjson.decode(json_part))
             assert.are.equal("gm", decoded.event)
             assert.is_number(decoded.ts)
         end
-        local soft_audit = assert(cjson.decode(logged[3].msg))
+        local soft_json = assert(logged[3]:match("^%[audit%] (.+)$"))
+        local soft_audit = assert(cjson.decode(soft_json))
         assert.is_false(soft_audit.fields.ok)
         assert.are.equal(400, soft_audit.fields.code)
         assert.are.equal("bad_param", soft_audit.fields.error)
+
+        -- 稀疏数组导致编码失败时降级日志仍保留 command / scope / ok 等核心字段
+        local sparse = { [1] = 1, [100] = 2 }
+        local encoded_fallback = audit.emit("gm", {
+            scope = "server",
+            command = "kick_all",
+            ok = true,
+            args = sparse,
+        })
+        local fb = assert(cjson.decode(encoded_fallback))
+        assert.are.equal("gm", fb.event)
+        assert.is_string(fb.encode_error)
+        assert.are.equal("kick_all", fb.fields.command)
+        assert.are.equal("server", fb.fields.scope)
+        assert.is_true(fb.fields.ok)
 
         local summary = gm:list()
         assert.are.equal(3, #summary.server)

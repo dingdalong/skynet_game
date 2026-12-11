@@ -101,8 +101,17 @@ end
 ---@return string? err_msg
 function DemoModule:on_echo(req)
     local message = req and req.message or ""
-    if type(message) ~= "string" or message == "" or #message > MAX_MESSAGE_BYTES or message:find("\0", 1, true) then
-        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 bytes without NUL"
+    if
+        type(message) ~= "string"
+        or message == ""
+        or #message > MAX_MESSAGE_BYTES
+        or message:find("\0", 1, true)
+        or utf8.len(message) == nil
+    then
+        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 valid UTF-8 bytes without NUL"
+    end
+    if self.echo_count >= UINT32_MAX then
+        return nil, game_error.BAD_REQUEST, "echo_count overflow"
     end
 
     local demo_table = datatable.get("demo")
@@ -132,8 +141,14 @@ function DemoModule:on_notice(req)
     if type(target_player_id) ~= "string" or target_player_id == "" then
         return nil, game_error.BAD_REQUEST, "target_player_id required"
     end
-    if type(message) ~= "string" or message == "" or #message > MAX_MESSAGE_BYTES or message:find("\0", 1, true) then
-        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 bytes without NUL"
+    if
+        type(message) ~= "string"
+        or message == ""
+        or #message > MAX_MESSAGE_BYTES
+        or message:find("\0", 1, true)
+        or utf8.len(message) == nil
+    then
+        return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 valid UTF-8 bytes without NUL"
     end
 
     -- 跨玩家发送必须使用非阻塞 send，避免双人互相调用形成死锁。
@@ -195,12 +210,21 @@ function DemoModule:on_inbox(op)
         return true
     end
     if kind == "demo_notice" then
+        local from_id = payload.from
+        local msg_text = payload.message
+        if
+            (from_id ~= nil and (type(from_id) ~= "string" or utf8.len(from_id) == nil))
+            or (msg_text ~= nil and (type(msg_text) ~= "string" or utf8.len(msg_text) == nil))
+        then
+            return false
+        end
+        -- 先发送通知推送再修改状态并标脏，避免编码抛错时状态已递增却未 ack 导致重复递增。
+        self:send("NoticePush", {
+            from_player_id = from_id or "system",
+            message = msg_text or "",
+        })
         self.inbox_count = self.inbox_count + 1
         self:mark_dirty()
-        self:send("NoticePush", {
-            from_player_id = payload.from or "system",
-            message = payload.message or "",
-        })
         return true
     end
     return false

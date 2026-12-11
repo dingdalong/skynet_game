@@ -21,8 +21,8 @@ describe("game.inbox, game.datatable & service.admin", function()
                     return base_error.succ, arg.update["$setOnInsert"],
                         { updatedExisting = false, upserted = arg.query._id }
                 end
-                if cmd == "delete_one" then
-                    return base_error.succ, 1
+                if cmd == "delete_many" then
+                    return base_error.succ, #arg._id["$in"]
                 end
                 error("unexpected cmd: " .. tostring(cmd))
             end,
@@ -66,16 +66,48 @@ describe("game.inbox, game.datatable & service.admin", function()
         assert.are.equal("wake_inbox", calls[2].method)
         assert.are.equal("100001", calls[2].args[1])
 
-        local rows = inbox.fetch("100001", 20, ".database", { rpc = fake_rpc })
+        local rows = inbox.fetch("100001", 20, ".database", {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000050,
+            after = { created_at = 90, id = "op-0" },
+        })
         assert.are.equal(1, #rows)
         assert.are.equal("op-1", rows[1]._id)
         assert.are.equal(20, calls[3].opts.limit)
+        assert.are.same({ ["$gt"] = { __bson_date = 1700000050 } }, calls[3].filter.expire_at)
+        assert.are.same({
+            { created_at = { ["$gt"] = 90 } },
+            { created_at = 90,              _id = { ["$gt"] = "op-0" } },
+        }, calls[3].filter["$or"])
 
         local deleted = inbox.ack({ "op-1", "op-2" }, ".database", { rpc = fake_rpc })
         assert.are.equal(2, deleted)
-        assert.are.equal("delete_one", calls[4].cmd)
-        assert.are.same({ _id = "op-1" }, calls[4].arg)
-        assert.are.same({ _id = "op-2" }, calls[5].arg)
+        assert.are.equal("delete_many", calls[4].cmd)
+        assert.are.same({ _id = { ["$in"] = { "op-1", "op-2" } } }, calls[4].arg)
+
+        -- 拒绝不安全 BSON payload（非法 UTF-8 / 稀疏数组）及跨玩家 op.id 冲突
+        assert.error_matches(function()
+            inbox.enqueue("100001", { id = "op-bad-utf8", kind = "mail", payload = { text = "\xff\xfe" } }, {
+                rpc = fake_rpc,
+                bson = fake_bson,
+                now = 1700000000,
+                wake = false,
+            })
+        end, "UTF%-8")
+
+        assert.error_matches(function()
+            inbox.enqueue("100002", { id = "op-1", kind = "mail", payload = {} }, {
+                rpc = {
+                    call_no_timeout = function()
+                        return base_error.succ, { _id = "op-1", player_id = "100001" }, { updatedExisting = true }
+                    end,
+                },
+                bson = fake_bson,
+                now = 1700000000,
+                wake = false,
+            })
+        end, "归属冲突")
 
         -- bson.date 32 位上限边界：0xFFFFFFFF 允许，超界与溢出拒绝
         local boundary_doc = inbox.enqueue("100001", {
@@ -743,11 +775,21 @@ describe("game.inbox, game.datatable & service.admin", function()
                 assert(ok, err)
             end,
         }
+        local metrics_opts_seen = nil
         local fake_rpc = {
-            call_timeout = function(target, ticks, method)
+            call_timeout = function(target, ticks, method, arg1, arg2)
+                if method == "gm_execute" then
+                    assert.are.equal(1500, ticks)
+                    gm_calls[#gm_calls + 1] = { target = target, method = method, command = arg1, args = arg2 }
+                    if arg1 == "missing" then
+                        return base_error.succ, { ok = false, error = "unknown_command" }
+                    end
+                    return base_error.succ, { ok = true, echo = arg2 }
+                end
                 assert.are.equal(".main", target)
                 assert.are.equal("metrics", method)
                 metrics_timeout_seen = ticks
+                metrics_opts_seen = arg1
                 metrics_calls = metrics_calls + 1
                 if metrics_calls == 1 then
                     metrics_pause_co = coroutine.running()
@@ -784,7 +826,7 @@ describe("game.inbox, game.datatable & service.admin", function()
         end
 
         local scope = Scope.new({
-            log = { info = function() end, failure = function() end },
+            log = { info = function() end, warn = function() end, failure = function() end },
             ["helper.http_server"] = false,
             ["admin"] = false,
         })
@@ -868,6 +910,7 @@ describe("game.inbox, game.datatable & service.admin", function()
         assert.is_true(coroutine.resume(assert(metrics_pause_co)))
         assert.are.equal(1, metrics_calls)
         assert.are.equal(500, metrics_timeout_seen)
+        assert.are.same({ timeout_ticks = 500 }, metrics_opts_seen)
         assert.are.equal(200, m_res1.status)
         assert.are.equal(200, m_res2.status)
         assert.are.equal(m_res1.body, m_res2.body)
@@ -961,9 +1004,44 @@ describe("game.inbox, game.datatable & service.admin", function()
             end,
         }
         local fake_rpc = {
-            call_timeout = function(_target, ticks, method)
+            call_timeout = function(_target, ticks, method, command, args)
+                if method == "gm_execute" then
+                    assert.are.equal(1500, ticks)
+                    if command == "ok_envelope" then
+                        return base_error.succ, { ok = true, result = { online = 2, args = args } }
+                    end
+                    if command == "ok_plain" then
+                        return base_error.succ, { online = 3 }
+                    end
+                    if command == "bad_args" then
+                        return base_error.succ, { ok = false, code = 400, error = "missing content" }
+                    end
+                    if command == "forbidden" then
+                        return base_error.succ, { ok = false, code = 403, error = "forbidden in prod" }
+                    end
+                    if command == "not_found_code" then
+                        return base_error.succ, { ok = false, code = 404, error = "command not registered" }
+                    end
+                    if command == "not_found_status" then
+                        return base_error.succ, { ok = false, status = 404, error = "explicit 404" }
+                    end
+                    if command == "not_online" then
+                        return base_error.succ, { ok = false, code = 1005, error = "player not online" }
+                    end
+                    if command == "internal_err" then
+                        return base_error.succ, { ok = false, code = 500, error = "db failure" }
+                    end
+                    if command == "rpc_fail" then
+                        return base_error.call_fail
+                    end
+                    if command == "rpc_timeout" then
+                        return base_error.timeout
+                    end
+                    return base_error.succ, { ok = false, error = "unknown_command" }
+                end
                 assert.are.equal(500, ticks)
                 assert.are.equal("metrics", method)
+                assert.are.same({ timeout_ticks = 500 }, command)
                 metrics_calls = metrics_calls + 1
                 if metrics_mode == "timeout" then
                     metrics_pause_co = coroutine.running()
@@ -975,38 +1053,8 @@ describe("game.inbox, game.datatable & service.admin", function()
                 reg:set("skynet_service_up", { service = ".login" }, 1)
                 return base_error.succ, reg:export()
             end,
-            call = function(_target, _method, command, args)
-                if command == "ok_envelope" then
-                    return base_error.succ, { ok = true, result = { online = 2, args = args } }
-                end
-                if command == "ok_plain" then
-                    return base_error.succ, { online = 3 }
-                end
-                if command == "bad_args" then
-                    return base_error.succ, { ok = false, code = 400, error = "missing content" }
-                end
-                if command == "forbidden" then
-                    return base_error.succ, { ok = false, code = 403, error = "forbidden in prod" }
-                end
-                if command == "not_found_code" then
-                    return base_error.succ, { ok = false, code = 404, error = "command not registered" }
-                end
-                if command == "not_found_status" then
-                    return base_error.succ, { ok = false, status = 404, error = "explicit 404" }
-                end
-                if command == "not_online" then
-                    return base_error.succ, { ok = false, code = 1005, error = "player not online" }
-                end
-                if command == "internal_err" then
-                    return base_error.succ, { ok = false, code = 500, error = "db failure" }
-                end
-                if command == "rpc_fail" then
-                    return base_error.call_fail
-                end
-                if command == "rpc_timeout" then
-                    return base_error.timeout
-                end
-                return base_error.succ, { ok = false, error = "unknown_command" }
+            call = function()
+                error("unexpected call without timeout")
             end,
         }
 
@@ -1023,7 +1071,7 @@ describe("game.inbox, game.datatable & service.admin", function()
         function FakeHttpServer:close() end
 
         local scope = Scope.new({
-            log = { info = function() end, failure = function() end },
+            log = { info = function() end, warn = function() end, failure = function() end },
             ["helper.http_server"] = false,
             ["admin"] = false,
         })

@@ -7,10 +7,48 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 
 ---@class game.PlayerCallState
 ---@field active_players table<thread, string>
+---@field reconnecting_nodes table<string, boolean>
 local state = (type(existing) == "table" and type(existing._state) == "table") and existing._state
     or {
         active_players = setmetatable({}, { __mode = "k" }),
+        reconnecting_nodes = {},
     }
+if type(state.reconnecting_nodes) ~= "table" then
+    state.reconnecting_nodes = {}
+end
+
+local RECONNECT_GUARD_MT = {
+    __close = function(guard)
+        state.reconnecting_nodes[guard.node_name] = nil
+    end,
+}
+
+---@param node_name string
+---@param rpc table
+local function schedule_remote_reconnect(node_name, rpc)
+    if state.reconnecting_nodes[node_name] then
+        return
+    end
+    local skynet = package.loaded["skynet"]
+    if type(skynet) ~= "table" or type(skynet.fork) ~= "function" then
+        if type(rpc.invalidate) == "function" then
+            pcall(rpc.invalidate, node_name)
+        end
+        return
+    end
+    state.reconnecting_nodes[node_name] = true
+    skynet.fork(function()
+        local _guard <close> = setmetatable({ node_name = node_name }, RECONNECT_GUARD_MT)
+        local _ = _guard
+        if type(rpc.invalidate) == "function" then
+            pcall(rpc.invalidate, node_name)
+        end
+        local ok_nodes, nodes = pcall(require, "network.nodes")
+        if ok_nodes and type(nodes) == "table" and type(nodes.reconnect) == "function" then
+            pcall(nodes.reconnect, node_name)
+        end
+    end)
+end
 
 ---@class game.PlayerCallOptions
 ---@field topology game.TopologyConfig?
@@ -121,6 +159,9 @@ function PlayerCall.call(player_id, module_name, cmd_name, args, opts)
         return game_error.SERVER_BUSY, "player_call timeout"
     end
     if rpc_code ~= base_error.succ then
+        if rpc_code == base_error.call_fail and type(target) == "table" and type(target.node) == "string" then
+            schedule_remote_reconnect(target.node, rpc)
+        end
         return game_error.INTERNAL_ERROR, "player_call rpc failed"
     end
     if type(resp) ~= "table" then
@@ -129,7 +170,8 @@ function PlayerCall.call(player_id, module_name, cmd_name, args, opts)
     if resp.ok == true then
         return game_error.OK, resp.result
     end
-    return resp.code or game_error.INTERNAL_ERROR, resp.error or ""
+    local err_code = (type(resp.code) == "number" and resp.code ~= 0) and resp.code or game_error.INTERNAL_ERROR
+    return err_code, resp.error or ""
 end
 
 ---非阻塞异步发送目标玩家模块命令（可在玩家处理器内安全调用，包括发给自己）。

@@ -27,7 +27,7 @@ defaults.admin.host = defaults.admin.host or "127.0.0.1"
 defaults.admin.port = 19202
 
 defaults.game = {
-    grace_period_sec = 60,
+    session_timeout_sec = 300,
     replay_ring_size = 128,
     replay_ring_max_bytes = 262144,
     save_interval_sec = 300,
@@ -37,7 +37,6 @@ defaults.game = {
     max_online = 10000,
     login_rate_capacity = 200,
     login_rate_per_sec = 100,
-    gate_timeout_sec = 25,
     min_client_version = "",
     save_data_check = false,
 }

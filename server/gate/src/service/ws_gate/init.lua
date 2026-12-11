@@ -21,6 +21,8 @@ local GATE_CLUSTER_SERVICE = "gate"
 local DEFAULT_CLOSE_FALLBACK_TICKS = 100
 local AUTH_TIMEOUT_GRACE_SEC = 5
 local MIN_AUTH_RPC_TIMEOUT_TICKS = 300
+local MAX_PLAYER_ID_BYTES = 128
+local MAX_IP_BYTES = 64
 
 ---@class ws_gate.GameLiveness
 ---@field healthy boolean 该 game 节点当前是否健康
@@ -38,6 +40,7 @@ local MIN_AUTH_RPC_TIMEOUT_TICKS = 300
 ---@field ws_path string 允许握手的 WebSocket 路径
 ---@field trust_proxy boolean 是否信任反向代理的 X-Real-IP / X-Forwarded-For 头
 ---@field max_connections integer 最大并发连接数（含待握手）
+---@field max_connections_per_ip integer 单 IP 最大并发连接数（0 表示不限制）
 ---@field max_frame_bytes integer 单帧最大载荷字节数
 ---@field login_timeout_sec number 建连后未完成登录的超时秒数
 ---@field idle_timeout_sec number 在线后无上行帧的空闲超时秒数
@@ -50,6 +53,7 @@ local MIN_AUTH_RPC_TIMEOUT_TICKS = 300
 ---@field topology_hash string? 当前拓扑确定性哈希
 ---@field sessions_by_fd table<integer, gate.Session> fd 到会话映射
 ---@field sessions_by_id table<integer, gate.Session> session_id 到会话映射
+---@field ip_counts table<string, integer> 按客户端 IP 统计的当前活跃连接数
 ---@field active_count integer 当前活跃会话数（O(1) 指标）
 ---@field pending_fds table<integer, boolean> 已 accept 尚未进入 websocket.accept 的 fd 集合
 ---@field pending_count integer 当前 pending fd 数量
@@ -118,6 +122,22 @@ local function extract_peer_ip(addr)
     return addr
 end
 
+---@param raw string?
+---@return string?
+local function sanitize_ip(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local trimmed = raw:match("^%s*([^%s,]+)%s*$")
+    if not trimmed or trimmed == "" or #trimmed > MAX_IP_BYTES then
+        return nil
+    end
+    if trimmed:find("[^0-9a-fA-F%.:]") then
+        return nil
+    end
+    return trimmed
+end
+
 ---@param headers table<string, any>
 ---@param lower_name string
 ---@return string?
@@ -132,7 +152,8 @@ local function find_header(headers, lower_name)
         end
     end
     if type(value) == "table" then
-        value = value[1]
+        -- 存在多个同名代理头时取最后一个（最靠近受信任反向代理追加的值）。
+        value = value[#value]
     end
     if type(value) ~= "string" then
         return nil
@@ -149,18 +170,22 @@ local function resolve_client_ip(peer_addr, headers, trust_proxy)
     if not trust_proxy or type(headers) ~= "table" then
         return peer_ip
     end
-    local real_ip = find_header(headers, "x-real-ip")
+    local real_ip = sanitize_ip(find_header(headers, "x-real-ip"))
     if real_ip then
-        local trimmed = real_ip:match("^%s*([^%s,]+)%s*$")
-        if trimmed and trimmed ~= "" then
-            return trimmed
-        end
+        return real_ip
     end
     local forwarded = find_header(headers, "x-forwarded-for")
     if forwarded then
-        local first = forwarded:match("^%s*([^,%s]+)")
-        if first and first ~= "" then
-            return first
+        -- 取最右侧（受信任反向代理追加）的有效 IP，防止客户端伪造左侧 X-Forwarded-For 头。
+        local last_ip
+        for part in forwarded:gmatch("[^,]+") do
+            local candidate = sanitize_ip(part)
+            if candidate then
+                last_ip = candidate
+            end
+        end
+        if last_ip then
+            return last_ip
         end
     end
     return peer_ip
@@ -190,6 +215,7 @@ function Gate:ctor()
     self.ws_path = "/ws"
     self.trust_proxy = false
     self.max_connections = 4096
+    self.max_connections_per_ip = 0
     self.max_frame_bytes = 65536
     self.login_timeout_sec = 10
     self.idle_timeout_sec = 60
@@ -202,6 +228,7 @@ function Gate:ctor()
     self.topology_hash = nil
     self.sessions_by_fd = {}
     self.sessions_by_id = {}
+    self.ip_counts = {}
     self.active_count = 0
     self.pending_fds = {}
     self.pending_count = 0
@@ -353,6 +380,31 @@ function Gate:_close_socket_async(fd, ws_code, ws_reason)
     end)
 end
 
+---@param ip string?
+function Gate:_inc_ip_count(ip)
+    if type(ip) == "string" and ip ~= "" then
+        self.ip_counts[ip] = (self.ip_counts[ip] or 0) + 1
+    end
+end
+
+---@param ip string?
+function Gate:_dec_ip_count(ip)
+    if type(ip) == "string" and ip ~= "" then
+        local count = (self.ip_counts[ip] or 0) - 1
+        if count > 0 then
+            self.ip_counts[ip] = count
+        else
+            self.ip_counts[ip] = nil
+        end
+    end
+end
+
+---@param ip string
+---@return boolean
+function Gate:_ip_limit_exceeded(ip)
+    return self.max_connections_per_ip > 0 and (self.ip_counts[ip] or 0) >= self.max_connections_per_ip
+end
+
 ---@param game_node string
 ---@param agent_service string
 ---@param player_id string
@@ -383,6 +435,7 @@ function Gate:_cleanup_session(fd, expected_session, notify_agent)
     local game_node = session.game_node
     local agent_service = session.agent_service
     local session_id = session.session_id
+    local session_ip = session.ip
 
     local transitioned = session:mark_closed()
     if self.sessions_by_fd[fd] == session then
@@ -397,6 +450,7 @@ function Gate:_cleanup_session(fd, expected_session, notify_agent)
     if not transitioned then
         return
     end
+    self:_dec_ip_count(session_ip)
     if notify_agent and was_online and player_id and game_node and agent_service then
         self:_send_disconnect(game_node, agent_service, player_id, session_id)
     end
@@ -489,7 +543,7 @@ end
 ---@param game_node string
 ---@param rpc_code base_error
 ---@param res any
----@param auth_ctx { session_id: integer, player_id: string?, agent_service: string? }?
+---@param auth_ctx { session_id: integer, game_boot: string? }?
 function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
     local auth_session_id = (auth_ctx and auth_ctx.session_id) or session.session_id
     if rpc_code ~= base_error.succ then
@@ -504,10 +558,6 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
             self:_rotate_session_id(session)
             self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "login service unavailable")
         end
-        if auth_ctx and auth_ctx.player_id and auth_ctx.agent_service then
-            -- ReconnectReq 已知目标玩家与 agent：补发 disconnect 清理可能已绑定的幽灵在线态。
-            self:_send_disconnect(game_node, auth_ctx.agent_service, auth_ctx.player_id, auth_session_id)
-        end
         if rpc_code == base_error.call_fail then
             -- 仅在连接级调用失败时异步单飞重连；timeout 不重连以防止健康集群链路重连风暴。
             self:_schedule_reconnect(game_node)
@@ -521,7 +571,16 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
         local err_msg = (type(res) == "table" and type(res.error) == "string" and res.error ~= "") and res.error
             or "authentication failed"
         if session:cancel_auth(self:_now()) then
+            -- 无论何种鉴权失败一律轮换 session_id，阻断迟到帧串号与同连接重试自踢。
+            self:_rotate_session_id(session)
             self:_send_error(session.fd, err_code, seq, 0, err_msg)
+            if
+                err_code == game_error.UNAUTHORIZED
+                or err_code == game_error.BAD_REQUEST
+                or err_code == game_error.SESSION_EXPIRED
+            then
+                self:_handle_violation(session, "auth rejected: " .. err_msg)
+            end
         end
         return
     end
@@ -532,30 +591,43 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
     if type(player_id) ~= "string" or player_id == "" or type(agent_service) ~= "string" or agent_service == "" then
         log.failure("ws_gate", "auth", "login 返回缺少 player_id 或 agent_service")
         if session:cancel_auth(self:_now()) then
+            self:_rotate_session_id(session)
             self:_send_error(session.fd, game_error.INTERNAL_ERROR, seq, 0, "invalid login response")
         end
         return
     end
+
+    local target_liveness = self.game_liveness[target_game_node]
+    local target_restarted = auth_ctx ~= nil
+        and auth_ctx.game_boot ~= nil
+        and target_liveness ~= nil
+        and target_liveness.game_boot ~= nil
+        and auth_ctx.game_boot ~= target_liveness.game_boot
 
     local disconnected = self.closing
         or session.closed
         or session.state ~= "authing"
         or session.session_id ~= auth_session_id
         or self.sessions_by_id[auth_session_id] ~= session
+        or target_restarted
         or (type(websocket.is_close) == "function" and websocket.is_close(session.fd))
         or (type(socket.disconnected) == "function" and socket.disconnected(session.fd))
 
     if disconnected then
-        -- 鉴权在途期间连接断开或被踢：立即发送补偿 disconnect，防止玩家在 agent 泄漏在线态。
-        self:_cleanup_session(session.fd, session, false)
-        self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
-        log.info(
-            "ws_gate",
-            "auth_compensate",
-            "鉴权期间连接已断开，已补偿 disconnect player_id=%s session_id=%d",
-            player_id,
-            auth_session_id
-        )
+        if target_restarted then
+            self:_kick_local(
+                session,
+                game_error.KICK_SERVER_RESTARTED,
+                false,
+                "game server restarted",
+                false,
+                false
+            )
+        else
+            self:_cleanup_session(session.fd, session, false)
+            -- 客户端在途关闭连接时尽力通知 agent 解绑（可选优化；丢失也由 agent 租约自动回收）。
+            self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
+        end
         return
     end
 
@@ -586,6 +658,7 @@ function Gate:_handle_login(session, seq, payload, now)
     end
 
     local session_id = session.session_id
+    local game_boot = self.game_liveness[game_node] and self.game_liveness[game_node].game_boot or nil
     local req = {
         gate_node = self.node_name,
         gate_service = self.gate_service,
@@ -603,7 +676,10 @@ function Gate:_handle_login(session, seq, payload, now)
         "login",
         req
     )
-    self:_finish_auth(session, seq, game_node, rpc_code, res, { session_id = session_id })
+    self:_finish_auth(session, seq, game_node, rpc_code, res, {
+        session_id = session_id,
+        game_boot = game_boot,
+    })
 end
 
 ---@param session gate.Session
@@ -619,9 +695,15 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     end
 
     local player_id = body.player_id
-    if type(player_id) ~= "string" or player_id == "" then
-        self:_send_error(session.fd, game_error.BAD_REQUEST, seq, 0, "player_id required")
-        self:_handle_violation(session, "missing player_id")
+    if
+        type(player_id) ~= "string"
+        or player_id == ""
+        or #player_id > MAX_PLAYER_ID_BYTES
+        or player_id:find("%z")
+        or utf8.len(player_id) == nil
+    then
+        self:_send_error(session.fd, game_error.BAD_REQUEST, seq, 0, "invalid player_id")
+        self:_handle_violation(session, "invalid player_id")
         return
     end
 
@@ -638,6 +720,7 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     end
 
     local session_id = session.session_id
+    local game_boot = liveness and liveness.game_boot or nil
     local req = {
         gate_node = self.node_name,
         gate_service = self.gate_service,
@@ -657,8 +740,7 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     )
     self:_finish_auth(session, seq, game_node, rpc_code, res, {
         session_id = session_id,
-        player_id = player_id,
-        agent_service = agent_service,
+        game_boot = game_boot,
     })
 end
 
@@ -718,9 +800,12 @@ function Gate:_on_message(fd, msg, msgtype)
         return
     end
 
-    -- 包括 PingReq 在内的全部请求均受单连接令牌桶限流保护。
+    -- 包括 PingReq 在内的全部请求均受单连接令牌桶限流保护；连续限流超阈值视作恶意洪泛踢出。
     if not session:allow_packet(now) then
         self:_send_error(fd, game_error.RATE_LIMITED, seq, 0, "rate limited")
+        if session:record_rate_limit_hit(self.max_violations) then
+            self:_kick_local(session, game_error.KICK_PROTOCOL_ERROR, true, "rate limit exceeded", true, false)
+        end
         return
     end
 
@@ -731,7 +816,8 @@ function Gate:_on_message(fd, msg, msgtype)
         return
     end
 
-    if msg_name == "PingReq" then
+    -- 未登录连接的 PingReq 由网关本地回复；在线玩家的 PingReq 转发给 agent 刷新租约并同步逻辑时间。
+    if msg_name == "PingReq" and session.state ~= "online" then
         self:_handle_ping(session, seq, frame.payload or "")
         return
     end
@@ -776,9 +862,13 @@ function Gate:_on_ws_connect(fd, addr)
     if self.closing or self.active_count >= self.max_connections then
         error("gate overloaded or closing")
     end
+    local peer_ip = extract_peer_ip(addr)
+    if not self.trust_proxy and self:_ip_limit_exceeded(peer_ip) then
+        error("gate per-ip connection limit reached: " .. peer_ip)
+    end
     local session = Session:new({
         fd = fd,
-        ip = extract_peer_ip(addr),
+        ip = peer_ip,
         now = self:_now(),
         rate_capacity = self.rate_capacity,
         rate_per_sec = self.rate_per_sec,
@@ -787,6 +877,7 @@ function Gate:_on_ws_connect(fd, addr)
     self.sessions_by_fd[fd] = session
     self.sessions_by_id[session.session_id] = session
     self.active_count = self.active_count + 1
+    self:_inc_ip_count(session.ip)
     return session
 end
 
@@ -801,8 +892,34 @@ function Gate:_on_ws_handshake(fd, addr, header, url)
     end
     local session = self.sessions_by_fd[fd]
     if session and not session.closed then
-        session.ip = resolve_client_ip(addr, header, self.trust_proxy)
+        local resolved_ip = resolve_client_ip(addr, header, self.trust_proxy)
+        if resolved_ip ~= session.ip then
+            self:_dec_ip_count(session.ip)
+            session.ip = resolved_ip
+            self:_inc_ip_count(session.ip)
+        end
+        if self.max_connections_per_ip > 0 and (self.ip_counts[session.ip] or 0) > self.max_connections_per_ip then
+            error("gate per-ip connection limit reached: " .. session.ip)
+        end
     end
+end
+
+---对 WebSocket 原生 ping 控制帧施加单连接限流，防止绕过业务帧限流的 ping 洪泛。
+---@param fd integer
+function Gate:_on_ws_ping(fd)
+    if self.closing then
+        return
+    end
+    local session = self.sessions_by_fd[fd]
+    if not session or session.closed then
+        return
+    end
+    local now = self:_now()
+    if not session:allow_packet(now) then
+        self:_handle_violation(session, "websocket ping flood")
+        return
+    end
+    session:touch(now)
 end
 
 ---@param fd integer
@@ -864,6 +981,9 @@ function Gate:_accept(fd, addr)
         end,
         message = function(conn_fd, msg, msgtype)
             service:_on_message(conn_fd, msg, msgtype)
+        end,
+        ping = function(conn_fd)
+            service:_on_ws_ping(conn_fd)
         end,
         warning = function(id_or_ws, size)
             -- Skynet http.websocket 触发 warning 时首参为 ws_obj（含 .id），同时兼容单测直传 fd。
@@ -965,11 +1085,13 @@ function Gate:_probe_game_node(game_node)
             log.warn(
                 "ws_gate",
                 "liveness",
-                "拓扑哈希不一致 game_node=%s local=%s remote=%s",
+                "拓扑哈希不一致，隔离目标节点 game_node=%s local=%s remote=%s",
                 game_node,
                 tostring(self.topology_hash),
                 tostring(res.topology_hash)
             )
+            state.healthy = false
+            return
         end
         local old_boot = state.game_boot
         local new_boot = res.game_boot
@@ -1003,9 +1125,11 @@ function Gate:_probe_game_node(game_node)
     )
     if state.fail_count >= self.fail_threshold then
         state.healthy = false
-        self:_kick_game_node_sessions(game_node, "game server unavailable")
     end
-    self:_schedule_reconnect(game_node)
+    -- 仅在连接级失败或已达失联阈值时重连集群通道，避免单次 ping 超时震断健康的集群链路。
+    if rpc_code == base_error.call_fail or state.fail_count >= self.fail_threshold then
+        self:_schedule_reconnect(game_node)
+    end
 end
 
 function Gate:_on_liveness_tick()
@@ -1020,7 +1144,7 @@ function Gate:_on_liveness_tick()
     end
 end
 
----集群下行投递命令：校验 gate_boot，允许 authing/online 状态会话接收帧。
+---集群下行投递命令：校验 gate_boot，仅向 authing/online 状态会话写出二进制帧。
 ---@param _ base.CommandContext
 ---@param gate_boot string
 ---@param batch { session_id: integer, frame: string }[]
@@ -1104,6 +1228,7 @@ function Gate:init()
     self.ws_path = ws.path
     self.trust_proxy = ws.trust_proxy == true
     self.max_connections = ws.max_connections
+    self.max_connections_per_ip = ws.max_connections_per_ip or 0
     self.max_frame_bytes = ws.max_frame_bytes
     self.login_timeout_sec = ws.login_timeout_sec
     self.idle_timeout_sec = ws.idle_timeout_sec
@@ -1152,6 +1277,14 @@ function Gate:init()
     self.timer = Timer:new({ log_tag = "ws_gate" })
     self.scan_timer_id = self.timer:every(1, self, "_on_timeout_scan")
     self.liveness_timer_id = self.timer:every(self.ping_interval_sec, self, "_on_liveness_tick")
+    -- 启动后立即安排一次异步首探，消除首个 ping_interval_sec 期间的冷启动探活盲窗。
+    if type(skynet.timeout) == "function" then
+        skynet.timeout(0, function()
+            if not service.closing then
+                service:_on_liveness_tick()
+            end
+        end)
+    end
 
     log.info(
         "ws_gate",

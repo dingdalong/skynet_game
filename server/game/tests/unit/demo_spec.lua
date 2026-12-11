@@ -189,8 +189,8 @@ describe("player.modules.demo", function()
         }
         local mod = DemoModule:new(fake_player, "demo")
 
-        -- on_echo 与 on_notice 必须拒绝任何 NUL 字节（含 lua-bson 前导 NUL 子类型陷阱）
-        for _, bad_msg in ipairs({ "\0A", "\0\n", "hello\0world" }) do
+        -- on_echo 与 on_notice 必须拒绝任何 NUL 字节与非法 UTF-8（防 lua-bson 编码永久砖档）
+        for _, bad_msg in ipairs({ "\0A", "\0\n", "hello\0world", "\xff\xfe", "\xc3\x28" }) do
             local r1, c1 = mod:on_echo({ message = bad_msg })
             assert.is_nil(r1)
             assert.are.equal(game_error.DEMO_INVALID_TEXT, c1)
@@ -201,6 +201,12 @@ describe("player.modules.demo", function()
         end
         assert.are.equal(0, dirty_calls)
         assert.are.equal(0, #sent_player_calls)
+
+        -- demo_notice 参数非字符串或非法 UTF-8 时拒绝，绝不提前递增 inbox_count
+        assert.is_false(mod:on_inbox({ _id = "op-bad-notice", kind = "demo_notice", payload = { message = 12345 } }))
+        assert.is_false(mod:on_inbox({ _id = "op-bad-utf8", kind = "demo_notice", payload = { message = "\xff\xfe" } }))
+        assert.are.equal(0, mod.inbox_count)
+        assert.are.equal(0, dirty_calls)
 
         -- gm_set_count 接受 0..0xFFFFFFFF，拒绝越界、浮点、NaN 与 Inf
         local ok_zero = mod:gm_set_count({ count = 0 })

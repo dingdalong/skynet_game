@@ -35,6 +35,7 @@ local existing = type(modname) == "string" and package.loaded[modname] or nil
 ---@field agent_service string? 绑定在线后的目标 agent 服务名（如 agent_1）
 ---@field bucket helper.TokenBucket 单连接请求限流令牌桶
 ---@field violations integer 协议违规累计次数
+---@field rate_limit_hits integer 连续触发限流的次数
 ---@field closed boolean 会话是否已关闭
 local Session = class()
 
@@ -109,6 +110,7 @@ function Session:ctor(opts)
     self.agent_service = nil
     self.bucket = bucket
     self.violations = 0
+    self.rate_limit_hits = 0
     self.closed = false
 end
 
@@ -213,7 +215,24 @@ function Session:allow_packet(now)
     if self.closed then
         return false
     end
-    return self.bucket:allow(1, now)
+    local ok = self.bucket:allow(1, now)
+    if ok then
+        self.rate_limit_hits = 0
+    end
+    return ok
+end
+
+---记录一次连续限流命中并返回是否达到踢出阈值。
+---@param max_hits integer
+---@return boolean exceeded
+---@return integer count
+function Session:record_rate_limit_hit(max_hits)
+    assert(
+        type(max_hits) == "number" and max_hits % 1 == 0 and max_hits >= 1,
+        "max_hits 必须是正整数"
+    )
+    self.rate_limit_hits = self.rate_limit_hits + 1
+    return self.rate_limit_hits >= max_hits, self.rate_limit_hits
 end
 
 ---记录一次协议违规并返回是否达到踢出阈值。

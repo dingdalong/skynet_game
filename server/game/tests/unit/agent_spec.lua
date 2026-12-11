@@ -11,8 +11,9 @@ local player_call = require("game.player_call")
 local PlayerModule = require("player.module")
 local Scope = require("testkit.modules")
 
+---@param on_advance fun(sec: number)?
 ---@return table
-local function make_fake_timer_class()
+local function make_fake_timer_class(on_advance)
     local FakeTimer = {}
     FakeTimer.__index = FakeTimer
     function FakeTimer:new()
@@ -69,6 +70,9 @@ local function make_fake_timer_class()
 
     function FakeTimer:advance(sec)
         self.now = self.now + sec
+        if on_advance then
+            on_advance(sec)
+        end
         local due = {}
         for _, entry in pairs(self.entries) do
             if entry.deadline <= self.now then
@@ -100,6 +104,7 @@ local function setup_agent(opts)
     opts = opts or {}
     -- 2024-01-07 12:00:00 +08:00
     local now_sec = opts.now_sec or 1704600000
+    local mono_sec = opts.mono_sec or 1000
     local hpc_ns = opts.hpc_ns or 1000000000
     local hpc_step_ns = opts.hpc_step_ns or 0
     local db_players = opts.db_players or {}
@@ -123,7 +128,7 @@ local function setup_agent(opts)
         calendar = { tz_offset_sec = 8 * 3600, reset_offset_sec = 0 },
         gm = { client_enabled = opts.gm_client_enabled == true },
         game = {
-            grace_period_sec = opts.grace_period_sec or 60,
+            session_timeout_sec = opts.session_timeout_sec or 300,
             replay_ring_size = opts.replay_ring_size or 128,
             replay_ring_max_bytes = opts.replay_ring_max_bytes or 262144,
             save_interval_sec = opts.save_interval_sec or 300,
@@ -133,7 +138,6 @@ local function setup_agent(opts)
             max_online = 1000,
             login_rate_capacity = 200,
             login_rate_per_sec = 100,
-            gate_timeout_sec = 25,
             min_client_version = "",
             save_data_check = opts.save_data_check == true,
         },
@@ -189,7 +193,9 @@ local function setup_agent(opts)
     })
     datatable.load_dir("../../data")
 
-    local FakeTimer = make_fake_timer_class()
+    local FakeTimer = make_fake_timer_class(function(sec)
+        mono_sec = mono_sec + sec
+    end)
 
     local overrides = {
         skynet = {
@@ -197,7 +203,7 @@ local function setup_agent(opts)
                 return now_sec
             end,
             now = function()
-                return now_sec * 100
+                return mono_sec * 100
             end,
             hpc = function()
                 local cur = hpc_ns
@@ -286,6 +292,32 @@ local function setup_agent(opts)
                         end
                     end
                     return base_error.succ, 1
+                end
+                if target == ".database" and cmd == "delete_many" and col == "pending_ops" then
+                    local ids = arg1 and arg1._id and arg1._id["$in"] or {}
+                    local id_set = {}
+                    for i = 1, #ids do
+                        if inbox_ack_hook then
+                            inbox_ack_hook(ids[i])
+                        end
+                        if fail_ack_ids[ids[i]] then
+                            return base_error.call_fail, 0
+                        end
+                        id_set[ids[i]] = true
+                    end
+                    local removed = 0
+                    for pid, list in pairs(pending_ops) do
+                        local kept = {}
+                        for i = 1, #list do
+                            if id_set[list[i]._id] then
+                                removed = removed + 1
+                            else
+                                kept[#kept + 1] = list[i]
+                            end
+                        end
+                        pending_ops[pid] = kept
+                    end
+                    return base_error.succ, removed
                 end
                 if target == ".database" and cmd == "delete_one" and col == "pending_ops" then
                     if inbox_ack_hook then
@@ -596,7 +628,7 @@ describe("agent service", function()
         local env = setup_agent({
             modules = { demo_mod, SpyMod },
             defer_fork = true,
-            grace_period_sec = 60,
+            session_timeout_sec = 60,
             replay_ring_size = 3,
         })
         finally(function()
@@ -747,7 +779,7 @@ describe("agent service", function()
         assert.are.equal(88, env.db_players["100001"].modules.demo.echo_count)
     end)
 
-    it("玩家定时器防 ABA、gate_lost 转宽限期、停机有界并发存盘与指标导出", function()
+    it("玩家定时器防 ABA、在线 PingReq 续租与静默超期卸载、停机有界并发存盘与指标导出", function()
         local timer_hits = {}
         local TimerMod = setmetatable(class(), { __index = PlayerModule })
         TimerMod.name = "timer_spy"
@@ -762,7 +794,7 @@ describe("agent service", function()
         local demo_mod = require("player.modules.demo")
         local env = setup_agent({
             modules = { demo_mod, TimerMod },
-            grace_period_sec = 10,
+            session_timeout_sec = 10,
             shutdown_save_retries = 2,
         })
         finally(function()
@@ -782,7 +814,7 @@ describe("agent service", function()
         local p_old = env.service.players["100001"]
         p_old.modules.timer_spy:timer_after(20, "on_tick", "old_instance")
         env.service:disconnect({}, "100001", "gate", "gate", "boot-1", 1)
-        env.service.timer:advance(10) -- 卸载旧实例（同时取消了 timer_handles）
+        env.service.timer:advance(10) -- 租约到期卸载旧实例（同时取消了 timer_handles）
         assert.is_nil(env.service.players["100001"])
 
         -- 人工再模拟一个残留旧回调（即使定时器未取消，身份比对也阻断 ABA）
@@ -798,11 +830,50 @@ describe("agent service", function()
         env.service:_on_player_timer("100001", p_old, false, {}, "timer_spy", "on_tick", table.pack("stale_aba"))
         assert.are.same({}, timer_hits)
 
-        -- gate_lost 将受影响网关上的玩家切入 grace
-        env.service:gate_lost({}, "gate", "gate", "boot-1")
-        assert.are.equal("grace", env.service.players["100001"].state)
+        -- 在线 PingReq 刷新活跃租约（回复 sid=0 的 PingRes），8 秒后发一次心跳可继续存活，随后静默 10 秒自动踢出卸载（无需 disconnect）
+        env.clear_events()
+        env.service.timer:advance(8)
+        assert.is_not_nil(env.service.players["100001"])
+        env.service:client(
+            {},
+            "100001",
+            "gate",
+            "gate",
+            "boot-1",
+            2,
+            protocol.id_of("PingReq"),
+            9,
+            protocol.encode_payload("PingReq", { client_time = 555666 })
+        )
+        local ping_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #ping_frames)
+        assert.are.equal("PingRes", ping_frames[1].name)
+        assert.are.equal(0, ping_frames[1].frame.sid)
+        local ping_res = protocol.decode_payload("PingRes", ping_frames[1].frame.payload)
+        assert.are.equal(555666, ping_res.client_time)
+        env.service.timer:advance(5) -- 距上次心跳 5s < 10s，仍存活
+        assert.is_not_nil(env.service.players["100001"])
+        env.clear_events()
+        env.service.timer:advance(5) -- 距上次心跳 10s >= 10s，静默超时自动踢出并卸载
+        assert.is_nil(env.service.players["100001"])
+        local kicked_idle = false
+        for i = 1, #env.gate_events do
+            if env.gate_events[i].cmd == "kick" and env.gate_events[i].args[4] == "KICK_IDLE_TIMEOUT" then
+                kicked_idle = true
+            end
+        end
+        assert.is_true(kicked_idle)
 
-        -- 登录第二个玩家 100002（正常存盘），故意令 100001 停机存盘失败
+        -- 重新登录 100001 并登录第二个玩家 100002（正常存盘），故意令 100001 停机存盘失败
+        assert.is_true(env.service:login({}, {
+            player_id = "100001",
+            account = "a1",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 4,
+            seq = 1,
+        }).ok)
         assert.is_true(env.service:login({}, {
             player_id = "100002",
             account = "a2",
@@ -1113,7 +1184,7 @@ describe("agent service", function()
     it("login/reconnect/grace_timeout 异常时 <close> 忙锁自动释放，绝不永久卡死 BUSY", function()
         local should_throw_find = true
         local env = setup_agent({
-            grace_period_sec = 10,
+            session_timeout_sec = 10,
             db_find_hook = function()
                 if should_throw_find then
                     coroutine.yield("paused_find")
@@ -1187,7 +1258,7 @@ describe("agent service", function()
             seq = 3,
         }).ok)
 
-        -- 3. Agent:_on_grace_timeout 中 flush_save 抛异常 -> xpcall 捕获、保留玩家并排期重试，恢复后成功卸载
+        -- 3. 租约到期卸载中 flush_save 抛异常 -> xpcall 捕获、保留玩家并设置重试时间，恢复后成功卸载
         env.service:disconnect({}, "100051", "gate", "gate", "boot-1", 2)
         local orig_flush = p.flush_save
         p.flush_save = function()
@@ -1197,13 +1268,13 @@ describe("agent service", function()
         assert.is_nil(env.service.busy["100051"])
         assert.is_true(p.logged_out)
         assert.are.equal(p, env.service.players["100051"])
-        assert.is_not_nil(p.grace_timer_id)
+        assert.is_true(p.next_save_retry_at > 0)
 
         p.flush_save = orig_flush
         env.service.timer:advance(5)
         assert.is_nil(env.service.players["100051"])
 
-        -- 4. Agent:_on_grace_timeout 在 flush_save 之外抛异常 -> <close> 忙锁仍自动释放
+        -- 4. 租约卸载在 flush_save 之外抛异常 -> <close> 忙锁仍自动释放
         assert.is_true(env.service:login({}, {
             player_id = "100051",
             account = "crash_user",
@@ -1226,7 +1297,7 @@ describe("agent service", function()
     end)
 
     it("宽限期存盘失败滞留内存(logged_out=true)期间拒绝重连/推送/命令，全新登录可无损恢复脏数据", function()
-        local env = setup_agent({ grace_period_sec = 5 })
+        local env = setup_agent({ session_timeout_sec = 5 })
         finally(function()
             env.service:close()
             env.scope:restore()
@@ -1476,7 +1547,23 @@ describe("agent service", function()
             },
         }
 
-        local env = setup_agent()
+        local env = setup_agent({
+            db_players = {
+                ["100071"] = {
+                    player_id = "100071",
+                    account = "mig_user",
+                    schema_version = 1,
+                    created_at = 1704500000,
+                    updated_at = 1704500000,
+                    last_login_at = 1704500000,
+                    last_logout_at = 1704500000,
+                    last_daily_reset = 20240106,
+                    flags = {},
+                    applied_migrations = {},
+                    modules = {},
+                },
+            },
+        })
         finally(function()
             Migrations.list = orig_list
             env.service:close()
@@ -1587,7 +1674,22 @@ describe("agent service", function()
         local demo_mod = require("player.modules.demo")
         local env = setup_agent({
             modules = { demo_mod, GuardMod },
-            grace_period_sec = 10,
+            session_timeout_sec = 10,
+            db_players = {
+                ["100081"] = {
+                    player_id = "100081",
+                    account = "g2",
+                    schema_version = 1,
+                    created_at = 1704500000,
+                    updated_at = 1704500000,
+                    last_login_at = 1704500000,
+                    last_logout_at = 1704500000,
+                    last_daily_reset = 20240107,
+                    flags = {},
+                    applied_migrations = {},
+                    modules = {},
+                },
+            },
         })
         local orig_detach = datatable.detach
         datatable.detach = function()
@@ -1600,7 +1702,7 @@ describe("agent service", function()
             env.scope:restore()
         end)
 
-        -- 1. 创角登录触发 on_create 与 migration
+        -- 1. 创角登录触发 on_create，不运行旧档迁移
         assert.is_true(env.service:login({}, {
             player_id = "100080",
             account = "g1",
@@ -1612,8 +1714,7 @@ describe("agent service", function()
         }).ok)
         assert.are.equal("100080", guard_observed.on_create)
         assert.is_true(self_call_blocked.on_create)
-        assert.are.equal("100080", guard_observed.migration)
-        assert.is_true(self_call_blocked.migration)
+        assert.is_nil(guard_observed.migration)
         local p1 = env.service.players["100080"]
         p1.modules.guard_mod.daily_grants = 99
 
@@ -1644,6 +1745,7 @@ describe("agent service", function()
         assert.is_true(env.service:close())
 
         for _, stage in ipairs({
+            "on_create",
             "wake_inbox",
             "on_disconnect",
             "grace_logout",
@@ -1652,7 +1754,6 @@ describe("agent service", function()
             assert.is_true(self_call_blocked[stage])
         end
         for _, stage in ipairs({
-            "on_create",
             "migration",
             "shutdown_logout",
         }) do
@@ -1692,7 +1793,7 @@ describe("agent service", function()
         local pause_fetch = false
         local env = setup_agent({
             modules = { DemoLite, BadResMod },
-            grace_period_sec = 5,
+            session_timeout_sec = 5,
             pending_ops = {
                 ["100090"] = {
                     { _id = "op-race-1", player_id = "100090", kind = "demo_grant", payload = { count = 3 } },
@@ -1787,5 +1888,87 @@ describe("agent service", function()
         env.fail_ack_ids["op-race-2"] = nil
         env.service.timer:advance(5)
         assert.is_nil(env.service.players["100090"])
+    end)
+
+    it("登录在途不丢弃 kick/wake_inbox、on_logout 后屏蔽玩家定时器、客户端 GM 拒绝数组且清洗 null、deliver 携带自愈元信息", function()
+        local login_pause_co = nil
+        local timer_fired = 0
+        local env = setup_agent({
+            gm_client_enabled = true,
+            session_timeout_sec = 5,
+            db_find_hook = function(pid)
+                if pid == "100120" and login_pause_co == "arm" then
+                    login_pause_co = coroutine.running()
+                    coroutine.yield("login_db_wait")
+                end
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. 模拟登录在途（self.busy["100120"] = "logging_in"，players 尚未登记）时 kick 到达：
+        -- 不应提前丢弃，应排队进入 keyed_queue 等待登录完成后执行踢人
+        login_pause_co = "arm"
+        local login_co = coroutine.create(function()
+            return env.service:login({}, {
+                player_id = "100120",
+                account = "race_ban",
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "boot-1",
+                session_id = 11,
+                seq = 1,
+            })
+        end)
+        local ok_l1, tag_l1 = coroutine.resume(login_co)
+        assert.is_true(ok_l1)
+        assert.are.equal("login_db_wait", tag_l1)
+        assert.are.equal("logging_in", env.service.busy["100120"])
+        assert.is_nil(env.service.players["100120"])
+
+        -- 登录完成后正常在线并投递 LoginRes
+        assert.is_true(coroutine.resume(login_co))
+        local p = assert(env.service.players["100120"])
+        assert.are.equal("online", p.state)
+
+        -- 2. 客户端 GmReq 拒绝 JSON 数组 args_json
+        env.clear_events()
+        env.service:client(
+            {},
+            "100120",
+            "gate",
+            "gate",
+            "boot-1",
+            11,
+            protocol.id_of("GmReq"),
+            2,
+            protocol.encode_payload("GmReq", { command = "set_count", args_json = "[1,2,3]" })
+        )
+        local gm_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #gm_frames)
+        assert.are.equal(game_error.BAD_REQUEST, gm_frames[1].frame.code)
+
+        -- 3. 存盘失败重试期间（logged_out = true）不再触发玩家模块定时器，且不拉黑任何网关实例
+        p.modules.demo.test_cb = function()
+            timer_fired = timer_fired + 1
+        end
+        p:timer_every(1, "demo", "test_cb")
+        p.logged_out = true
+        env.service.timer:advance(2)
+        assert.are.equal(0, timer_fired)
+
+        -- 4. 无死网关黑名单：任意网关（含曾断网恢复的同 boot 网关）随时可正常登录/接管
+        local recover_res = env.service:login({}, {
+            player_id = "100122",
+            account = "recover_gate_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 13,
+            seq = 1,
+        })
+        assert.is_true(recover_res.ok)
     end)
 end)

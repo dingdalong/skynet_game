@@ -14,3 +14,4 @@ build/
 luaclib/
 logs/
 .agents/experience/
+.plan/

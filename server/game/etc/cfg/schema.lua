@@ -43,30 +43,27 @@ function Schema.env(loader)
         }
     end
 
-    local grace_period_sec = loader.env_number("GAME_GRACE_PERIOD_SEC")
+    local session_timeout_sec = loader.env_number("GAME_SESSION_TIMEOUT_SEC")
     local replay_ring_size = loader.env_number("GAME_REPLAY_RING_SIZE")
     local replay_ring_max_bytes = loader.env_number("GAME_REPLAY_RING_MAX_BYTES")
     local save_interval_sec = loader.env_number("GAME_SAVE_INTERVAL_SEC")
-    local gate_timeout_sec = loader.env_number("GAME_GATE_TIMEOUT_SEC")
     local max_online = loader.env_number("GAME_MAX_ONLINE")
     local min_client_version = loader.env("GAME_MIN_CLIENT_VERSION")
     local save_data_check = parse_bool_env(loader.env("GAME_SAVE_DATA_CHECK"))
     if
-        grace_period_sec ~= nil
+        session_timeout_sec ~= nil
         or replay_ring_size ~= nil
         or replay_ring_max_bytes ~= nil
         or save_interval_sec ~= nil
-        or gate_timeout_sec ~= nil
         or max_online ~= nil
         or min_client_version ~= nil
         or save_data_check ~= nil
     then
         env.game = {
-            grace_period_sec = grace_period_sec,
+            session_timeout_sec = session_timeout_sec,
             replay_ring_size = replay_ring_size,
             replay_ring_max_bytes = replay_ring_max_bytes,
             save_interval_sec = save_interval_sec,
-            gate_timeout_sec = gate_timeout_sec,
             max_online = max_online,
             min_client_version = min_client_version,
             save_data_check = save_data_check,
@@ -114,7 +111,7 @@ function Schema.validate(config, loader)
     )
 
     local game = loader.table_field(config.game, "game")
-    loader.integer_field(game.grace_period_sec, "game.grace_period_sec", 1)
+    loader.integer_field(game.session_timeout_sec, "game.session_timeout_sec", 1)
     loader.integer_field(game.replay_ring_size, "game.replay_ring_size", 1)
     loader.integer_field(game.replay_ring_max_bytes, "game.replay_ring_max_bytes", 1024)
     loader.integer_field(game.save_interval_sec, "game.save_interval_sec", 1)
@@ -124,8 +121,13 @@ function Schema.validate(config, loader)
     loader.integer_field(game.max_online, "game.max_online", 1)
     validate_positive_number(game.login_rate_capacity, "game.login_rate_capacity")
     validate_positive_number(game.login_rate_per_sec, "game.login_rate_per_sec")
-    loader.integer_field(game.gate_timeout_sec, "game.gate_timeout_sec", 1)
     assert(type(game.min_client_version) == "string", "服务器配置 game.min_client_version 必须是字符串")
+    if game.min_client_version ~= "" then
+        assert(
+            game.min_client_version:match("^v?%d+(%.%d+)*$") ~= nil,
+            "服务器配置 game.min_client_version 格式无效，应为数字版本号（如 1.2.0）: " .. game.min_client_version
+        )
+    end
     loader.boolean_field(game.save_data_check, "game.save_data_check")
 end
 

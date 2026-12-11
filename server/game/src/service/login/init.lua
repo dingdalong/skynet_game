@@ -22,9 +22,12 @@ local audit = require("game.audit")
 local Gm = require("game.gm")
 local inbox = require("game.inbox")
 
-local GATE_CHECK_INTERVAL_SEC = 5
+local GATE_RECONNECT_GAP_SEC = 20
+local ONLINE_CACHE_REFRESH_SEC = 1
 local ONLINE_QUERY_TIMEOUT_TICKS = 150
+local AGENT_AUTH_TIMEOUT_TICKS = 800
 local GM_FANOUT_TIMEOUT_TICKS = 300
+local MAX_PLAYER_ID_BYTES = 128
 local VALID_LOG_LEVELS = {
     debug = true,
     info = true,
@@ -32,9 +35,7 @@ local VALID_LOG_LEVELS = {
     error = true,
 }
 
----@class game.GateLivenessEntry
----@field gate_node string
----@field gate_service string
+---@class game.GateBootEntry
 ---@field gate_boot string
 ---@field last_seen number
 
@@ -49,12 +50,18 @@ local VALID_LOG_LEVELS = {
 ---@field boot_id string?
 ---@field id_gen game.Id?
 ---@field login_bucket helper.TokenBucket?
+---@field reconnect_bucket helper.TokenBucket?
 ---@field timer helper.Timer?
----@field gates table<string, game.GateLivenessEntry>
----@field last_gate_boots table<string, string>
+---@field gate_boots table<string, game.GateBootEntry>
+---@field reconnecting_gates table<string, boolean>
 ---@field maintenance_state game.MaintenanceState
 ---@field in_flight_accounts table<string, boolean>
----@field gate_check_timer_id integer?
+---@field online_cache_timer_id integer?
+---@field cached_online_stats { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }?
+---@field cached_online_at number
+---@field online_cache_refreshing boolean
+---@field online_cache_waiters thread[]
+---@field wall_time_fn (fun(): integer)?
 ---@field topology_hash string?
 ---@field gm game.Gm?
 ---@field login_ok_total integer
@@ -69,11 +76,35 @@ Login.commands = {
     set_ban = true,
     online_count = true,
     gm_execute = true,
+    sync_maintenance = true,
+    sync_reload_data = true,
+    sync_log_level = true,
+    sync_clock_offset = true,
 }
 
 local ACCOUNT_GUARD_MT = {
     __close = function(guard)
         guard.owner.in_flight_accounts[guard.account] = nil
+    end,
+}
+
+local GATE_RECONNECT_GUARD_MT = {
+    __close = function(guard)
+        guard.owner.reconnecting_gates[guard.gate_node] = nil
+    end,
+}
+
+local ONLINE_CACHE_GUARD_MT = {
+    __close = function(guard)
+        local owner = guard.owner
+        owner.online_cache_refreshing = false
+        local waiters = owner.online_cache_waiters
+        if #waiters > 0 then
+            owner.online_cache_waiters = {}
+            for i = 1, #waiters do
+                skynet.wakeup(waiters[i])
+            end
+        end
     end,
 }
 
@@ -171,16 +202,22 @@ function Login:ctor()
     self.boot_id = nil
     self.id_gen = nil
     self.login_bucket = nil
+    self.reconnect_bucket = nil
     self.timer = nil
-    self.gates = {}
-    self.last_gate_boots = {}
+    self.gate_boots = {}
+    self.reconnecting_gates = {}
     self.maintenance_state = {
         enabled = false,
         maintain_at = 0,
         whitelist = {},
     }
     self.in_flight_accounts = {}
-    self.gate_check_timer_id = nil
+    self.online_cache_timer_id = nil
+    self.cached_online_stats = nil
+    self.cached_online_at = -1
+    self.online_cache_refreshing = false
+    self.online_cache_waiters = {}
+    self.wall_time_fn = nil
     self.topology_hash = nil
     self.gm = nil
     self.login_ok_total = 0
@@ -198,11 +235,12 @@ function Login:init()
     self.boot_id = crypto.random_hex(16)
     self.id_gen = GameId:new()
     self.login_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
+    self.reconnect_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
     self.timer = Timer:new({ log_tag = "login" })
     self.topology_hash = route.topology_hash(self.config.topology)
     self.gm = Gm:new()
     self:_register_gm_commands()
-    self.gate_check_timer_id = self.timer:every(GATE_CHECK_INTERVAL_SEC, self, "_check_stale_gates")
+    self.online_cache_timer_id = self.timer:every(ONLINE_CACHE_REFRESH_SEC, self, "_refresh_online_cache")
 
     ---@diagnostic disable-next-line: missing-parameter
     cluster.register("login")
@@ -230,6 +268,14 @@ function Login:_monotonic_sec()
     return skynet.now() / 100
 end
 
+---@return integer
+function Login:_wall_time_sec()
+    if self.wall_time_fn then
+        return self.wall_time_fn()
+    end
+    return os.time()
+end
+
 ---@param game_node string
 ---@param agent_service string
 ---@return network.RpcAddress
@@ -238,6 +284,95 @@ function Login:_agent_target(game_node, agent_service)
         return "." .. agent_service
     end
     return network_rpc.remote(game_node, "@" .. agent_service)
+end
+
+---@param target network.RpcAddress
+---@param cmd string
+---@param req table
+---@return base_error
+---@return any
+function Login:_call_agent_auth(target, cmd, req)
+    if type(network_rpc.call_timeout) == "function" then
+        return network_rpc.call_timeout(target, AGENT_AUTH_TIMEOUT_TICKS, cmd, req)
+    end
+    return network_rpc.call(target, cmd, req)
+end
+
+---@return table<string, network.RpcAddress>
+function Login:_peer_login_targets()
+    local targets = {}
+    local topology = self.config and self.config.topology
+    local self_node = self.config and self.config.node and self.config.node.name
+    if type(topology) ~= "table" or type(topology.game_nodes) ~= "table" then
+        return targets
+    end
+    for i = 1, #topology.game_nodes do
+        local node_name = topology.game_nodes[i]
+        if node_name ~= self_node then
+            targets[node_name] = network_rpc.remote(node_name, "@login")
+        end
+    end
+    return targets
+end
+
+---记录最近观测到的网关实例标识；仅在网关重启（boot 变更）或长时间静默恢复时异步刷新集群通道（SB-002）。
+---@param gate_node string
+---@param gate_service string
+---@param gate_boot string
+function Login:_observe_gate(gate_node, gate_service, gate_boot)
+    local key = gate_key(gate_node, gate_service)
+    local now = self:_monotonic_sec()
+    local prev = self.gate_boots[key]
+    -- 先更新最新记录再让出，避免并发 ping/登录重复触发重连。
+    self.gate_boots[key] = {
+        gate_boot = gate_boot,
+        last_seen = now,
+    }
+    if prev == nil then
+        return
+    end
+    if prev.gate_boot ~= gate_boot then
+        log.warn(
+            "login",
+            "ping",
+            "检测到网关重启 gate_node=%s gate_service=%s old_boot=%s new_boot=%s",
+            gate_node,
+            gate_service,
+            prev.gate_boot,
+            gate_boot
+        )
+        self:_schedule_gate_reconnect(gate_node)
+    elseif (now - prev.last_seen) >= GATE_RECONNECT_GAP_SEC then
+        log.warn(
+            "login",
+            "ping",
+            "失联网关重新接入，刷新集群连接 gate_node=%s gate_service=%s gate_boot=%s",
+            gate_node,
+            gate_service,
+            gate_boot
+        )
+        self:_schedule_gate_reconnect(gate_node)
+    end
+end
+
+---异步单飞重连指定网关集群通道，避免同步阻塞 ping 心跳引发假失联。
+---@param gate_node string
+function Login:_schedule_gate_reconnect(gate_node)
+    if self.reconnecting_gates[gate_node] then
+        return
+    end
+    local run = function()
+        local _guard <close> = setmetatable({ owner = self, gate_node = gate_node }, GATE_RECONNECT_GUARD_MT)
+        local _ = _guard
+        pcall(nodes.reconnect, gate_node)
+        network_rpc.invalidate(gate_node)
+    end
+    self.reconnecting_gates[gate_node] = true
+    if type(skynet.fork) == "function" then
+        skynet.fork(run)
+    else
+        run()
+    end
 end
 
 ---@return table<string, network.RpcAddress>
@@ -279,41 +414,36 @@ function Login:_query_online_stats()
     }
 end
 
----@param gate_node string
----@param gate_service string
----@param old_boot string
-function Login:_notify_gate_lost(gate_node, gate_service, old_boot)
-    local count = self.config.topology.agents_per_game
-    for i = 1, count do
-        network_rpc.send(".agent_" .. i, "gate_lost", gate_node, gate_service, old_boot)
+---@return { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }?
+function Login:_refresh_online_cache()
+    if self.online_cache_refreshing then
+        return self.cached_online_stats
     end
+    self.online_cache_refreshing = true
+    local _guard <close> = setmetatable({ owner = self }, ONLINE_CACHE_GUARD_MT)
+    local _ = _guard
+
+    local stats = self:_query_online_stats()
+    self.cached_online_stats = stats
+    self.cached_online_at = self:_monotonic_sec()
+    return stats
 end
 
-function Login:_check_stale_gates()
-    local now = self:_monotonic_sec()
-    local timeout = self.config.game.gate_timeout_sec
-    local expired = {}
-    for key, entry in pairs(self.gates) do
-        if (now - entry.last_seen) > timeout then
-            expired[#expired + 1] = { key = key, entry = entry }
-        end
+---@return { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }
+function Login:_get_cached_online_stats()
+    -- 已有缓存时登录路径直接只读，刷新统一由 1 秒定时器单飞完成，防止过期瞬间引发并发惊群扇出。
+    if self.cached_online_stats ~= nil then
+        return self.cached_online_stats
     end
-    for i = 1, #expired do
-        local item = expired[i]
-        local entry = item.entry
-        self.last_gate_boots[item.key] = entry.gate_boot
-        self.gates[item.key] = nil
-        log.warn(
-            "login",
-            "gate_timeout",
-            "网关失联超时 gate_node=%s gate_service=%s gate_boot=%s",
-            entry.gate_node,
-            entry.gate_service,
-            entry.gate_boot
-        )
-        network_rpc.invalidate(entry.gate_node)
-        self:_notify_gate_lost(entry.gate_node, entry.gate_service, entry.gate_boot)
+    -- 冷启动首次尚无缓存时走单飞合并：并发首登只发出一次全服查询，其余等待唤醒共享结果。
+    if self.online_cache_refreshing then
+        local co = coroutine.running()
+        self.online_cache_waiters[#self.online_cache_waiters + 1] = co
+        skynet.wait(co)
+        return self.cached_online_stats or { online = 0, loaded = 0, agents = {} }
     end
+    local stats = self:_refresh_online_cache()
+    return stats or { online = 0, loaded = 0, agents = {} }
 end
 
 ---@param account string
@@ -350,12 +480,8 @@ function Login:login(_, req)
         return { ok = false, code = game_error.BAD_REQUEST, error = "invalid login request" }
     end
 
-    if not self.login_bucket:allow() then
-        self.login_fail_total = self.login_fail_total + 1
-        return { ok = false, code = game_error.SERVER_BUSY, error = "login rate limited" }
-    end
-
-    local auth_ok, account_or_err = auth.verify(req.token, self.config.auth)
+    -- 先做廉价 HMAC 验签再扣全局限流桶，防止少量恶意连接发假票据耗尽全服登录配额。
+    local auth_ok, account_or_err = auth.verify(req.token, self.config.auth, self.wall_time_fn)
     if not auth_ok then
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.UNAUTHORIZED, error = tostring(account_or_err or "unauthorized") }
@@ -367,6 +493,11 @@ function Login:login(_, req)
         return { ok = false, code = game_error.VERSION_TOO_OLD, error = "client version too old" }
     end
 
+    if not self.login_bucket:allow() then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "login rate limited" }
+    end
+
     if self.in_flight_accounts[account] then
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.BUSY, error = "login in progress" }
@@ -374,12 +505,6 @@ function Login:login(_, req)
     self.in_flight_accounts[account] = true
     local _guard <close> = setmetatable({ owner = self, account = account }, ACCOUNT_GUARD_MT)
     local _ = _guard
-
-    local stats = self:_query_online_stats()
-    if stats.online >= self.config.game.max_online then
-        self.login_fail_total = self.login_fail_total + 1
-        return { ok = false, code = game_error.SERVER_BUSY, error = "server online limit reached" }
-    end
 
     local find_code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
     if find_code ~= base_error.succ then
@@ -395,6 +520,16 @@ function Login:login(_, req)
             error = "server under maintenance",
             maintain_at = self.maintenance_state.maintain_at,
         }
+    end
+
+    local is_exempt_limit = (type(acc) == "table" and acc.is_gm == true)
+        or self.maintenance_state.whitelist[account] == true
+    if not is_exempt_limit then
+        local stats = self:_get_cached_online_stats()
+        if stats.online >= self.config.game.max_online then
+            self.login_fail_total = self.login_fail_total + 1
+            return { ok = false, code = game_error.SERVER_BUSY, error = "server online limit reached" }
+        end
     end
 
     if acc == nil then
@@ -419,6 +554,14 @@ function Login:login(_, req)
             upsert = true,
             new = true,
         })
+        if upsert_code == base_error.call_fail then
+            -- 多节点同账号并发首次登录时 MongoDB 唯一索引可能抛 E11000，回读一次已建账号。
+            local retry_code, retry_acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
+            if retry_code == base_error.succ and type(retry_acc) == "table" and type(retry_acc.player_id) == "string" then
+                upsert_code = base_error.succ
+                doc = retry_acc
+            end
+        end
         if upsert_code ~= base_error.succ or type(doc) ~= "table" or type(doc.player_id) ~= "string" then
             self.login_fail_total = self.login_fail_total + 1
             return { ok = false, code = game_error.INTERNAL_ERROR, error = "account creation failed" }
@@ -426,7 +569,7 @@ function Login:login(_, req)
         acc = doc
     end
 
-    if acc.ban_until and acc.ban_until > clock.now() then
+    if acc.ban_until and acc.ban_until > self:_wall_time_sec() then
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.BANNED, error = "account banned" }
     end
@@ -442,11 +585,13 @@ function Login:login(_, req)
         }
     end
 
+    self:_observe_gate(req.gate_node, req.gate_service, req.gate_boot)
+
     local player_id = acc.player_id
     local game_node, agent_service = route.locate(player_id, self.config.topology)
     local target = self:_agent_target(game_node, agent_service)
 
-    local rpc_code, res = network_rpc.call(target, "login", {
+    local rpc_code, res = self:_call_agent_auth(target, "login", {
         player_id = player_id,
         account = account,
         gate_node = req.gate_node,
@@ -474,6 +619,19 @@ function Login:login(_, req)
         }
     end
 
+    -- 二次复检封禁状态，封堵“登录在途与封号并发”的竞态窗口。
+    local recheck_code, latest_acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
+    if
+        recheck_code == base_error.succ
+        and type(latest_acc) == "table"
+        and latest_acc.ban_until
+        and latest_acc.ban_until > self:_wall_time_sec()
+    then
+        network_rpc.call(target, "kick", player_id, game_error.KICK_BANNED, true, "account banned")
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.BANNED, error = "account banned" }
+    end
+
     self.login_ok_total = self.login_ok_total + 1
     audit.emit("login", {
         player_id = player_id,
@@ -496,13 +654,31 @@ end
 ---@param req table
 ---@return table
 function Login:reconnect(_, req)
-    if type(req) ~= "table" or type(req.player_id) ~= "string" or req.player_id == "" then
+    if
+        type(req) ~= "table"
+        or type(req.player_id) ~= "string"
+        or req.player_id == ""
+        or #req.player_id > MAX_PLAYER_ID_BYTES
+        or type(req.gate_node) ~= "string"
+        or req.gate_node == ""
+        or type(req.gate_service) ~= "string"
+        or req.gate_service == ""
+        or type(req.gate_boot) ~= "string"
+        or req.gate_boot == ""
+        or type(req.session_id) ~= "number"
+    then
         return { ok = false, code = game_error.BAD_REQUEST, error = "invalid reconnect request" }
     end
 
+    if not self.reconnect_bucket:allow() then
+        return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect rate limited" }
+    end
+
+    self:_observe_gate(req.gate_node, req.gate_service, req.gate_boot)
+
     local game_node, agent_service = route.locate(req.player_id, self.config.topology)
     local target = self:_agent_target(game_node, agent_service)
-    local rpc_code, res = network_rpc.call(target, "reconnect", req)
+    local rpc_code, res = self:_call_agent_auth(target, "reconnect", req)
     if rpc_code ~= base_error.succ then
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "agent reconnect rpc failed" }
     end
@@ -532,45 +708,7 @@ function Login:ping(_, gate_node, gate_service, gate_boot, remote_topo_hash)
     assert(type(gate_service) == "string" and gate_service ~= "", "gate_service 必须是非空字符串")
     assert(type(gate_boot) == "string" and gate_boot ~= "", "gate_boot 必须是非空字符串")
 
-    local key = gate_key(gate_node, gate_service)
-    local prev = self.gates[key]
-    local last_boot = self.last_gate_boots[key]
-
-    -- 先刷新活跃网关与最近 boot，避免 nodes.reconnect 让出期间被重复触发或误判超时。
-    self.gates[key] = {
-        gate_node = gate_node,
-        gate_service = gate_service,
-        gate_boot = gate_boot,
-        last_seen = self:_monotonic_sec(),
-    }
-    self.last_gate_boots[key] = gate_boot
-
-    if prev and prev.gate_boot ~= gate_boot then
-        log.warn(
-            "login",
-            "ping",
-            "检测到网关重启 gate_node=%s gate_service=%s old_boot=%s new_boot=%s",
-            gate_node,
-            gate_service,
-            prev.gate_boot,
-            gate_boot
-        )
-        nodes.reconnect(gate_node)
-        network_rpc.invalidate(gate_node)
-        self:_notify_gate_lost(gate_node, gate_service, prev.gate_boot)
-    elseif prev == nil and last_boot ~= nil then
-        log.warn(
-            "login",
-            "ping",
-            "失联网关重新接入，刷新集群连接 gate_node=%s gate_service=%s old_boot=%s new_boot=%s",
-            gate_node,
-            gate_service,
-            last_boot,
-            gate_boot
-        )
-        nodes.reconnect(gate_node)
-        network_rpc.invalidate(gate_node)
-    end
+    self:_observe_gate(gate_node, gate_service, gate_boot)
 
     return {
         game_node = self.config.node.name,
@@ -617,8 +755,11 @@ function Login:_commit_ban(acc, until_ts, message)
         return false, game_error.INTERNAL_ERROR, "update ban_until failed"
     end
 
-    if until_ts > clock.now() and type(acc.player_id) == "string" and acc.player_id ~= "" then
-        push.kick(acc.player_id, game_error.KICK_BANNED, true, message or "account banned")
+    if until_ts > self:_wall_time_sec() and type(acc.player_id) == "string" and acc.player_id ~= "" then
+        local kick_code = push.kick(acc.player_id, game_error.KICK_BANNED, true, message or "account banned")
+        if kick_code ~= nil and kick_code ~= base_error.succ then
+            log.warn("login", "ban_kick", "封禁后踢人通知失败 player_id=%s code=%s", acc.player_id, tostring(kick_code))
+        end
     end
 
     audit.emit("ban", {
@@ -793,6 +934,7 @@ function Login:_gm_kick_all(args)
         ok = true,
         result = {
             kicked = total_kicked,
+            failed = failed,
         },
     }
 end
@@ -909,6 +1051,21 @@ function Login:_gm_maintenance(args)
         whitelist = args.whitelist,
     })
 
+    -- 多 game 节点部署下向所有对端 @login 同步维护状态，避免网关轮询到未开启维护的节点绕过拦截。
+    local peer_targets = self:_peer_login_targets()
+    if next(peer_targets) ~= nil then
+        local peer_results = network_rpc.select_call(peer_targets, GM_FANOUT_TIMEOUT_TICKS, "sync_maintenance",
+            args.enabled, {
+                maintain_at = maintain_at,
+                whitelist = args.whitelist,
+            })
+        for peer_name, item in pairs(peer_results) do
+            if item.code ~= base_error.succ then
+                log.warn("login", "gm_maintenance", "同步维护态到对端失败 node=%s code=%s", peer_name, tostring(item.code))
+            end
+        end
+    end
+
     if args.notify == true and type(args.content) == "string" and args.content ~= "" then
         push.broadcast("SystemNoticePush", {
             title = args.title or "",
@@ -917,6 +1074,32 @@ function Login:_gm_maintenance(args)
     end
 
     return { ok = true, result = state }
+end
+
+---@param _ base.CommandContext?
+---@param enabled boolean
+---@param opts { maintain_at: integer?, whitelist: table? }?
+---@return game.MaintenanceState
+function Login:sync_maintenance(_, enabled, opts)
+    return self:maintenance(nil, enabled, opts)
+end
+
+---@param _ base.CommandContext?
+---@param names string[]?
+---@return table
+function Login:sync_reload_data(_, names)
+    local data_dir = self.config and self.config.data and self.config.data.dir
+    if type(data_dir) ~= "string" or data_dir == "" then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "data.dir not configured" }
+    end
+    local ok_reload, reloaded_or_err, extra_err = pcall(datatable.reload, data_dir, names)
+    if not ok_reload then
+        return { ok = false, code = game_error.BAD_REQUEST, error = tostring(reloaded_or_err) }
+    end
+    if reloaded_or_err == nil or reloaded_or_err == false then
+        return { ok = false, code = game_error.BAD_REQUEST, error = tostring(extra_err or "reload_data failed") }
+    end
+    return { ok = true, reloaded = reloaded_or_err }
 end
 
 ---@param args table
@@ -945,30 +1128,43 @@ function Login:_gm_reload_data(args)
         end
     end
 
-    local data_dir = self.config and self.config.data and self.config.data.dir
-    if type(data_dir) ~= "string" or data_dir == "" then
-        return { ok = false, code = game_error.INTERNAL_ERROR, error = "data.dir not configured" }
+    local local_res = self:sync_reload_data(nil, names)
+    if not local_res.ok then
+        return local_res
     end
 
-    local ok_reload, reloaded_or_err, extra_err = pcall(datatable.reload, data_dir, names)
-    if not ok_reload then
-        return { ok = false, code = game_error.BAD_REQUEST, error = tostring(reloaded_or_err) }
+    local peer_targets = self:_peer_login_targets()
+    if next(peer_targets) ~= nil then
+        local peer_results = network_rpc.select_call(peer_targets, GM_FANOUT_TIMEOUT_TICKS, "sync_reload_data", names)
+        local failed_nodes = {}
+        for peer_name, item in pairs(peer_results) do
+            if item.code ~= base_error.succ or type(item.value) ~= "table" or item.value.ok ~= true then
+                failed_nodes[#failed_nodes + 1] = peer_name
+                log.warn("login", "gm_reload_data", "对端热更配表失败 node=%s code=%s", peer_name, tostring(item.code))
+            end
+        end
+        if #failed_nodes > 0 then
+            table.sort(failed_nodes)
+            return {
+                ok = false,
+                code = game_error.INTERNAL_ERROR,
+                error = "peer reload_data failed: " .. table.concat(failed_nodes, ","),
+            }
+        end
     end
-    if reloaded_or_err == nil or reloaded_or_err == false then
-        return { ok = false, code = game_error.BAD_REQUEST, error = tostring(extra_err or "reload_data failed") }
-    end
+
     return {
         ok = true,
         result = {
-            reloaded = reloaded_or_err,
+            reloaded = local_res.reloaded,
         },
     }
 end
 
----@param args table
+---@param _ base.CommandContext?
+---@param level string
 ---@return table
-function Login:_gm_log_level(args)
-    local level = args.level
+function Login:sync_log_level(_, level)
     if type(level) ~= "string" or not VALID_LOG_LEVELS[level] then
         return { ok = false, code = game_error.BAD_REQUEST, error = "level must be debug, info, warn, or error" }
     end
@@ -980,6 +1176,41 @@ function Login:_gm_log_level(args)
         ok = true,
         result = type(res) == "table" and res or { level = level },
     }
+end
+
+---@param args table
+---@return table
+function Login:_gm_log_level(args)
+    local local_res = self:sync_log_level(nil, args.level)
+    if not local_res.ok then
+        return local_res
+    end
+    local peer_targets = self:_peer_login_targets()
+    if next(peer_targets) ~= nil then
+        local peer_results = network_rpc.select_call(peer_targets, GM_FANOUT_TIMEOUT_TICKS, "sync_log_level", args.level)
+        for peer_name, item in pairs(peer_results) do
+            if item.code ~= base_error.succ then
+                log.warn("login", "gm_log_level", "同步日志级别到对端失败 node=%s code=%s", peer_name, tostring(item.code))
+            end
+        end
+    end
+    return local_res
+end
+
+---@param _ base.CommandContext?
+---@param offset_sec integer
+---@return table
+function Login:sync_clock_offset(_, offset_sec)
+    local env_name = self.config and self.config.runtime and self.config.runtime.env
+    if env_name == "prod" or type(env_name) ~= "string" or env_name == "" then
+        return { ok = false, code = game_error.FORBIDDEN, error = "clock_offset forbidden in prod" }
+    end
+    local parsed = to_exact_integer(offset_sec)
+    if parsed == nil then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "offset_sec must be an integer" }
+    end
+    clock.set_offset(parsed, env_name)
+    return { ok = true, offset_sec = clock.get_offset(), now = clock.now() }
 end
 
 ---@param args table
@@ -999,6 +1230,7 @@ function Login:_gm_clock_offset(args)
     end
     local trigger_rollover = args.trigger_rollover ~= false
 
+    local prev_offset = clock.get_offset()
     clock.set_offset(offset_sec, env_name)
 
     local targets = self:_all_agent_targets()
@@ -1024,14 +1256,29 @@ function Login:_gm_clock_offset(args)
         end
     end
     if failed > 0 and updated == 0 then
+        clock.set_offset(prev_offset, env_name)
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "set_clock_offset rpc failed" }
     end
+
+    -- 同步对端 game 节点的 @login 逻辑时钟偏移，保持全集群时间一致（在线 PingReq 由 agent 直接回复）。
+    local peer_targets = self:_peer_login_targets()
+    if next(peer_targets) ~= nil then
+        local peer_results = network_rpc.select_call(peer_targets, GM_FANOUT_TIMEOUT_TICKS, "sync_clock_offset",
+            offset_sec)
+        for peer_name, item in pairs(peer_results) do
+            if item.code ~= base_error.succ then
+                log.warn("login", "gm_clock_offset", "同步时钟偏移到对端 login 失败 node=%s code=%s", peer_name, tostring(item.code))
+            end
+        end
+    end
+
     return {
         ok = true,
         result = {
             offset_sec = clock.get_offset(),
             now = clock.now(),
             agents_updated = updated,
+            agents_failed = failed,
             rolled_day = rolled_day,
             rolled_week = rolled_week,
         },
@@ -1152,14 +1399,8 @@ end
 function Login:metrics(service_label)
     local reg = Metrics:new({ service = service_label })
     reg:define("login_requests_total", "counter", "Total number of login attempts processed")
-    reg:define("login_gates_connected", "gauge", "Number of active gate nodes reporting heartbeats")
     reg:inc("login_requests_total", { status = "ok" }, self.login_ok_total)
     reg:inc("login_requests_total", { status = "fail" }, self.login_fail_total)
-    local gate_count = 0
-    for _ in pairs(self.gates) do
-        gate_count = gate_count + 1
-    end
-    reg:set("login_gates_connected", nil, gate_count)
     return reg:export()
 end
 

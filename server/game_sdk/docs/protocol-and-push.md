@@ -48,7 +48,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
   - 返回 `topology.game_nodes[node_idx]`、`"agent_" .. agent_idx`、`agent_idx`。
 - **拓扑一致性校验（`topology_hash`）**：
   - `route.topology_hash(topology)` 对 `table.concat(topology.game_nodes, ",") .. "|" .. tostring(topology.agents_per_game)` 计算 FNV-1a 32 位哈希并格式化为 8 位小写十六进制字符串（`%08x`）。
-  - `ws_gate` 每次向各 `game` 节点的 `@login` 发送 `ping` 心跳时附带本地 `topology_hash`，`login` 比对不一致时返回 `topology_match = false`，`ws_gate` 立即打印告警日志，尽早暴露双边拓扑漂移。
+  - `ws_gate` 每次向各 `game` 节点的 `@login` 发送 `ping` 心跳时附带本地 `topology_hash`，`login` 比对不一致时返回 `topology_match = false`，`ws_gate` 立即打印告警日志、标记该节点不健康并隔离其会话，防止双边拓扑漂移引发分裂路由。
 
 ---
 
@@ -64,7 +64,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
   - `agent` 收到推送后在玩家串行队列内调用 `player:send_raw_push`，统一分配单调 `sid` 并写入断线重连回放环（在线或宽限期玩家均可接收并入环）。
   - 下行帧进入按 `(gate_node, gate_service, gate_boot)` 分桶的 `outbox` 微批缓冲区：累计达 `OUTBOX_FLUSH_BYTES = 32768` 立即发送，否则在当前事件循环通过单次 `skynet.fork` 合并打包为一条 `@gate:deliver` 集群消息。
   - `agent:send_kick` 在发出 `@gate:kick` 前先冲刷同一网关桶的 `outbox`，保证前置响应/推送不会被踢人帧超车。
-- **架构红线**：直接向 `@gate` 发送 `deliver` / `kick` 仅允许存在于 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/`；其余代码必须调用 `game.push` 或玩家模块自身的 `self:send()`。
+- **架构红线**：直接向 `@gate` 发送 `deliver` / `kick` 仅允许存在于 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/`（不含 `player/modules/` 业务玩家模块）；其余代码必须调用 `game.push` 或玩家模块自身的 `self:send()`。
 
 ---
 
@@ -88,29 +88,30 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 ### 5.1 会话状态机与单调 `session_id`
 
 - 每个连接建连时分配进程内单调递增的 `session_id`（`Session._state.next_session_id` 热修保活），**绝不直接拿操作系统会复用的 `fd` 当会话标识**，彻底消除 fd ABA 串流风险。
-- 状态转换：`connected` → `authing`（`begin_auth`）→ `online`（`bind_online`）→ `closed`（幂等 `mark_closed`）；认证失败回退到 `connected`（`cancel_auth` 保留原 `connected_at`，防止反复登录失败绕过 `login_timeout_sec`）。
-- **`can_deliver()` 覆盖 `authing | online`**：`agent` 在返回 `login`/`reconnect` RPC 结果之前就会异步发回 `LoginRes`/`ReconnectRes`，此时网关会话仍在 `authing` 态；允许 `authing` 接收下行帧可彻底消除首包竞态丢包。
-- **鉴权中段断连补偿**：当 `login`/`reconnect` RPC 返回成功，但网关发现连接在途已关闭或正在关服时，立即向目标 `agent` 发送补偿 `disconnect`，防止玩家在线态泄漏。
+- 状态转换：`connected` → `authing`（`begin_auth`）→ `online`（`bind_online`）→ `closed`（幂等 `mark_closed`）；任何认证失败回退到 `connected` 时均轮换 `session_id`（`cancel_auth` 保留原 `connected_at`），防止迟到帧串号或同连接重试自踢。
+- **`can_deliver()` 覆盖 `authing | online`**：`agent` 在返回 `login`/`reconnect` RPC 结果之前就会异步发回 `LoginRes`/`ReconnectRes`，此时网关会话仍在 `authing` 态；若 `deliver` 到达时目标 `session_id` 已不存在或 `gate_boot` 不匹配，直接静默丢弃。
+- **在线心跳透传**：未登录连接的 `PingReq` 由 `ws_gate` 本地回复；进入 `online` 态后，`PingReq` 直接转发给目标 `agent`，由 `agent` 刷新玩家活跃租约并返回逻辑时钟 `PingRes(sid=0)`。
+- **断线通知仅为可选优化**：客户端关闭连接或鉴权中段断连时，`ws_gate` 尽力向目标 `agent` 发送 `disconnect` 以便尽快解绑会话；即使通知因网络故障或进程崩溃丢失，`agent` 侧单一活动租约也会在 `session_timeout_sec` 后自动回收，不依赖断线通知必达。
 
 ### 5.2 FIFO 保序、限流与慢消费者保护
 
 - **严格 FIFO**：`_on_message` 直接在单连接 WebSocket 读协程中按序执行，**严禁**逐帧 `skynet.fork` 破坏客户端上行保序。
 - **全量防护配置**（默认见 [gate/etc/cfg/common.lua](../../gate/etc/cfg/common.lua)，环境变量覆盖见 [gate/etc/cfg/schema.lua](../../gate/etc/cfg/schema.lua)）：
-  - `max_connections = 4096`（含 `active_count + pending_count`，超限对未 `socket.start` 的连接调用 `socket.close_fd` 零泄漏拒绝）
+  - `max_connections = 4096`（含 `active_count + pending_count`，超限对未 `socket.start` 的连接调用 `socket.close_fd` 零泄漏拒绝）；`max_connections_per_ip = 256`（单 IP 并发连接上限，`0` 为不限制）
   - `max_frame_bytes = 65536`（Skynet 上限 256 KiB）
-  - `rate_capacity = 30`、`rate_per_sec = 15`（单连接 `TokenBucket`，覆盖含 `PingReq` 在内的全部请求）
-  - `max_violations = 5`（非二进制帧、超长帧、短帧、`seq <= 0`、`code ~= 0`、未知请求、非法 `PingReq`/`LoginReq`/`ReconnectReq` 均累加，达阈值触发 `KICK_PROTOCOL_ERROR` 致命踢出）
+  - `rate_capacity = 30`、`rate_per_sec = 15`（单连接 `TokenBucket`，覆盖含 `PingReq` 与 WebSocket 原生 `ping` 帧在内的全部请求；连续限流达 `max_violations` 次将踢出）
+  - `max_violations = 5`（非二进制帧、超长帧、短帧、`seq <= 0`、`code ~= 0`、未知请求、非法 `PingReq`/`LoginReq`/`ReconnectReq`、鉴权拒绝与 WS `ping` 洪泛均累加，达阈值触发 `KICK_PROTOCOL_ERROR` 致命踢出）
   - `login_timeout_sec = 10`、`idle_timeout_sec = 60`（1 秒定时扫描清理，触发 `KICK_IDLE_TIMEOUT` 可重连踢出）
   - **慢消费者保护**：收到 Skynet `websocket` 的 `warning` 写缓冲积压回调时，立即调用 `socket.shutdown(fd)` 并按 `KICK_SLOW_CONSUMER` 清理断开，且所有异步断连均附带 1 秒 `socket.shutdown` 超时兜底，避免半开连接永久阻塞 `socket.close`（参见底座 [SB-002](../../skynet_base/LESSONS.md#sb-002)）。
-- **真实客户端 IP 解析**：`gate.ws.trust_proxy` 默认 `false`（直接取对端 TCP 地址，防止客户端伪造头）；仅当位于受控反向代理后显式开启 `trust_proxy = true` 时，才按 `X-Real-IP` → `X-Forwarded-For` 首段提取客户端 IP。
+- **真实客户端 IP 解析**：`gate.ws.trust_proxy` 默认 `false`（直接取对端 TCP 地址，防止客户端伪造头）；仅当位于受控反向代理后显式开启 `trust_proxy = true` 时，才按 `X-Real-IP` → `X-Forwarded-For` 最右侧代理追加段提取并校验合法 IP。
 
-### 5.3 `gate_boot` 隔离与 `gate ↔ game` 双向保活
+### 5.3 `gate_boot` 隔离与 `gate ↔ game` 健康探测
 
 - `ws_gate` 启动时用 CSPRNG 生成进程唯一 `boot_id`（`crypto.random_hex(16)`），`login` 同样生成 `game_boot`。
 - `ws_gate` 发给 `game` 的所有消息（`login`、`reconnect`、`client`、`disconnect`、`ping`）均携带 `(gate_node, gate_service, gate_boot, session_id)`；`agent` 回传的 `deliver`/`kick` 必须携带对应 `gate_boot`。
-- **重启隔离**：若 `gate` 崩溃重启，`session_id` 从 `1` 重新计数，但新实例拥有全新 `boot_id`：
+- **重启隔离与集群重连（SB-002）**：若 `gate` 崩溃重启，`session_id` 从 `1` 重新计数，但新实例拥有全新 `boot_id`：
   - 旧 `agent` 在途延迟发往旧 `gate_boot` 的 `deliver`/`kick` 会被新 `ws_gate` 因 `gate_boot ~= self.boot_id` 直接静默丢弃，**绝不会串流到新玩家连接**。
-  - `ws_gate` 按 `ping_interval_sec = 5` 向各 `game` 节点的 `@login` 探活：
-    - `login` 发现同一网关的 `gate_boot` 变化或超过 `game.gate_timeout_sec`（默认 `25s`）无心跳时，执行 `nodes.reconnect` + `network_rpc.invalidate`，并向本节点全部 `agent` 发送 `gate_lost(gate_node, gate_service, old_boot)`，将受影响玩家平滑转入宽限期并清空旧 `outbox`。
-    - `ws_gate` 发现某 `game` 节点的 `game_boot` 变化或连续探活失败达 `fail_threshold = 3` 时，将该节点标记不健康、触发 `nodes.reconnect` 重连，并向绑定该节点的在线连接发送 `KickPush(KICK_SERVER_RESTARTED, fatal=false)` 通知客户端重连恢复。
-- **优雅停机**：`Gate:close()` 停止监听与定时器、释放 pending fd，向全部活跃连接发送 `KickPush(KICK_GATE_SHUTDOWN, fatal=false)` 并通知 `agent` 进入宽限期。
+  - `ws_gate` 启动后立即异步首探，并按 `ping_interval_sec = 5` 向各 `game` 节点的 `@login` 探活：
+    - `login` 发现同一网关的 `gate_boot` 变更或长时间静默恢复时，仅异步单飞刷新对应网关集群通道（`nodes.reconnect` + `network_rpc.invalidate`），不维护网关黑名单或向 `agent` 广播断线。
+    - `ws_gate` 连续探活失败达 `fail_threshold = 3` 或收到 `topology_match == false` 时，将目标 `game` 节点标记不健康（新登录避开该节点）并异步单飞重连（单次 `ping` 超时不提前拆断健康集群连接）；仅当观测到 `game_boot` 变更（确认目标 `game` 已重启）时，向绑定该节点的在线连接发送 `KickPush(KICK_SERVER_RESTARTED, fatal=false)` 引导客户端重登。
+- **优雅停机**：`Gate:close()` 停止监听与定时器、释放 pending fd，向全部活跃连接发送 `KickPush(KICK_GATE_SHUTDOWN, fatal=false)` 并尽力通知 `agent` 解绑会话。

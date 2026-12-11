@@ -69,6 +69,7 @@ function Schema.env(loader)
     local ws_path = loader.env("GATE_WS_PATH")
     local trust_proxy = env_boolean(loader, "GATE_WS_TRUST_PROXY")
     local max_connections = loader.env_number("GATE_WS_MAX_CONNECTIONS")
+    local max_connections_per_ip = loader.env_number("GATE_WS_MAX_CONNECTIONS_PER_IP")
     local max_frame_bytes = loader.env_number("GATE_WS_MAX_FRAME_BYTES")
     local login_timeout_sec = loader.env_number("GATE_WS_LOGIN_TIMEOUT_SEC")
     local idle_timeout_sec = loader.env_number("GATE_WS_IDLE_TIMEOUT_SEC")
@@ -89,6 +90,9 @@ function Schema.env(loader)
     end
     if max_connections ~= nil then
         ws.max_connections = max_connections
+    end
+    if max_connections_per_ip ~= nil then
+        ws.max_connections_per_ip = max_connections_per_ip
     end
     if max_frame_bytes ~= nil then
         ws.max_frame_bytes = max_frame_bytes
@@ -147,6 +151,9 @@ function Schema.validate(config, loader)
     assert(path:sub(1, 1) == "/", "服务器配置 gate.ws.path 必须以 / 开头")
     loader.boolean_field(ws.trust_proxy, "gate.ws.trust_proxy")
     loader.integer_field(ws.max_connections, "gate.ws.max_connections", 1)
+    if ws.max_connections_per_ip ~= nil then
+        loader.integer_field(ws.max_connections_per_ip, "gate.ws.max_connections_per_ip", 0)
+    end
     loader.integer_field(ws.max_frame_bytes, "gate.ws.max_frame_bytes", MIN_FRAME_BYTES, MAX_SKYNET_WS_FRAME_BYTES)
     finite_number_field(ws.login_timeout_sec, "gate.ws.login_timeout_sec", false)
     finite_number_field(ws.idle_timeout_sec, "gate.ws.idle_timeout_sec", false)
@@ -159,6 +166,9 @@ function Schema.validate(config, loader)
     loader.integer_field(liveness.fail_threshold, "gate.liveness.fail_threshold", 1)
 
     local cluster = loader.table_field(config.cluster, "cluster")
+    if cluster.port ~= nil then
+        loader.integer_field(cluster.port, "cluster.port", 1, 65535)
+    end
     local peers = loader.table_field(cluster.peers, "cluster.peers")
     local topology = loader.table_field(config.topology, "topology")
     local game_nodes = loader.table_field(topology.game_nodes, "topology.game_nodes")

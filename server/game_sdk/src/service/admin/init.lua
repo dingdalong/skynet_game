@@ -11,6 +11,7 @@ local PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 local DEFAULT_METRICS_CACHE_SEC = 1
 local DEFAULT_METRICS_TIMEOUT_TICKS = 500
 local DEFAULT_SIGNATURE_WINDOW_SEC = 60
+local GM_RPC_TIMEOUT_TICKS = 1500
 
 local ERROR_NAME_TO_HTTP_STATUS = {
     BAD_REQUEST = 400,
@@ -172,7 +173,9 @@ function Admin:_handle_metrics()
 
     local rpc = self:_rpc()
     local ok, err_or_reason, rendered = xpcall(function()
-        local code, families = rpc.call_timeout(".main", self.metrics_timeout_ticks, "metrics")
+        local code, families = rpc.call_timeout(".main", self.metrics_timeout_ticks, "metrics", {
+            timeout_ticks = self.metrics_timeout_ticks,
+        })
         if code ~= base_error.succ then
             return code == base_error.timeout and "metrics_timeout" or "metrics_failed", nil
         end
@@ -216,6 +219,14 @@ end
 function Admin:_handle_gm(req)
     local ok, verify_err = assert(self.verifier):verify(req)
     if not ok then
+        log.warn(
+            "admin",
+            "gm_auth",
+            "GM 验签失败 path=%s remote=%s err=%s",
+            tostring(req.path or req.raw_path or ""),
+            tostring(req.remote_addr or ""),
+            tostring(verify_err or "unauthorized")
+        )
         return HttpServer.json_response(401, {
             ok = false,
             error = verify_err or "unauthorized",
@@ -237,7 +248,12 @@ function Admin:_handle_gm(req)
 
     local command = req.params and req.params.command or ""
     local rpc = self:_rpc()
-    local rpc_code, res = rpc.call(assert(self.gm_service), "gm_execute", command, args)
+    local rpc_code, res
+    if type(rpc.call_timeout) == "function" then
+        rpc_code, res = rpc.call_timeout(assert(self.gm_service), GM_RPC_TIMEOUT_TICKS, "gm_execute", command, args)
+    else
+        rpc_code, res = rpc.call(assert(self.gm_service), "gm_execute", command, args)
+    end
     if rpc_code == base_error.timeout then
         return HttpServer.json_response(504, {
             ok = false,

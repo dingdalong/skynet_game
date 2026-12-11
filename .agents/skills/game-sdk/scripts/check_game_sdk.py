@@ -230,7 +230,8 @@ def iter_rpc_calls(code_text: str) -> list[tuple[int, str]]:
                 depth -= 1
             i += 1
         args_text = code_text[match.end() : max(match.end(), i - 1)]
-        calls.append((lineno, args_text))
+        end_lineno = code_text.count("\n", 0, max(match.end(), i - 1)) + 1
+        calls.append((lineno, end_lineno, args_text))
     return calls
 
 
@@ -249,8 +250,9 @@ def check_redlines(errors: list[str]) -> int:
             code_lines = code_text.splitlines()
 
             allow_ws = rel_repo.startswith(WEBSOCKET_ALLOWED_PREFIXES)
-            allow_gate_direct = rel_repo.startswith(GATE_DELIVER_KICK_ALLOWED_PREFIXES)
             in_player_module = rel_repo.startswith(PLAYER_MODULES_PREFIX)
+            allow_gate_direct = rel_repo.startswith(GATE_DELIVER_KICK_ALLOWED_PREFIXES) and not in_player_module
+            rpc_calls = iter_rpc_calls(code_text) if not allow_gate_direct else []
 
             for lineno, code_line in enumerate(code_lines, start=1):
                 raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else code_line.strip()
@@ -290,7 +292,7 @@ def check_redlines(errors: list[str]) -> int:
                         )
 
             if not allow_gate_direct:
-                for lineno, args_text in iter_rpc_calls(code_text):
+                for lineno, _end_lineno, args_text in rpc_calls:
                     raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else ""
                     if DELIVER_LIT_RE.search(args_text):
                         errors.append(

@@ -462,7 +462,7 @@ describe("gate node", function()
         assert.are.equal("203.0.113.8", s2.ip)
 
         local s3 = h_proxy.connect_client(12, "10.0.0.5:43212", {
-            ["x-forwarded-for"] = "198.51.100.7, 10.0.0.1",
+            ["x-forwarded-for"] = "203.0.113.99, 198.51.100.7",
         })
         assert.are.equal("198.51.100.7", s3.ip)
 
@@ -820,7 +820,7 @@ describe("gate node", function()
         assert.are.equal(1, h.service.kicks_total.KICK_SLOW_CONSUMER)
     end)
 
-    it("探活连续失败触发 reconnect/invalidate 与踢人，game_boot 变更踢出对应节点玩家", function()
+    it("探活连续失败标记不健康并触发重连，game_boot 变更踢出对应节点玩家", function()
         local ping_mode = "fail"
         local remote_boot = "boot-v1"
         local topo_match = true
@@ -859,43 +859,51 @@ describe("gate node", function()
         s1:begin_auth(100)
         s1:bind_online("100020", "game", "agent_1", 100)
 
-        -- 失败 #1 与 #2：触发 reconnect + invalidate，但尚不踢出
+        -- 失败 #1 与 #2（timeout）：不误拆健康集群连接，也尚不标记不健康
         h.service:_probe_game_node("game")
         h.service:_probe_game_node("game")
-        assert.are.equal(2, #h.state.reconnects)
-        assert.are.equal(2, #h.state.invalidates)
+        assert.are.equal(0, #h.state.reconnects)
+        assert.are.equal(0, #h.state.invalidates)
         assert.is_false(s1.closed)
         assert.is_true(h.service.game_liveness.game.healthy)
 
-        -- 失败 #3：标记不健康并踢出该 game 节点所有会话
+        -- 失败 #3：达到阈值，标记不健康并触发 reconnect + invalidate（不因短暂网络抖动批量踢出既有在线连接）
         h.service:_probe_game_node("game")
         assert.is_false(h.service.game_liveness.game.healthy)
-        assert.is_true(s1.closed)
+        assert.is_false(s1.closed)
+        assert.are.equal(1, #h.state.reconnects)
+        assert.are.equal(1, #h.state.invalidates)
         assert.are.equal(0, #h.state.rpc_sends)
-        local kick1 = protocol.decode_payload("KickPush", protocol.decode_frame(h.state.sent_frames[1].frame).payload)
-        assert.are.equal(game_error.KICK_SERVER_RESTARTED, kick1.reason)
-        assert.is_false(kick1.fatal)
 
         -- 不健康期间新登录返回 503
         local s2 = h.connect_client(71)
         h.service:_on_message(71, protocol.encode_request("LoginReq", { token = "x" }, 1), "binary")
-        local busy_frame = protocol.decode_frame(h.state.sent_frames[2].frame)
+        local busy_frame = protocol.decode_frame(h.state.sent_frames[1].frame)
         assert.are.equal(game_error.SERVER_BUSY, busy_frame.code)
 
-        -- 恢复后记录 boot-v1，并在 topology_match=false 时记录告警；boot 变为 boot-v2 时踢出在线会话
+        -- 恢复后遇到 topology_match=false 时隔离不健康；恢复匹配后记录 boot-v1，boot 变为 boot-v2（确认 game 重启）时踢出在线会话
         ping_mode = "ok"
         topo_match = false
         h.service:_probe_game_node("game")
-        assert.is_true(h.service.game_liveness.game.healthy)
+        assert.is_false(h.service.game_liveness.game.healthy)
         assert.is_true(#h.state.warnings > 0)
+
+        topo_match = true
+        h.service:_probe_game_node("game")
+        assert.is_true(h.service.game_liveness.game.healthy)
+        assert.are.equal("boot-v1", h.service.game_liveness.game.game_boot)
 
         s2:begin_auth(105)
         s2:bind_online("100021", "game", "agent_1", 105)
         remote_boot = "boot-v2"
-        topo_match = true
         h.service:_probe_game_node("game")
+        assert.is_true(s1.closed)
         assert.is_true(s2.closed)
+        assert.are.equal(0, #h.state.rpc_sends)
         assert.are.equal(2, h.service.kicks_total.KICK_SERVER_RESTARTED)
+        local kick1 = protocol.decode_payload("KickPush", protocol.decode_frame(h.state.sent_frames[2].frame).payload)
+        assert.are.equal(game_error.KICK_SERVER_RESTARTED, kick1.reason)
+        assert.is_false(kick1.fatal)
     end)
 
     it("websocket.accept 异常退出无条件清理会话并通知 agent；关服与指标符合契约", function()
@@ -1360,7 +1368,7 @@ describe("gate node", function()
         assert.are.equal(0, timers_created)
     end)
 
-    it("ReconnectReq 超时补偿 disconnect 且轮换 session_id；call_fail 与探活采用异步单飞重连且先标不健康再重连", function()
+    it("ReconnectReq 超时轮换 session_id；call_fail 与探活采用异步单飞重连且在线 PingReq 转发给 agent", function()
         local rpc_mode = "reconnect_timeout"
         local h
         h = setup_gate({
@@ -1397,8 +1405,7 @@ describe("gate node", function()
             h.scope:restore()
         end)
 
-        -- 1. login_timeout_sec = 2 时 auth call_timeout 保底 300 ticks；ReconnectReq 超时补偿 disconnect、轮换 session_id 且不重连
-        local target_node, target_agent = route.locate("100200", h.cfg.topology)
+        -- 1. login_timeout_sec = 2 时 auth call_timeout 保底 300 ticks；ReconnectReq 超时轮换 session_id 且不重连
         local s1 = h.connect_client(201)
         local s1_old_id = s1.session_id
         h.service:_on_message(
@@ -1418,17 +1425,11 @@ describe("gate node", function()
         assert.are.same({}, h.state.reconnects)
         assert.are.same({}, h.state.invalidates)
         assert.are.equal(0, #h.state.deferred_forks)
-        assert.are.equal(1, #h.state.rpc_sends)
-        assert.are.equal("disconnect", h.state.rpc_sends[1].method)
-        assert.are.equal(target_node, h.state.rpc_sends[1].target.node)
-        assert.are.equal("@" .. target_agent, h.state.rpc_sends[1].target.service)
-        assert.are.equal("100200", h.state.rpc_sends[1].args[1])
-        assert.are.equal(s1_old_id, h.state.rpc_sends[1].args[5])
+        assert.are.equal(0, #h.state.rpc_sends)
 
-        -- 2. ReconnectReq 超时且客户端在途断连时，仍补发旧 session_id 的 disconnect
+        -- 2. ReconnectReq 超时且客户端在途断连时会话正常关闭
         rpc_mode = "reconnect_timeout_closed"
         local s2 = h.connect_client(202)
-        local s2_old_id = s2.session_id
         h.service:_on_message(
             202,
             protocol.encode_request("ReconnectReq", {
@@ -1439,9 +1440,6 @@ describe("gate node", function()
             "binary"
         )
         assert.is_true(s2.closed)
-        assert.are.equal(2, #h.state.rpc_sends)
-        assert.are.equal("disconnect", h.state.rpc_sends[2].method)
-        assert.are.equal(s2_old_id, h.state.rpc_sends[2].args[5])
 
         -- 3. LoginReq 遇 call_fail：先回 SERVER_BUSY，仅异步单飞触发一次 invalidate + reconnect
         rpc_mode = "login_call_fail"
@@ -1460,30 +1458,129 @@ describe("gate node", function()
         assert.are.same({ "game" }, h.state.invalidates)
         assert.are.same({ "game" }, h.state.reconnects)
 
-        -- 重试登录使用轮换后的新 session_id 正常绑定在线
+        -- 重试登录使用轮换后的新 session_id 正常绑定在线，随后在线态 PingReq 转发给 agent（不由 gate 本地拦截）
         rpc_mode = "ok"
         local retry_id = s3.session_id
         h.service:_on_message(203, protocol.encode_request("LoginReq", { token = "t3-ok" }, 5), "binary")
         assert.are.equal("online", s3.state)
         assert.are.equal(retry_id, h.state.rpc_calls[#h.state.rpc_calls].args[1].session_id)
 
-        -- 4. _probe_game_node 达到 fail_threshold 时先标记不健康并踢出在线会话，再异步单飞执行 reconnect
+        local frames_before_ping = #h.state.sent_frames
+        local sends_before_ping = #h.state.rpc_sends
+        h.service:_on_message(203, protocol.encode_request("PingReq", { client_time = 777 }, 6), "binary")
+        assert.are.equal(frames_before_ping, #h.state.sent_frames)
+        assert.are.equal(sends_before_ping + 1, #h.state.rpc_sends)
+        local ping_fwd = h.state.rpc_sends[#h.state.rpc_sends]
+        assert.are.equal("client", ping_fwd.method)
+        assert.are.equal("100201", ping_fwd.args[1])
+        assert.are.equal(protocol.id_of("PingReq"), ping_fwd.args[6])
+
+        -- 4. _probe_game_node 单次 timeout 不提前拆连接；达到 fail_threshold 时标记不健康并异步单飞重连（不踢在线会话）
         h.state.reconnects = {}
         h.state.invalidates = {}
         h.service:_probe_game_node("game")
         assert.is_true(h.service.game_liveness.game.healthy)
         assert.are.equal(0, #h.state.reconnects)
-        assert.are.equal(1, #h.state.deferred_forks)
+        assert.are.equal(0, #h.state.deferred_forks)
 
-        -- 第二次失败达到 fail_threshold=2：立即标不健康并踢出 s3，且因上一次异步重连尚在途不会重复入队重连
+        -- 第二次失败达到 fail_threshold=2：标不健康并入队异步重连；在途期间第三次探活不会重复入队重连
         h.service:_probe_game_node("game")
         assert.is_false(h.service.game_liveness.game.healthy)
-        assert.is_true(s3.closed)
+        assert.is_false(s3.closed)
         assert.are.equal(0, #h.state.reconnects)
-        -- deferred_forks 仅有 1 个单飞重连 + 1 个 s3 异步关连
+        assert.are.equal(1, #h.state.deferred_forks)
+        h.service:_probe_game_node("game")
+        assert.are.equal(1, #h.state.deferred_forks)
         h.flush_forks()
         assert.are.same({ "game" }, h.state.invalidates)
         assert.are.same({ "game" }, h.state.reconnects)
+    end)
+
+    it("全量鉴权失败轮换 session_id 并记违规、deliver 静默丢弃失联会话、拦截 WS ping 洪泛与单 IP 限连", function()
+        local h = setup_gate({
+            config = {
+                gate = {
+                    ws = {
+                        max_connections = 10,
+                        max_connections_per_ip = 2,
+                        rate_capacity = 1,
+                        rate_per_sec = 0,
+                        max_violations = 2,
+                    },
+                    liveness = { ping_interval_sec = 5, fail_threshold = 3 },
+                },
+            },
+            rpc_call_handler = function(_target, method)
+                if method == "login" then
+                    return base_error.succ, { ok = false, code = game_error.UNAUTHORIZED, error = "invalid_signature" }
+                end
+                if method == "reconnect" then
+                    return base_error.succ,
+                        { ok = false, code = game_error.INTERNAL_ERROR, error = "agent reconnect rpc failed" }
+                end
+                if method == "ping" then
+                    return base_error.timeout
+                end
+                return base_error.succ, { ok = true }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        -- 1. res.ok=false（鉴权失败）也必须轮换 session_id，且连续鉴权失败累计违规直至踢出
+        local s1 = h.connect_client(301, "198.51.100.10:1111")
+        local sid0 = s1.session_id
+        h.service:_on_message(301, protocol.encode_request("LoginReq", { token = "bad" }, 1), "binary")
+        assert.are_not.equal(sid0, s1.session_id)
+        assert.are.equal(1, s1.violations)
+        assert.is_false(s1.closed)
+
+        -- 恢复令牌后再发一次非法登录 -> 第 2 次违规踢出
+        s1.bucket.available = 1
+        h.service:_on_message(301, protocol.encode_request("LoginReq", { token = "bad2" }, 2), "binary")
+        assert.is_true(s1.closed)
+
+        -- 2. ReconnectReq 返回 INTERNAL_ERROR 时轮换 session_id（不依赖补偿 disconnect）
+        local s2 = h.connect_client(302, "198.51.100.11:1111")
+        local r_sid0 = s2.session_id
+        h.service:_on_message(
+            302,
+            protocol.encode_request("ReconnectReq", { player_id = "100088", resume_token = "rt", last_sid = 0 }, 3),
+            "binary"
+        )
+        assert.are_not.equal(r_sid0, s2.session_id)
+        assert.are.equal(0, #h.state.rpc_sends)
+
+        -- 3. deliver 目标会话不存在或 gate_boot 不匹配时静默丢弃（绝不串包或额外发送 RPC）
+        local fake_frame = protocol.encode_push("SystemNoticePush", { title = "t", content = "c" }, 1)
+        assert.is_true(h.service:deliver({}, h.service.boot_id, {
+            { session_id = 99999, frame = fake_frame },
+        }))
+        assert.is_false(h.service:deliver({}, "stale-boot", {
+            { session_id = s2.session_id, frame = fake_frame },
+        }))
+        assert.are.equal(0, #h.state.rpc_sends)
+
+        -- 4. 单次 ping 超时不拆健康集群通道（不调 reconnect）
+        h.state.reconnects = {}
+        h.service:_probe_game_node("game")
+        assert.are.equal(0, #h.state.reconnects)
+
+        -- 5. WS 原生 ping 洪泛受限流与违规踢出保护
+        local s3 = h.connect_client(303, "198.51.100.12:1111")
+        h.service:_on_ws_ping(303) -- 消耗 1 个令牌
+        h.service:_on_ws_ping(303) -- 限流违规 #1
+        assert.is_false(s3.closed)
+        h.service:_on_ws_ping(303) -- 限流违规 #2 -> 踢出
+        assert.is_true(s3.closed)
+
+        -- 6. 单 IP 连接上限（max_connections_per_ip = 2）拒绝第 3 条同 IP 连接
+        local _ip1 = h.connect_client(304, "198.51.100.20:1001")
+        local _ip2 = h.connect_client(305, "198.51.100.20:1002")
+        assert.error_matches(function()
+            h.connect_client(306, "198.51.100.20:1003")
+        end, "per%-ip")
     end)
 
     it("gate/src/main.lua 先执行 nodes.open 再启动 ws_gate 与 admin", function()

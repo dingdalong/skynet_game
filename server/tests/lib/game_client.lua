@@ -69,6 +69,7 @@ function GameClient:ctor(opts)
     self.close_reason = nil
     self.next_seq = 0
     self.last_sid = 0
+    self.arrival_seq = 0
     self.player_id = nil
     self.resume_token = nil
     self.pending = {}
@@ -151,6 +152,8 @@ function GameClient:_on_frame(raw)
     if type(frame) ~= "table" then
         return
     end
+    self.arrival_seq = self.arrival_seq + 1
+    frame.arrival_seq = self.arrival_seq
     local sid = frame.sid or 0
     if sid > self.last_sid then
         self.last_sid = sid
@@ -183,6 +186,7 @@ function GameClient:_on_frame(raw)
         name = msg_name,
         id = msg_id,
         sid = sid,
+        arrival_seq = frame.arrival_seq,
         code = frame.code or 0,
         frame = frame,
         body = body,

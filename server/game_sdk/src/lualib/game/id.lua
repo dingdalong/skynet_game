@@ -102,12 +102,17 @@ function Id:_refill_and_take(seq)
     end
 
     local rpc = self:_get_rpc()
-    local code, doc = rpc.call_no_timeout(self.db_addr, "find_and_modify", self.collection, {
+    local req = {
         query = { _id = seq },
         update = { ["$inc"] = { next_id = self.segment_size } },
         upsert = true,
         new = true,
-    })
+    }
+    local code, doc = rpc.call_no_timeout(self.db_addr, "find_and_modify", self.collection, req)
+    if code == base_error.call_fail then
+        -- 多节点并发首次初始化空 counters 集合时 MongoDB 可能抛 E11000，重试一次即可命中已建文档。
+        code, doc = rpc.call_no_timeout(self.db_addr, "find_and_modify", self.collection, req)
+    end
     assert(code == base_error.succ, "分配号段失败 seq=" .. seq .. " code=" .. tostring(code))
     assert(
         type(doc) == "table"

@@ -40,7 +40,7 @@ describe("game_sdk", function()
         assert.are.equal("database.game", db.service)
 
         local defaults = game_config.defaults()
-        assert.are.equal("dev", defaults.runtime.env)
+        assert.are.equal("prod", defaults.runtime.env)
         assert.are.equal("node", defaults.node.name)
         assert.are.equal("../../proto", defaults.protocol.schema_dir)
         assert.are.equal("../../data", defaults.data.dir)
@@ -238,14 +238,18 @@ describe("game_sdk", function()
         assert.is_true(indexed_collections.accounts[2].unique)
         assert.are.same({ "player_id", 1, n = 2 }, indexed_collections.accounts[2].key.ordered)
         assert.are.equal(2, #indexed_collections.pending_ops)
-        assert.are.equal("player_created", indexed_collections.pending_ops[1].name)
-        assert.are.same({ "player_id", 1, "created_at", 1, n = 4 }, indexed_collections.pending_ops[1].key.ordered)
+        assert.are.equal("player_created_id", indexed_collections.pending_ops[1].name)
+        assert.are.same(
+            { "player_id", 1, "created_at", 1, "_id", 1, n = 6 },
+            indexed_collections.pending_ops[1].key.ordered
+        )
         assert.are.equal("expire_at_ttl", indexed_collections.pending_ops[2].name)
         assert.are.equal(0, indexed_collections.pending_ops[2].expireAfterSeconds)
 
         local ctx = { source = 0, session = 0 }
-        -- 允许写入已登记集合
+        -- 允许写入与批量删除已登记集合
         assert.are.equal(1, instance:insert(ctx, "players", { player_id = "100001" }))
+        assert.are.equal(1, instance:delete_many(ctx, "pending_ops", { _id = { ["$in"] = { "op-1", "op-2" } } }))
         local doc = assert(instance:find_and_modify(ctx, "counters", {
             query = { _id = "player_id" },
             update = { ["$inc"] = { next_id = 100 } },

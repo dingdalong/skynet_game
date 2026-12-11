@@ -73,8 +73,8 @@ local chunk = load(source, "@" .. path, "t", {})
 
 `database.game` 在启动期为 `pending_ops` 预建两条索引：
 
-- `player_created`：`{ { "player_id", 1 }, { "created_at", 1 } }`，支撑按玩家按投递时间有序拉取。
-- `expire_at_ttl`：`{ { "expire_at", 1 } }, expireAfterSeconds = 0`，配合 `expire_at = bson.date(now + ttl_sec)`（默认 `ttl_sec = 7 * 86400`）由 MongoDB 自动清理过期未消费记录。
+- `player_created_id`：`{ { "player_id", 1 }, { "created_at", 1 }, { "_id", 1 } }`，完整覆盖按玩家按 `(created_at, _id)` 有序游标分页拉取。
+- `expire_at_ttl`：`{ { "expire_at", 1 } }, expireAfterSeconds = 0`，配合基于真实墙钟 `os.time()` 计算的 `expire_at = bson.date(now + ttl_sec)`（默认 `ttl_sec = 7 * 86400`）由 MongoDB 自动清理过期未消费记录，且 `Inbox.fetch` 在查询侧同时过滤已过期条目。
 
 ### 2.2 全链路：幂等投递 → 在线唤醒 → 登录排空 → 存盘后确认
 
@@ -92,7 +92,7 @@ sequenceDiagram
     A->>A: 记入 processed_inbox_ids 与 pending_inbox_acks（暂不删库）
     A->>DB: Player 增量存盘 update_fields(players)
     DB-->>A: matched = 1 (落库成功)
-    A->>DB: inbox.ack(ack_ids) [delete_one _id]
+    A->>DB: inbox.ack(ack_ids) [delete_many _id $in]
 ```
 
 1. **幂等投递（`Inbox.enqueue`）**：
@@ -102,9 +102,9 @@ sequenceDiagram
    - 写入成功后（除非显式传 `opts.wake = false`），`enqueue` 自动通过 `game.route.locate` 定位目标 `agent` 并异步发送 `wake_inbox(player_id)`。
    - 若目标玩家当前在线或处于宽限期，`agent` 立刻在其 `keyed_queue` 内执行 `player:drain_inbox()`；若玩家离线则忽略唤醒，留待登录排空。
 3. **登录/重连自动排空（Login / Reconnect Drain）**：
-   - `agent:login` 与 `agent:reconnect` 均在发出 `LoginRes`/`ReconnectRes` 与 `check_rollover()` 之后执行 `player:drain_inbox()`（默认每批最多 64 条，带 `<close>` 防重入守卫）。
-   - `drain_inbox()` 按 `modules.lua` 顺序依次调用 `mod:on_inbox(op)`；首个返回 `true` 的模块即认领该操作（模块内修改状态并调 `self:mark_dirty()`；若抛错则记录错误日志且**不标记已处理**，避免吞掉消息）。
+   - `agent:login` 与 `agent:reconnect` 均在发出 `LoginRes`/`ReconnectRes` 与 `check_rollover()` 之后执行 `player:drain_inbox()`（按 `(created_at, _id)` 游标分页循环拉取，每页 64 条、单次最多 16 页，带 `<close>` 防重入守卫）。
+   - `drain_inbox()` 按 `modules.lua` 顺序依次调用 `mod:on_inbox(op)`；首个返回 `true` 的模块即认领该操作（模块内修改状态并调 `self:mark_dirty()`）；无模块认领或处理抛错的毒消息会记入本会话 `skipped_inbox_ids`，游标自动越过它们拉取后续正常条目，绝不队头阻塞。
 4. **落盘后确认（Ack-After-Save）**：
    - 消费完成时只将 `op_id` 写入内存 `processed_inbox_ids`（防未 ack 前重复消费）和 `pending_inbox_acks`，**绝不在存盘前删除 `pending_ops`**。
-   - 直到下一次周期存盘、宽限期卸载或关服 `commit_save_snapshot()` 成功将玩家新状态写入 `players` 集合后，才调用 `inbox.ack(snapshot.ack_ids)` 逐条删除对应 `pending_ops` 文档；若 `ack` 网络失败，待确认 ID 保留在内存并在下次存盘重试。
+   - 直到下一次周期存盘、宽限期卸载或关服 `commit_save_snapshot()` 成功将玩家新状态写入 `players` 集合后，才调用 `inbox.ack(snapshot.ack_ids)` 经 `delete_many` 批量删除对应 `pending_ops` 文档；若 `ack` 网络失败，待确认 ID 保留在内存并在下次存盘重试。
    - 由此保证：**进程在存盘前崩溃 → 下次登录重放不丢发奖**；极端情况下若进程恰好在 `players` 落盘成功与 `inbox.ack` 完成之间崩溃，下次登录会重放同一 `op._id`，因此对高价值发奖（如充值/订单）建议模块在自身存档中对关键 `op._id` 做有限窗口幂等去重。

@@ -10,10 +10,12 @@ local clock = require("game.clock")
 local calendar = require("game.calendar")
 local inbox = require("game.inbox")
 local bson_util = require("game.bson_util")
+local Migrations = require("player.migrations")
 
 local DEFAULT_REPLAY_RING_SIZE = 128
 local DEFAULT_REPLAY_RING_MAX_BYTES = 262144
 local DEFAULT_INBOX_BATCH_LIMIT = 64
+local MAX_INBOX_DRAIN_PAGES = 16
 local UINT32_MAX = 0xFFFFFFFF
 
 ---@class game.ReplayEntry
@@ -76,8 +78,8 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field replay_bytes integer
 ---@field replay_ring_size integer
 ---@field replay_ring_max_bytes integer
----@field grace_gen integer
----@field grace_timer_id integer?
+---@field last_active_at number 最近一次收到客户端上行消息或完成登录/重连的单调秒级时间戳
+---@field next_save_retry_at number 租约到期存盘失败后的下次重试单调秒级时间戳
 ---@field save_timer_id integer?
 ---@field timer_handles table<integer, true>
 ---@field meta_dirty_rev integer
@@ -90,6 +92,7 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field recently_acked_inbox_ids table<string, true>
 ---@field pending_inbox_acks string[]
 ---@field processed_inbox_ids table<string, true>
+---@field skipped_inbox_ids table<string, true>
 ---@field last_saved_snapshots table<string, table>
 local Player = class()
 
@@ -155,6 +158,13 @@ function Player:ctor(opts)
     self.last_week_index = 0
     self.flags = {}
     self.applied_migrations = {}
+    -- 新建角色本身已是最新格式，预标记当前全部迁移 ID 为已应用，避免误跑历史老档迁移/补偿。
+    for i = 1, #Migrations.list do
+        local entry = Migrations.list[i]
+        if type(entry) == "table" and type(entry.id) == "string" and entry.id ~= "" then
+            self.applied_migrations[entry.id] = true
+        end
+    end
 
     local modules = {}
     ---@cast modules game.PlayerModules
@@ -178,8 +188,8 @@ function Player:ctor(opts)
     self.replay_ring_size = game_cfg.replay_ring_size or DEFAULT_REPLAY_RING_SIZE
     self.replay_ring_max_bytes = game_cfg.replay_ring_max_bytes or DEFAULT_REPLAY_RING_MAX_BYTES
 
-    self.grace_gen = 0
-    self.grace_timer_id = nil
+    self.last_active_at = 0
+    self.next_save_retry_at = 0
     self.save_timer_id = nil
     self.timer_handles = {}
 
@@ -194,6 +204,7 @@ function Player:ctor(opts)
     self.recently_acked_inbox_ids = {}
     self.pending_inbox_acks = {}
     self.processed_inbox_ids = {}
+    self.skipped_inbox_ids = {}
     self.last_saved_snapshots = {}
 
     for i = 1, #self.registry.order do
@@ -261,6 +272,9 @@ function Player:dirty_module_names()
             names[#names + 1] = name
         end
     end
+    if #self.pending_inbox_acks > 0 then
+        names[#names + 1] = "_inbox"
+    end
     return names
 end
 
@@ -275,6 +289,13 @@ function Player:create_initial_doc()
     self.last_week_index = calendar.week_index(now, self.config.calendar)
     self.flags = {}
     self.applied_migrations = {}
+    -- 新建角色本身已是最新格式，预标记当前全部迁移 ID 为已应用，避免误跑历史老档迁移/补偿。
+    for i = 1, #Migrations.list do
+        local entry = Migrations.list[i]
+        if type(entry) == "table" and type(entry.id) == "string" and entry.id ~= "" then
+            self.applied_migrations[entry.id] = true
+        end
+    end
 
     for i = 1, #self.registry.order do
         local name = self.registry.order[i].name
@@ -321,6 +342,16 @@ function Player:create_initial_doc()
                 check_snapshots[name] = table.deep_copy(copy)
             end
         end
+    end
+
+    local ok_flags_bson, flags_bson_err = pcall(bson_util.assert_bson_safe, self.flags, "flags")
+    if not ok_flags_bson then
+        log.failure(
+            "player",
+            "create_bson",
+            string.format("player_id=%s module=_meta err=%s", self.player_id, tostring(flags_bson_err))
+        )
+        return false, flags_bson_err
     end
 
     local doc = {
@@ -416,12 +447,24 @@ function Player:_build_save_snapshot()
     }
 
     if self.meta_dirty_rev > self.meta_saved_rev then
-        snapshot.meta_rev = self.meta_dirty_rev
-        snapshot.fields.last_login_at = self.last_login_at
-        snapshot.fields.last_day_index = self.last_day_index
-        snapshot.fields.last_week_index = self.last_week_index
-        snapshot.fields.flags = table.deep_copy(self.flags)
-        snapshot.fields.applied_migrations = table.deep_copy(self.applied_migrations)
+        local ok_flags, flags_err = pcall(bson_util.assert_bson_safe, self.flags, "flags")
+        local ok_migs, migs_err = pcall(bson_util.assert_bson_safe, self.applied_migrations, "applied_migrations")
+        if not ok_flags then
+            snapshot.dump_failed = true
+            snapshot.dump_error = string.format("module=_meta flags bson unsafe: %s", tostring(flags_err))
+            log.failure("player", "dump", string.format("player_id=%s %s", self.player_id, snapshot.dump_error))
+        elseif not ok_migs then
+            snapshot.dump_failed = true
+            snapshot.dump_error = string.format("module=_meta applied_migrations bson unsafe: %s", tostring(migs_err))
+            log.failure("player", "dump", string.format("player_id=%s %s", self.player_id, snapshot.dump_error))
+        else
+            snapshot.meta_rev = self.meta_dirty_rev
+            snapshot.fields.last_login_at = self.last_login_at
+            snapshot.fields.last_day_index = self.last_day_index
+            snapshot.fields.last_week_index = self.last_week_index
+            snapshot.fields.flags = table.deep_copy(self.flags)
+            snapshot.fields.applied_migrations = table.deep_copy(self.applied_migrations)
+        end
     end
 
     for i = 1, #self.registry.order do
@@ -506,6 +549,14 @@ function Player:commit_save_snapshot(snapshot)
     local _guard <close> = setmetatable({ player = self }, SAVE_GUARD_MT)
     local _ = _guard
 
+    -- 任一模块或元信息 dump/BSON 校验失败时整次拒绝落盘，防止跨模块撕裂写入及跳过 ack 引发的重启双倍发奖。
+    if snapshot.dump_failed then
+        if self.agent and self.agent._record_save then
+            self.agent:_record_save(false)
+        end
+        return false, snapshot.dump_error
+    end
+
     local wrote_fields = next(snapshot.fields) ~= nil
     if wrote_fields then
         local code, matched = network_rpc.call_no_timeout(
@@ -529,11 +580,6 @@ function Player:commit_save_snapshot(snapshot)
             log.failure("player", "save", err)
             return false, err
         end
-    elseif snapshot.dump_failed then
-        if self.agent and self.agent._record_save then
-            self.agent:_record_save(false)
-        end
-        return false, snapshot.dump_error
     end
 
     if snapshot.meta_rev ~= nil and snapshot.meta_rev > self.meta_saved_rev then
@@ -548,13 +594,6 @@ function Player:commit_save_snapshot(snapshot)
         for name, copy in pairs(snapshot.mod_copies) do
             self.last_saved_snapshots[name] = copy
         end
-    end
-
-    if snapshot.dump_failed then
-        if self.agent and self.agent._record_save then
-            self.agent:_record_save(false)
-        end
-        return false, snapshot.dump_error
     end
 
     -- 仅在玩家存档成功落库后确认删除已消费的收件箱操作，确保崩溃不丢消息。
@@ -672,7 +711,7 @@ function Player:check_rollover()
         rolled_day = true
         self:call_hook("on_new_day", prev_day, cur_day)
         self.events:emit("new_day", prev_day, cur_day)
-        if self:has_session() then
+        if not self.logged_out and (self.state == "online" or self.state == "grace") then
             self:send_push("NewDayPush", {
                 server_time = clock.now_ms(),
                 day_index = cur_day,
@@ -705,7 +744,7 @@ function Player:begin_inbox_drain()
     return setmetatable({ player = self }, DRAIN_GUARD_MT)
 end
 
----仅执行异步 DB 查询拉取待处理收件箱条目，不修改玩家内存状态。
+---仅执行异步 DB 查询按游标循环拉取全部可消费的收件箱条目，自动越过已消费未 ack 及本会话毒消息，不修改玩家内存状态。
 ---@param limit integer?
 ---@return table[]? ops
 function Player:fetch_inbox(limit)
@@ -717,20 +756,67 @@ function Player:fetch_inbox(limit)
     local _own_guard <close> = manage_guard and setmetatable({ player = self }, DRAIN_GUARD_MT) or nil
     local _ = _own_guard
 
-    local ok_fetch, ops = pcall(inbox.fetch, self.player_id, limit or DEFAULT_INBOX_BATCH_LIMIT, self.db_addr)
-    if not ok_fetch or type(ops) ~= "table" then
-        log.failure(
-            "player",
-            "drain_inbox",
-            string.format("player_id=%s err=%s", self.player_id, tostring(ops))
-        )
-        return nil
+    local page_size = limit or DEFAULT_INBOX_BATCH_LIMIT
+    local collected = {}
+    local seen_in_fetch = {}
+    local after = nil
+    local last_cursor_key = nil
+
+    for _ = 1, MAX_INBOX_DRAIN_PAGES do
+        local fetch_opts = after ~= nil and { after = after } or nil
+        local ok_fetch, batch = pcall(inbox.fetch, self.player_id, page_size, self.db_addr, fetch_opts)
+        if not ok_fetch or type(batch) ~= "table" then
+            log.failure(
+                "player",
+                "drain_inbox",
+                string.format("player_id=%s err=%s", self.player_id, tostring(batch))
+            )
+            return #collected > 0 and collected or nil
+        end
+
+        for i = 1, #batch do
+            local op = batch[i]
+            local op_id = op and (op._id or op.id)
+            if
+                type(op_id) == "string"
+                and op_id ~= ""
+                and not seen_in_fetch[op_id]
+                and not self.processed_inbox_ids[op_id]
+                and not self.recently_acked_inbox_ids[op_id]
+                and not self.skipped_inbox_ids[op_id]
+            then
+                seen_in_fetch[op_id] = true
+                collected[#collected + 1] = op
+            end
+        end
+
+        if #batch < page_size then
+            break
+        end
+
+        local last_op = batch[#batch]
+        local last_id = last_op and (last_op._id or last_op.id)
+        local last_ts = last_op and last_op.created_at
+        if
+            type(last_ts) ~= "number"
+            or math.type(last_ts) ~= "integer"
+            or type(last_id) ~= "string"
+            or last_id == ""
+        then
+            break
+        end
+        local cursor_key = tostring(last_ts) .. "\0" .. last_id
+        if cursor_key == last_cursor_key then
+            break
+        end
+        last_cursor_key = cursor_key
+        after = { created_at = last_ts, id = last_id }
     end
 
     if manage_guard and next(self.recently_acked_inbox_ids) ~= nil then
         local filtered = {}
-        for i = 1, #ops do
-            local op = ops[i]
+        for i = 1, #collected do
+            local op = collected[i]
             local op_id = op and (op._id or op.id)
             if not (type(op_id) == "string" and self.recently_acked_inbox_ids[op_id]) then
                 filtered[#filtered + 1] = op
@@ -738,10 +824,11 @@ function Player:fetch_inbox(limit)
         end
         return filtered
     end
-    return ops
+    return collected
 end
 
 ---同步在内存中应用已拉取的收件箱条目；仅记录待确认 ID，待后续存盘成功后再删除。
+---对未认领或处理报错的毒消息记入本会话 `skipped_inbox_ids`，避免阻塞后续正常条目。
 ---@param ops table[]?
 ---@return integer processed_count
 function Player:apply_inbox_ops(ops)
@@ -765,6 +852,7 @@ function Player:apply_inbox_ops(ops)
             and op_id ~= ""
             and not self.processed_inbox_ids[op_id]
             and not self.recently_acked_inbox_ids[op_id]
+            and not self.skipped_inbox_ids[op_id]
         then
             local handled = false
             local failed = false
@@ -801,15 +889,19 @@ function Player:apply_inbox_ops(ops)
                 self.processed_inbox_ids[op_id] = true
                 self.pending_inbox_acks[#self.pending_inbox_acks + 1] = op_id
                 processed_count = processed_count + 1
-            elseif not failed then
-                log.warn(
-                    "player",
-                    "drain_inbox",
-                    "未找到处理该收件箱消息的模块 player_id=%s op_id=%s kind=%s",
-                    self.player_id,
-                    op_id,
-                    tostring(op.kind)
-                )
+            else
+                -- 毒消息（抛错或无模块认领）在本会话内跳过，防止阻塞后续收件箱条目；下次冷登录仍可重试。
+                self.skipped_inbox_ids[op_id] = true
+                if not failed then
+                    log.warn(
+                        "player",
+                        "drain_inbox",
+                        "未找到处理该收件箱消息的模块 player_id=%s op_id=%s kind=%s",
+                        self.player_id,
+                        op_id,
+                        tostring(op.kind)
+                    )
+                end
             end
         end
     end
@@ -1152,13 +1244,13 @@ function Player:cancel_timer(handle)
     return false
 end
 
-function Player:cancel_grace_timer()
-    if self.grace_timer_id ~= nil then
-        local id = self.grace_timer_id
-        self.grace_timer_id = nil
-        if self.agent and self.agent.timer then
-            self.agent.timer:cancel(id)
-        end
+---刷新玩家活跃租约时间戳（仅在登录、重连或收到客户端上行消息/心跳时调用）。
+---@param now_sec number?
+function Player:touch_activity(now_sec)
+    if type(now_sec) == "number" then
+        self.last_active_at = now_sec
+    elseif self.agent and self.agent._monotonic_sec then
+        self.last_active_at = self.agent:_monotonic_sec()
     end
 end
 
@@ -1173,7 +1265,6 @@ function Player:cancel_save_timer()
 end
 
 function Player:cancel_all_timers()
-    self:cancel_grace_timer()
     self:cancel_save_timer()
     if self.agent and self.agent.timer then
         for id in pairs(self.timer_handles) do

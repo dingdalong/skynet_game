@@ -64,7 +64,7 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 1. 检查服务端 `admin.secret` 已配置（未配置直接拒绝 `missing_secret`，fail-closed）。
 2. 检查请求头完整、`nonce` 合法、时间戳为合法整数，且满足 `|now - ts| <= signature_window_sec`（默认 `60s`）。
 3. 校验 `x-signature` 为 64 位 hex，重新拼装规范串并以常数时间 `helper.crypto.equals` 比对签名。
-4. **仅在验签通过后**淘汰过期 Nonce 并检查重放（防未鉴权垃圾流量刷爆缓存），随后按 `expire_at = ts + window_sec` 写入有界 FIFO 队列（默认 `max_nonces = 4096`，满时淘汰最旧条目）。
+4. **仅在验签通过后**淘汰过期 Nonce 并检查重放（防未鉴权垃圾流量刷爆缓存），随后按 `expire_at = ts + window_sec` 写入有界最小堆（按 `(expire_at, seq)` 排序，默认 `max_nonces = 4096`，满时淘汰最早过期条目）。
 
 ---
 
@@ -80,7 +80,7 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | 4 | `broadcast` | `{ title?, content }` | 通过 `game.push.broadcast` 向全服推送 `SystemNoticePush`，返回 `{ broadcast = true }` |
 | 5 | `ban` | `{ account? \| player_id?, ban_until, message? }` | 更新 `accounts.ban_until`（`0` 表示解封）；若封禁生效且在线立即 `KICK_BANNED(4005)` 致命踢出并写 `ban` 审计 |
 | 6 | `maintenance` | `{ enabled, maintain_at?, whitelist?, notify?, title?, content? }` | 切换维护模式与白名单（数组或集合）；`notify=true` 且提供 `content` 时顺带广播 `SystemNoticePush` |
-| 7 | `reload_data` | `{ names? }` | 调用 `game.datatable.reload` 原子重载全部或指定配表（全有或全无校验，失败零发布），返回 `{ reloaded }` |
+| 7 | `reload_data` | `{ names? }` | 调用 `game.datatable.reload` 原子重载全部或指定配表并同步集群对端 `game` 节点（单节点全有或全无校验，失败零发布）；多节点部分失败时返回失败节点名单，运维修复对端后重试 `reload_data` 直至全部节点成功，返回 `{ reloaded }` |
 | 8 | `log_level` | `{ level }` | 调 `.main:set_log_level` 广播切换本节点全部服务日志级别（`debug`/`info`/`warn`/`error`） |
 | 9 | `clock_offset` | `{ offset_sec, trigger_rollover? }` | 调整逻辑时钟偏移并同步全服 `agent`（默认触发在线玩家 `check_rollover`）；**`prod` 环境强制返回 `FORBIDDEN (403)`** |
 | 10 | `player_cmd` | `{ player_id, command, args? }` | 路由到目标 `agent:player_gm` 对在线/宽限期玩家执行模块注册的 `module.gm` 命令（支持 `"cmd"` 或 `"<mod>.<cmd>"`） |
@@ -104,7 +104,7 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 
 ## 五、结构化 JSON 审计日志（`game.audit`）
 
-`game.audit.emit(event, fields)` 使用 `cjson.safe` 将 `{ event, ts = os.time(), fields }` 编码为单行 JSON，经 `log.info("audit", "%s", encoded)` 输出到标准输出（供容器日志采集侧按 `"audit"` 标签与 JSON 字段检索）；若业务字段包含不可编码值则降级输出 `encode_error` 而不崩溃主流程。
+`game.audit.emit(event, fields)` 使用 `cjson.safe` 将 `{ event, ts = os.time(), fields }` 编码为单行 JSON，直接经 `skynet.error("[audit] " .. encoded)` 输出到标准输出（**不受 `log.set_level` 级别过滤影响**，便于容器日志采集侧按 `[audit]` 标签与 JSON 字段检索）；若业务字段包含不可编码值，降级日志仍保留 `scope`/`command`/`ok`/`code`/`player_id`/`account`/`actor`/`source` 等核心标量摘要与 `encode_error` 而不崩溃主流程。
 
 当前内建审计事件：
 
@@ -122,7 +122,7 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 `admin:_handle_metrics()` 通过以下机制保护业务服务免受 Prometheus 并发抓取或慢服务拖垮：
 
 - **短周期缓存**：命中 `metrics_cache_sec`（默认 `1s`，基于单调时钟 `skynet.now() / 100`）直接返回已渲染的 Prometheus 文本（`text/plain; version=0.0.4; charset=utf-8`）。
-- **单飞合并（Single-Flight）**：缓存过期期间的并发 `/metrics` 请求挂入 `self.metrics_flight.waiters`，仅发出一次 `rpc.call_timeout(".main", metrics_timeout_ticks, "metrics")`（默认 `500` ticks = 5s），完成后一次性唤醒全部等待协程共享结果；采集失败返回 `503`。
+- **单飞合并（Single-Flight）**：缓存过期期间的并发 `/metrics` 请求挂入 `self.metrics_flight.waiters`，仅发出一次 `rpc.call_timeout(".main", metrics_timeout_ticks, "metrics", { timeout_ticks = metrics_timeout_ticks })`（默认 `500` ticks = 5s，内外超时一致透传），完成后一次性唤醒全部等待协程共享结果；采集失败返回 `503`。
 - 底座 `Node:metrics` 并行采集本节点全部已注册服务（自动跳过发起方 `.admin` 防止自调用死锁），并输出底座通用 `skynet_service_*` 指标与业务服务 `metrics(service_label)` 指标。
 
 ### 6.2 业务层 O(1) 指标清单与标签基数约束
@@ -137,7 +137,6 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | `ws_gate` | `gate_kicks_total` | counter | `service`, `reason` | 按 `ErrorCode` 名称分桶的累计踢人次数 |
 | `ws_gate` | `gate_errors_total` | counter | `service`, `code` | 按 `ErrorCode` 名称分桶的网关错误响应次数 |
 | `login` | `login_requests_total` | counter | `service`, `status` | 登录处理累计次数（`status` 仅 `"ok"` / `"fail"`） |
-| `login` | `login_gates_connected` | gauge | `service` | 当前上报心跳的活跃网关数 |
 | `agent` | `agent_players_online` | gauge | `service` | 当前在线玩家数 |
 | `agent` | `agent_players_loaded` | gauge | `service` | 当前内存常驻玩家数（含宽限期） |
 | `agent` | `agent_requests_total` | counter | `service`, `msg` | 按已注册 `*Req` 名称或 `"__unknown__"` 分桶的请求总数 |

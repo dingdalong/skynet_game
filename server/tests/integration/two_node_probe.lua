@@ -171,8 +171,8 @@ local function run_phase1(
         support.equal(unauth_frame.error, "unauthorized", "错误响应帧尾部应携带 UTF-8 调试错误文本")
         support.equal(unauth_body, nil, "错误响应不应解码业务消息体")
 
-        -- 2. Client A 与 Client B 使用合法 HMAC 票据登录
-        local expire = os.time() + 600
+        -- 2. Client A 与 Client B 使用合法 HMAC 票据登录（有效期须在 token_ttl_sec=300 以内）
+        local expire = os.time() + 240
         local token_a = auth.sign_hmac("smoke_alice", expire, auth_secret)
         local token_b = auth.sign_hmac("smoke_bob", expire, auth_secret)
 
@@ -678,7 +678,7 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
 
         -- 验证 A 停机存盘 + 重启加载持久化（延续 set_count=42 + EchoReq=43 -> 44）
         client_a:connect()
-        local token_a = auth.sign_hmac("smoke_alice", os.time() + 300, auth_secret)
+        local token_a = auth.sign_hmac("smoke_alice", os.time() + 240, auth_secret)
         local login_a_frame, login_a_res = assert(client_a:login(token_a, {
             client_version = "1.0.0",
             client_info = { platform = "test", device_id = "dev-a-restart", channel = "smoke" },
@@ -695,7 +695,7 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
 
         -- 验证 B：阶段 1 的 pending_ops 已在落盘后 ack 删除（不会重复发放），且阶段 2 离线投递的 +5 在登录时被拉取生效
         client_b:connect()
-        local token_b = auth.sign_hmac("smoke_bob", os.time() + 300, auth_secret)
+        local token_b = auth.sign_hmac("smoke_bob", os.time() + 240, auth_secret)
         local login_b_frame, login_b_res = assert(client_b:login(token_b, {
             client_version = "1.0.0",
             client_info = { platform = "test", device_id = "dev-b-restart", channel = "smoke" },

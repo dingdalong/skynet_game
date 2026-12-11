@@ -25,6 +25,52 @@ describe("game.auth, game.signed_request & game.id", function()
         assert.is_true(ok_u)
         assert.are.equal("alice_1", acc_u)
 
+        -- token_ttl_sec 上限生效（含 30 秒跨机时钟偏移容差，拒绝超过 TTL + 30s 的票据），且不受 game.clock 偏移影响
+        local clock = require("game.clock")
+        clock.set_offset(86400, "dev")
+        finally(function()
+            clock.set_offset(0, "dev")
+        end)
+        local real_now = os.time()
+        local live_tok = auth.sign_hmac("wall_user", real_now + 60, secret)
+        local ok_wall, acc_wall = auth.verify(live_tok, { mode = "hmac", secret = secret, token_ttl_sec = 300 })
+        assert.is_true(ok_wall)
+        assert.are.equal("wall_user", acc_wall)
+
+        local skew_ok_tok = auth.sign_hmac("alice_1", now + 330, secret)
+        local ok_skew, acc_skew = auth.verify(skew_ok_tok, { mode = "hmac", secret = secret, token_ttl_sec = 300 },
+            now_fn)
+        assert.is_true(ok_skew)
+        assert.are.equal("alice_1", acc_skew)
+
+        local skew_over_tok = auth.sign_hmac("alice_1", now + 331, secret)
+        local ok_over, err_over = auth.verify(skew_over_tok, { mode = "hmac", secret = secret, token_ttl_sec = 300 },
+            now_fn)
+        assert.is_false(ok_over)
+        assert.are.equal("token_ttl_exceeded", err_over)
+
+        local long_tok = auth.sign_hmac("alice_1", now + 86400, secret)
+        local ok_ttl, err_ttl = auth.verify(long_tok, { mode = "hmac", secret = secret, token_ttl_sec = 300 }, now_fn)
+        assert.is_false(ok_ttl)
+        assert.are.equal("token_ttl_exceeded", err_ttl)
+
+        -- 拒绝 NUL / 控制字符 / 非法 UTF-8（阻断 BSON 正则与子类型注入）
+        local ok_dev_nul = auth.verify("\0\x0b.*\0\0", { mode = "dev" })
+        assert.is_false(ok_dev_nul)
+        local ok_dev_utf8 = auth.verify("\xff\xfe", { mode = "dev" })
+        assert.is_false(ok_dev_utf8)
+        assert.has_error(function()
+            auth.sign_hmac("\0bad", now + 60, secret)
+        end)
+        local ok_throw, err_throw = auth.verify("any", {
+            mode = "hmac",
+            verifier = function()
+                error("boom")
+            end,
+        })
+        assert.is_false(ok_throw)
+        assert.are.equal("verifier_error", err_throw)
+
         -- 过期票据、错误签名、错误密钥、缺失密钥均拒绝
         local ok_exp, err_exp = auth.verify(token, { mode = "hmac", secret = secret }, function()
             return now + 61
@@ -306,5 +352,23 @@ describe("game.auth, game.signed_request & game.id", function()
         -- 独立序列互不干扰
         assert.are.equal("100001", id_gen:next_id("guild_id"))
         assert.are.equal(3, db_calls)
+
+        -- 多节点首次建 counters 碰撞（call_fail）时自动重试一次成功
+        local fail_once = true
+        local retry_gen = GameId({
+            segment_size = 2,
+            start_id = 100001,
+            rpc = {
+                call_no_timeout = function(_addr, _cmd, _col, opts)
+                    if fail_once then
+                        fail_once = false
+                        return base_error.call_fail
+                    end
+                    return base_error.succ, { _id = opts.query._id, next_id = 2 }
+                end,
+            },
+            queue_factory = make_queue,
+        })
+        assert.are.equal("100001", retry_gen:next_id("race_seq"))
     end)
 end)

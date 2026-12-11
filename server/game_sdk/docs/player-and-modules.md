@@ -29,21 +29,21 @@
 
 - **配置红线（`game.config`）**：
   - 各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`；除 `etc/cfg/` 与 `game/config.lua` 外，禁止业务代码直接调用 `os.getenv` / `skynet.getenv`。
-  - 自动校验 `runtime.env`（`dev` / `staging` / `prod`）、`topology`（非空连续去重 `game_nodes` 与正整数 `agents_per_game`）、`calendar`（`tz_offset_sec` 默认 `+8h`、`reset_offset_sec` 默认 `0`）。
+  - 自动校验 `runtime.env`（默认 `"prod"`，支持 `dev` / `staging` / `prod`）、`topology`（非空连续去重 `game_nodes` 与正整数 `agents_per_game`）、`calendar`（`tz_offset_sec` 默认 `+8h`、`reset_offset_sec` 默认 `0`）。
   - **生产环境强阻断**：当 `runtime.env == "prod"` 时，若配置 `auth.mode == "dev"` 或 `gm.client_enabled == true`，启动阶段直接报错退出。
 - **登录鉴权（`game.auth`）**：
-  - `hmac`（默认）：格式 `account:expire:hex_sig`，基于 `AUTH_SECRET_FILE`（`auth.secret`）做过期时间与常数时间 HMAC-SHA256 校验；`Auth.sign_hmac(account, expire, secret)` 供登录服或测试签发票据。
-  - `dev`：仅限非 `prod` 开发测试，去除首尾空白后将 token 直接作为账号名（禁止冒号与换行）。
-  - `auth.verifier`：支持注入自定义函数或导出函数/`.verify` 的模块名以对接第三方账号平台。
+  - `hmac`（默认）：格式 `account:expire:hex_sig`，基于 `AUTH_SECRET_FILE`（`auth.secret`）先做常数时间 HMAC-SHA256 验签，再基于真实墙钟 `os.time()` 校验过期与 `token_ttl_sec` 上限（默认 `300s`，含 `30s` 跨机时钟偏移容差），并拒绝控制字符、NUL 与非法 UTF-8；`Auth.sign_hmac(account, expire, secret)` 供登录服或测试签发票据。
+  - `dev`：仅限非 `prod` 开发测试，去除首尾空白后将 token 直接作为账号名（禁止冒号、控制字符、NUL 与非法 UTF-8）。
+  - `auth.verifier`：支持注入自定义函数或导出函数/`.verify` 的模块名以对接第三方账号平台（内部 `pcall` 隔离异常并校验返回账号合法性）。
 - **全局字符串 ID 分配（`game.id`）**：
   - 基于 MongoDB `counters` 集合原子 `find_and_modify`（`$inc = segment_size`，默认每段 `100`，起始 ID `100001`），服务内通过按序列名分桶的 `skynet.queue` + 二次检查防并发重复拉段，返回全局唯一字符串 ID（默认序列 `"player_id"`）。
 - **MongoDB 游戏库（`database.game`）**：
   - 继承底座 `database.base`（参见 [config-and-database.md](../../skynet_base/docs/config-and-database.md)），启动时预建全部 4 个集合及索引：
     - `players`：唯一索引 `player_id`
-    - `accounts`：唯一索引 `account`
+    - `accounts`：唯一索引 `account` 与 `player_id`
     - `counters`：号段计数器（按 `_id` 主键）
-    - `pending_ops`：复合索引 `(player_id, created_at)` 与 TTL 索引 `expire_at`（`expireAfterSeconds = 0`）
-  - **`dev` 集合守卫**：在 `runtime.env == "dev"` 下，对未在 `known_collections` 登记的集合执行 `write` 或 `find_and_modify` 会立即断言失败，倒逼新集合先登记索引再上线。
+    - `pending_ops`：复合索引 `(player_id, created_at, _id)` 与 TTL 索引 `expire_at`（`expireAfterSeconds = 0`）
+  - 提供 `delete_many` 批量删除命令供 `game.inbox.ack` 使用；在 `runtime.env == "dev"` 下，对未在 `known_collections` 登记的集合执行 `write` 或 `find_and_modify` 会立即断言失败，倒逼新集合先登记索引再上线。
 
 ---
 
@@ -61,18 +61,19 @@ flowchart LR
 ```
 
 - **`login` 单例服务（`.login` / `@login`）**：
-  - 负责登录入口保护：全局登录令牌桶（`login_rate_capacity = 200`、`login_rate_per_sec = 100`）、全服在线上限检查（`max_online = 10000`）、`game.auth.verify`、`min_client_version` 语义版本校验。
-  - 首次登录通过 `game.id` 申请 `player_id` 并以 `$setOnInsert` + `upsert = true` 幂等写入 `accounts`，避免同账号并发首次登录产生双档。
-  - 执行封禁（`ban_until > clock.now()`）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
-  - 同时承载 `gate` 心跳超时巡检（`gate_timeout_sec = 25`）与 11 条服级 GM 命令。
+  - 负责登录入口保护：先执行 `game.auth.verify` 与 `min_client_version` 校验，再经独立令牌桶（`login_bucket` 与 `reconnect_bucket` 各自 `login_rate_capacity = 200`、`login_rate_per_sec = 100`，刷重连不影响真实登录）限流，并基于 1 秒定时器单飞刷新的缓存校验 `max_online = 10000`（GM 与白名单豁免）。
+  - 首次登录通过 `game.id` 申请 `player_id` 并以 `$setOnInsert` + `upsert = true` 幂等写入 `accounts`（多节点并发首登撞唯一索引时自动回读），避免同账号并发首次登录产生双档。
+  - 执行封禁（基于真实墙钟 `ban_until > os.time()`，并在 `agent:login` 成功后二次复检）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
+  - 同时承载 `gate` 重启/断网恢复集群通道刷新（SB-002）与 11 条服级 GM 命令（维护、配表热更、日志级别与时钟偏移自动同步至多 `game` 节点）。
 - **`agent×N` 分片服务（`.agent_1..N` / `@agent_1..N`）**：
   - 由 `game/src/main.lua` 按 `topology.agents_per_game`（默认 `2`）通过 `instance:launch_indexed("agent", N)` 启动并注册集群名 `agent_<index>`。
-  - 每个 `agent` 持有一份 `helper.keyed_queue`（按 `player_id` 分键串行）：**所有修改玩家状态的入口**（`login`、`reconnect`、`client`、`disconnect`、`push`/`push_many`/`broadcast`、`kick`/`kick_all`、`player_cmd`、`player_gm`、`wake_inbox`、`gate_lost`、玩家定时器、宽限期超时、关服落盘）一律在对应 `player_id` 的串行队列内执行；`client` 在入队前零让出，严格保证单玩家消息 FIFO。
+  - 每个 `agent` 持有一份 `helper.keyed_queue`（按 `player_id` 分键串行）：**所有修改玩家状态的入口**（`login`、`reconnect`、`client`（含在线 `PingReq`）、`disconnect`、`push`/`push_many`/`broadcast`、`kick`/`kick_all`、`player_cmd`、`player_gm`、`wake_inbox`、玩家定时器、租约超时卸载、关服落盘）一律在对应 `player_id` 的串行队列内执行；`client` 在入队前零让出，严格保证单玩家消息 FIFO。
+  - **基于活动租约的单一超时生命周期**：`Player` 记录最近一次收到客户端上行消息（含 `PingReq`）或完成登录/重连的单调时间戳 `last_active_at`；`agent` 每 1 秒巡检一次，超过 `game.session_timeout_sec`（默认 `300s`，环境变量 `GAME_SESSION_TIMEOUT_SEC`）无活动即自动踢出（尽力发送 `KICK_IDLE_TIMEOUT`）、触发 `on_disconnect` / `on_logout`、存盘并卸载。无论断线通知丢失、网关重启还是网络分区，既不会产生永久幽灵在线，玩家也可在租约期内通过任意网关无缝重连/顶号接管内存对象。
 - **玩家模块化结构**：
   - `player/module.lua`（`game.PlayerModule`）：模块基类，声明静态元数据 `name`、`requests`、`commands`、`gm`，提供 `mark_dirty()`、`send()`、`emit()`/`on_event()`/`off_event()`、`timer_after()`/`timer_every()`/`cancel_timer()` 与生命周期钩子。
   - `player/modules.lua`：有序模块注册数组；决定创角、加载、钩子调用、跨天、收件箱消费的确定性顺序。
   - `player/registry.lua`（`Registry.build`）：在 `agent:init()` 期间校验模块名合法（不含 `.` 和 `$`）、无重名、`requests` 不得覆盖系统请求（`PingReq`/`LoginReq`/`ReconnectReq`/`GmReq`）、请求消息有效且配对 `*Res`、全部声明的方法确实存在、无重复请求或玩家 GM 命令，启动即暴露配置错误。
-  - `player/migrations.lua`：有序一次性存档迁移列表；每次 `login` 成功后按序检查 `player.applied_migrations[id]`，仅单条迁移成功时落标并标脏元信息，若某条失败立即中止后续依赖迁移且不落标，便于修复代码后下次登录自动重试。
+  - `player/migrations.lua`：有序一次性存档迁移列表；新建角色创角时直接将当前 `Migrations.list` 标为已应用，仅对旧存档在 `login` 期间按序执行未应用迁移，单条成功才落标，失败即中止便于修复后下次登录重试。
 
 ---
 
@@ -100,10 +101,10 @@ flowchart LR
 3. **写库安全语义**：
    - 仅更新本次采集到的脏字段（`"modules." .. name` 与元信息字段），且强制 `update_fields(..., { upsert = false })`——**禁止存盘路径意外创建残缺空文档**。
    - 仅当数据库返回 `base_error.succ` 且 `matched == 1` 时，才将 `saved_rev` 推进至快照采集时的修订号（期间新发生的写入使 `dirty_rev > snapshot_rev`，自动保留待下次存盘），并在落库成功后执行 `inbox.ack(snapshot.ack_ids)`。
-   - 若存盘失败，`saved_rev` 保持不变，脏标记完整保留等待下次重试；通过 `SAVE_GUARD_MT` `<close>` 守卫释放 `saving` 并唤醒 `flush_save()` 等待者。
-4. **Fail-Closed 加载与宽限期保底**：
+   - 若任一脏模块或元信息 `dump` / BSON 校验失败，整次拒绝写入数据库并返回失败（不产生跨模块撕裂写库，也不触发无 ack 导致的重放双倍发奖）；若写库失败，`saved_rev` 保持不变，脏标记完整保留等待下次重试；通过 `SAVE_GUARD_MT` `<close>` 守卫释放 `saving` 并唤醒 `flush_save()` 等待者。
+4. **Fail-Closed 加载与租约到期落盘保底**：
    - 已有存档加载时，任一模块 `load()` 抛错，`Player:load()` 立即返回 `false` 拒绝登录，**绝不把残缺对象登记进内存，更不会在后续存盘中覆盖线上好档**。
-   - 宽限期到期执行 `on_logout` + `flush_save()`；若 `flush_save()` 失败，**绝不驱逐内存玩家**，保持 `player.logged_out = true`（确保 `on_logout` 只触发一次且阻断宽限期重连/推送）并在 `min(grace_period_sec, 5)s` 后定时重试落盘；若玩家此时发起完整 `LoginReq` 则恢复正常在线。
+   - 租约到期（`session_timeout_sec` 无上行消息/心跳）执行 `on_logout` + `flush_save()`；若 `flush_save()` 失败，**绝不驱逐内存玩家**，保持 `player.logged_out = true`（确保 `on_logout` 只触发一次且阻断重连/推送）并在 `min(session_timeout_sec, 5)s` 后由巡检定时器自动重试落盘；若玩家此时发起完整 `LoginReq` 则恢复正常在线。
    - 优雅停机（`Agent:close()`）向在线玩家发 `KICK_SERVER_SHUTDOWN`，然后以 `shutdown_save_concurrency = 16` 并发、单玩家最多 `shutdown_save_retries = 3` 次重试完成全部在途与脏数据落盘。
 5. **漏标脏开发环境自检（`game.save_data_check`）**：
    - 开启 `game.save_data_check = true`（环境变量 `GAME_SAVE_DATA_CHECK=1`）后，系统会记录每个模块最近一次落盘快照；卸载前 `check_unsaved_mutations()` 深度比对当前 `dump()` 与上次落盘快照，若数据已变但未标脏则输出告警日志，帮助开发期第一时间定位漏调 `self:mark_dirty()`。
@@ -117,7 +118,9 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
 - 整数键映射（如 `{ [1001] = item }`）或稀疏数组（存在 `nil` 空洞，如 `[1] = "a", [3] = "c"`）
 - 同时包含字符串键与整数键的混合表
 - 非正整数键（`0`、负数、浮点）或非 string/number 类型键
-- 包含 NUL 字节（`\0`）的字符串键
+- 包含 NUL 字节（`\0`）、非法 UTF-8、以 `$` 开头或包含 `.` 的字符串键
+- 以 NUL 字节开头的多字节字符串值（避免误判为 BSON 子类型标签）或非法 UTF-8 字符串值
+- 根文档为数组或包含整数键
 - 嵌套深度超过 `64` 层或包含循环引用
 - 包含 `function`、`thread`、`userdata` 等非 BSON 基础值类型
 
@@ -136,8 +139,8 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
 | `dump()` | 内存常驻 | 创角与增量存盘时调用；无持久化状态可返回 `nil` | 返回可安全写 BSON 的纯表快照 |
 | `on_login()` | 连接会话 | 每次完整 `LoginReq` 成功后；严格晚于 `LoginRes(sid=0)`、`check_rollover()`、`drain_inbox()` | 下发登录全量同步推送（`sid = 1..N`） |
 | `on_reconnect()` | 连接会话 | 每次 `ReconnectReq` 成功后；严格晚于 `ReconnectRes(sid=0)`、回放环补帧、`check_rollover()`、`drain_inbox()` | 仅做必要的重连后增量提示（勿重复发全量） |
-| `on_disconnect()` | 连接会话 | 连接断开或 `gate_lost` 进入宽限期时 | 暂停强实时交互状态（保留玩家内存） |
-| `on_logout()` | 内存常驻 | 宽限期到期或关服卸载、最终 `flush_save()` 之前（保证只触发一次） | 结算离线态、清理外部房间/组队登记 |
+| `on_disconnect()` | 连接会话 | 连接断开或租约到期卸载（若尚未断开）时 | 暂停强实时交互状态（保留玩家内存直至租约到期） |
+| `on_logout()` | 内存常驻 | 租约到期或关服卸载、最终 `flush_save()` 之前（保证只触发一次） | 结算离线态、清理外部房间/组队登记 |
 | `on_new_day(prev, cur)` | 逻辑跨天 | 逻辑日推进时按模块顺序触发一次 | 重置每日计数与每日任务 |
 | `on_new_week(prev, cur)` | 逻辑跨周 | 逻辑周推进（周一对齐）时触发一次 | 重置每周限购/周常进度 |
 | `on_inbox(op)` | 延迟投递 | 登录/重连排空或在线 `wake_inbox` 唤醒时；认领须返回 `true` | 消费发奖、邮件等可靠离线操作 |
@@ -160,7 +163,7 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
     - `calendar.next_day_start(ts, cfg)`：下一次逻辑跨日的 Unix 秒时间戳
 - **跨天触发时机（`Player:check_rollover()`）**：
   - 在 `login`、`reconnect`、每次客户端请求分发前、`player_cmd`、`player_gm` 与 GM `clock_offset` 触发时以 O(1) 检查。
-  - 跨天时先更新 `last_day_index` 并 `mark_meta_dirty()`，按模块序执行 `on_new_day`、触发局部事件 `"new_day"`，若玩家在线则下发 `NewDayPush { server_time, day_index }`；跨周时同步更新 `last_week_index`、调用 `on_new_week` 并触发 `"new_week"`。
+  - 跨天时先更新 `last_day_index` 并 `mark_meta_dirty()`，按模块序执行 `on_new_day`、触发局部事件 `"new_day"`，若玩家处于在线或宽限期（未登出）则发送并写入回放环 `NewDayPush { server_time, day_index }`；跨周时同步更新 `last_week_index`、调用 `on_new_week` 并触发 `"new_week"`。
 
 ---
 

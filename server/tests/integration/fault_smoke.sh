@@ -83,13 +83,13 @@ wait_log_pattern() {
 start_game() {
     ctrl_game=$1
     game_log=$2
-    grace_sec=${3:-30}
+    session_timeout_sec=${3:-30}
     ring_size=${4:-128}
-    gate_timeout=${5:-25}
     mkdir -p "$ctrl_game"
 
     (
         cd "$server_dir/game"
+        export GAME_ENV="dev"
         export NODE_CONTROL_DIR="$ctrl_game"
         export DATA_DIR="$data_dir"
         export MONGO_HOST="${MONGO_HOST:-127.0.0.1}"
@@ -102,9 +102,8 @@ start_game() {
         export CLUSTER_BIND_HOST="127.0.0.1"
         export GAME_CLUSTER_PORT="19002"
         export GATE_ADDR="127.0.0.1:19001"
-        export GAME_GRACE_PERIOD_SEC="$grace_sec"
+        export GAME_SESSION_TIMEOUT_SEC="$session_timeout_sec"
         export GAME_REPLAY_RING_SIZE="$ring_size"
-        export GAME_GATE_TIMEOUT_SEC="$gate_timeout"
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$game_log" 2>&1 &
     game_pid=$!
@@ -125,6 +124,7 @@ start_gate() {
 
     (
         cd "$server_dir/gate"
+        export GAME_ENV="dev"
         export NODE_CONTROL_DIR="$ctrl_gate"
         export ADMIN_SECRET_FILE="$admin_secret_file"
         export GATE_ADMIN_PORT="19201"
@@ -203,8 +203,8 @@ printf '%s\n' "${MONGO_ROOT_PASSWORD:?缺少 MONGO_ROOT_PASSWORD}" >"$password_f
 printf '%s\n' "$auth_secret" >"$auth_secret_file"
 printf '%s\n' "$admin_secret" >"$admin_secret_file"
 
-# Suite 1: 场景 1（gate 硬杀重启 + gate_lost + SB-002 重连 + gate_boot 隔离）与场景 2（game 硬杀重启 + SERVER_RESTARTED 踢出）
-start_game "$temp_dir/ctrl-game-1a" "$log_dir/game-1a.log" 30 128 25
+# Suite 1: 场景 1（gate 硬杀重启 + SB-002 重连 + gate_boot 隔离 + 租约接管重连）与场景 2（game 硬杀重启 + SERVER_RESTARTED 踢出）
+start_game "$temp_dir/ctrl-game-1a" "$log_dir/game-1a.log" 30 128
 start_gate "$temp_dir/ctrl-gate-1a" "$log_dir/gate-1a.log" 1 2
 
 (
@@ -219,7 +219,7 @@ start_gate "$temp_dir/ctrl-gate-1a" "$log_dir/gate-1a.log" 1 2
 ) >"$log_dir/probe-crash.log" 2>&1 &
 probe_pid=$!
 
-# 场景 1：硬杀 gate（NO skynet-stop）并立即拉起新 gate，等待 game 感知 gate_boot 变更并广播 gate_lost
+# 场景 1：硬杀 gate（NO skynet-stop）并立即拉起新 gate，等待 game 感知 gate_boot 变更并刷新集群连接
 wait_barrier "$probe_pid" "$barrier_dir/s1_kill_gate"
 kill -KILL "$gate_pid"
 wait "$gate_pid" 2>/dev/null || true
@@ -236,7 +236,7 @@ kill -KILL "$game_pid"
 wait "$game_pid" 2>/dev/null || true
 game_pid=
 
-start_game "$temp_dir/ctrl-game-1b" "$log_dir/game-1b.log" 30 128 25
+start_game "$temp_dir/ctrl-game-1b" "$log_dir/game-1b.log" 30 128
 printf 'ready\n' >"$barrier_dir/s2_game_restarted.tmp"
 mv "$barrier_dir/s2_game_restarted.tmp" "$barrier_dir/s2_game_restarted"
 
@@ -249,22 +249,22 @@ if [ "$probe_status" -ne 0 ] || ! grep -q "FAULT_SUITE_CRASH_OK" "$log_dir/probe
 fi
 stop_nodes "$temp_dir/ctrl-game-1b" "$temp_dir/ctrl-gate-1b" "崩溃重启演练"
 
-# Suite 2: 场景 3（宽限期到期 on_logout + 存盘 + 卸载 + SESSION_EXPIRED）与场景 6（真实 MongoDB 并发首次登录竞态 + BUSY 重试）
-start_game "$temp_dir/ctrl-game-2" "$log_dir/game-2.log" 2 128 25
+# Suite 2: 场景 3（租约到期 on_logout + 存盘 + 卸载 + 静默超期自动回收 + SESSION_EXPIRED）与场景 6（真实 MongoDB 并发首次登录竞态 + BUSY 重试）
+start_game "$temp_dir/ctrl-game-2" "$log_dir/game-2.log" 2 128
 start_gate "$temp_dir/ctrl-gate-2" "$log_dir/gate-2.log" 5 3
 run_probe_sync "grace_and_race" "FAULT_SUITE_GRACE_RACE_OK" "$log_dir/probe-grace-race.log"
-stop_nodes "$temp_dir/ctrl-game-2" "$temp_dir/ctrl-gate-2" "宽限期与并发建号演练"
+stop_nodes "$temp_dir/ctrl-game-2" "$temp_dir/ctrl-gate-2" "租约超时与并发建号演练"
 
 # Suite 3: 场景 4（replay_ring_size=3 淘汰断档、伪造 last_sid、错误与已轮换 resume_token）
-start_game "$temp_dir/ctrl-game-3" "$log_dir/game-3.log" 15 3 25
+start_game "$temp_dir/ctrl-game-3" "$log_dir/game-3.log" 15 3
 start_gate "$temp_dir/ctrl-gate-3" "$log_dir/gate-3.log" 5 3
 run_probe_sync "replay_ring" "FAULT_SUITE_REPLAY_OK" "$log_dir/probe-replay.log"
 stop_nodes "$temp_dir/ctrl-game-3" "$temp_dir/ctrl-gate-3" "回放环边界演练"
 
 # Suite 4: 场景 5（gate 实时防护：max_connections=4、超长帧 413、突发限流 429、login_timeout_sec=2）
-start_game "$temp_dir/ctrl-game-4" "$log_dir/game-4.log" 30 128 25
+start_game "$temp_dir/ctrl-game-4" "$log_dir/game-4.log" 30 128
 start_gate "$temp_dir/ctrl-gate-4" "$log_dir/gate-4.log" 5 3 4 256 3 0 2
 run_probe_sync "gate_protections" "FAULT_SUITE_GATE_PROTECT_OK" "$log_dir/probe-gate-protect.log"
 stop_nodes "$temp_dir/ctrl-game-4" "$temp_dir/ctrl-gate-4" "网关实时防护演练"
 
-printf '%s\n' '双节点故障与边界演练通过（gate/game 硬杀重启保活隔离 + 宽限期到期卸载落盘 + 回放环断档与令牌轮换 + 网关超长帧/限流/超时/连接上限 + 真实 MongoDB 并发建号竞态）'
+printf '%s\n' '双节点故障与边界演练通过（gate/game 硬杀重启隔离接管 + 租约到期与静默超时卸载落盘 + 回放环断档与令牌轮换 + 网关超长帧/限流/超时/连接上限 + 真实 MongoDB 并发建号竞态）'

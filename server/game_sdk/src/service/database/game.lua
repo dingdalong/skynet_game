@@ -22,7 +22,9 @@ Database.collection_order = {
     "pending_ops",
 }
 
-Database.commands = setmetatable({}, { __index = Base.commands })
+Database.commands = setmetatable({
+    delete_many = true,
+}, { __index = Base.commands })
 
 function Database:ctor()
     Base.ctor(self)
@@ -52,8 +54,8 @@ function Database:init()
         { key = { { "player_id", 1 } }, name = "player_id", unique = true },
     })
     self:ensure_indexes("pending_ops", {
-        { key = { { "player_id", 1 }, { "created_at", 1 } }, name = "player_created" },
-        { key = { { "expire_at", 1 } },                      name = "expire_at_ttl", expireAfterSeconds = 0 },
+        { key = { { "player_id", 1 }, { "created_at", 1 }, { "_id", 1 } }, name = "player_created_id" },
+        { key = { { "expire_at", 1 } },                                    name = "expire_at_ttl",    expireAfterSeconds = 0 },
     })
 end
 
@@ -86,6 +88,18 @@ end
 function Database:find_and_modify(context, collection, opts)
     self:_assert_writable_collection(collection)
     return Base.find_and_modify(self, context, collection, opts)
+end
+
+---按非空过滤条件批量删除匹配文档（`limit = 0`），用于收件箱批量 `ack`。
+---@param _ base.CommandContext
+---@param collection string
+---@param filter table
+---@return integer
+function Database:delete_many(_, collection, filter)
+    assert(type(collection) == "string" and collection ~= "", "集合名必须是非空字符串")
+    assert(type(filter) == "table" and next(filter) ~= nil, "delete_many 过滤条件必须是非空 table")
+    local count = self:write("delete", collection, "deletes", { q = filter, limit = 0 })
+    return count
 end
 
 return Database

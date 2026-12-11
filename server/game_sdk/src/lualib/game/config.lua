@@ -110,7 +110,7 @@ function GameConfig.defaults()
     local proto_root = assert(skynet.getenv("proto_root"), "缺少游戏配置 proto_root")
     local data_root = assert(skynet.getenv("data_root"), "缺少游戏配置 data_root")
 
-    defaults.runtime.env = "dev"
+    defaults.runtime.env = "prod"
     defaults.node = {
         name = "node",
     }
@@ -305,7 +305,7 @@ end
 function GameConfig.validate_game(config)
     local runtime = Loader.table_field(config.runtime, "runtime")
     if runtime.env == nil then
-        runtime.env = "dev"
+        runtime.env = "prod"
     else
         local env_name = Loader.string_field(runtime.env, "runtime.env")
         assert(VALID_ENVS[env_name], "服务器配置 runtime.env 必须是 dev、staging 或 prod")

@@ -227,10 +227,14 @@ describe("game.route, game.push & game.player_call", function()
         assert.are.equal("call_timeout", calls[#calls].kind)
         assert.are.equal(120, calls[#calls].ticks)
 
-        -- RPC 超时映射为 SERVER_BUSY
+        -- RPC 超时映射为 SERVER_BUSY，且 ok=false 但 code=0 不得误判为 OK
         next_rpc_result = { base_error.timeout }
         local to_code = player_call.call("100002", "demo", "ping", nil, opts)
         assert.are.equal(game_error.SERVER_BUSY, to_code)
+
+        next_rpc_result = { base_error.succ, { ok = false, code = 0, error = "weird" } }
+        local zero_code = player_call.call("100002", "demo", "ping", nil, opts)
+        assert.are.equal(game_error.INTERNAL_ERROR, zero_code)
 
         player_call.clear_current_player(prev)
         assert.is_nil(player_call.get_current_player())

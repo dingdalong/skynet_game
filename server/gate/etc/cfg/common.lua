@@ -27,6 +27,7 @@ defaults.gate = {
         path = "/ws",
         trust_proxy = false,
         max_connections = 4096,
+        max_connections_per_ip = 256,
         max_frame_bytes = 65536,
         login_timeout_sec = 10,
         idle_timeout_sec = 60,
