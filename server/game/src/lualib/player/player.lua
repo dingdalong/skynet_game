@@ -9,13 +9,12 @@ local game_error = require("game.error")
 local clock = require("game.clock")
 local calendar = require("game.calendar")
 local inbox = require("game.inbox")
+local audit = require("game.audit")
 local bson_util = require("game.bson_util")
 local Migrations = require("player.migrations")
 
 local DEFAULT_REPLAY_RING_SIZE = 128
 local DEFAULT_REPLAY_RING_MAX_BYTES = 262144
-local DEFAULT_INBOX_BATCH_LIMIT = 64
-local MAX_INBOX_DRAIN_PAGES = 16
 local UINT32_MAX = 0xFFFFFFFF
 
 ---@class game.ReplayEntry
@@ -28,9 +27,14 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field meta_rev integer?
 ---@field mod_revs table<string, integer>
 ---@field mod_copies table<string, table>?
----@field ack_ids string[]
+---@field done_ids string[]
 ---@field dump_failed boolean
 ---@field dump_error string?
+
+---@class game.FailedInboxOp
+---@field op_id string
+---@field kind string
+---@field error string
 
 ---@class game.PlayerOptions
 ---@field player_id string
@@ -87,12 +91,9 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field module_dirty_rev table<string, integer>
 ---@field module_saved_rev table<string, integer>
 ---@field saving boolean
+---@field resave_after_flight boolean
 ---@field save_waiters thread[]
----@field draining_inbox boolean
----@field recently_acked_inbox_ids table<string, true>
----@field pending_inbox_acks string[]
----@field processed_inbox_ids table<string, true>
----@field skipped_inbox_ids table<string, true>
+---@field claimed_inbox_ids string[]
 ---@field last_saved_snapshots table<string, table>
 local Player = class()
 
@@ -102,13 +103,26 @@ local SAVE_GUARD_MT = {
     end,
 }
 
-local DRAIN_GUARD_MT = {
-    __close = function(guard)
-        local player = guard.player
-        player.draining_inbox = false
-        player.recently_acked_inbox_ids = {}
-    end,
-}
+---@param claimed_ids string[]
+---@param done_ids string[]
+---@return string[]
+local function remove_claimed_ids(claimed_ids, done_ids)
+    if #done_ids == 0 or #claimed_ids == 0 then
+        return claimed_ids
+    end
+    local done_set = {}
+    for i = 1, #done_ids do
+        done_set[done_ids[i]] = true
+    end
+    local remaining = {}
+    for i = 1, #claimed_ids do
+        local id = claimed_ids[i]
+        if not done_set[id] then
+            remaining[#remaining + 1] = id
+        end
+    end
+    return remaining
+end
 
 ---@param a any
 ---@param b any
@@ -198,13 +212,10 @@ function Player:ctor(opts)
     self.module_dirty_rev = {}
     self.module_saved_rev = {}
     self.saving = false
+    self.resave_after_flight = false
     self.save_waiters = {}
 
-    self.draining_inbox = false
-    self.recently_acked_inbox_ids = {}
-    self.pending_inbox_acks = {}
-    self.processed_inbox_ids = {}
-    self.skipped_inbox_ids = {}
+    self.claimed_inbox_ids = {}
     self.last_saved_snapshots = {}
 
     for i = 1, #self.registry.order do
@@ -257,7 +268,7 @@ function Player:has_dirty()
             return true
         end
     end
-    return #self.pending_inbox_acks > 0
+    return #self.claimed_inbox_ids > 0
 end
 
 ---@return string[]
@@ -272,7 +283,7 @@ function Player:dirty_module_names()
             names[#names + 1] = name
         end
     end
-    if #self.pending_inbox_acks > 0 then
+    if #self.claimed_inbox_ids > 0 then
         names[#names + 1] = "_inbox"
     end
     return names
@@ -441,10 +452,11 @@ function Player:_build_save_snapshot()
         meta_rev = nil,
         mod_revs = {},
         mod_copies = self:_save_check_enabled() and {} or nil,
-        ack_ids = {},
+        done_ids = {},
         dump_failed = false,
         dump_error = nil,
     }
+    self.resave_after_flight = false
 
     if self.meta_dirty_rev > self.meta_saved_rev then
         local ok_flags, flags_err = pcall(bson_util.assert_bson_safe, self.flags, "flags")
@@ -498,8 +510,8 @@ function Player:_build_save_snapshot()
         end
     end
 
-    for i = 1, #self.pending_inbox_acks do
-        snapshot.ack_ids[i] = self.pending_inbox_acks[i]
+    for i = 1, #self.claimed_inbox_ids do
+        snapshot.done_ids[i] = self.claimed_inbox_ids[i]
     end
 
     return snapshot
@@ -517,31 +529,7 @@ function Player:begin_async_save()
     return snapshot
 end
 
----@param ack_ids string[]
-function Player:_remove_acked_inbox_ids(ack_ids)
-    if #ack_ids == 0 then
-        return
-    end
-    local acked_set = {}
-    for i = 1, #ack_ids do
-        local id = ack_ids[i]
-        acked_set[id] = true
-        self.processed_inbox_ids[id] = nil
-        if self.draining_inbox then
-            self.recently_acked_inbox_ids[id] = true
-        end
-    end
-    local remaining = {}
-    for i = 1, #self.pending_inbox_acks do
-        local id = self.pending_inbox_acks[i]
-        if not acked_set[id] then
-            remaining[#remaining + 1] = id
-        end
-    end
-    self.pending_inbox_acks = remaining
-end
-
----提交一份已采集的存盘快照（执行 `$set` 落盘，仅成功后推进 `saved_rev` 并 `inbox.ack`）。
+---提交一份已采集的存盘快照（执行 `$set` 落盘，仅成功后推进 `saved_rev` 并将已认领收件箱条目翻为 `"done"`）。
 ---@param snapshot game.SaveSnapshot
 ---@return boolean ok
 ---@return any? err
@@ -549,7 +537,7 @@ function Player:commit_save_snapshot(snapshot)
     local _guard <close> = setmetatable({ player = self }, SAVE_GUARD_MT)
     local _ = _guard
 
-    -- 任一模块或元信息 dump/BSON 校验失败时整次拒绝落盘，防止跨模块撕裂写入及跳过 ack 引发的重启双倍发奖。
+    -- 任一模块或元信息 dump/BSON 校验失败时整次拒绝落盘，防止跨模块撕裂写入及误标收件箱完成。
     if snapshot.dump_failed then
         if self.agent and self.agent._record_save then
             self.agent:_record_save(false)
@@ -596,17 +584,22 @@ function Player:commit_save_snapshot(snapshot)
         end
     end
 
-    -- 仅在玩家存档成功落库后确认删除已消费的收件箱操作，确保崩溃不丢消息。
-    if #snapshot.ack_ids > 0 then
-        local ok_ack, ack_res, ack_err = pcall(inbox.ack, snapshot.ack_ids, self.db_addr)
-        if ok_ack and ack_res ~= false then
-            self:_remove_acked_inbox_ids(snapshot.ack_ids)
+    -- 玩家档成功落盘后，将本批已认领的收件箱条目翻为终态 done（不删除文档，保留防重插与对账）。
+    if #snapshot.done_ids > 0 then
+        local ok_done, done_res, done_err = pcall(inbox.mark_done, snapshot.done_ids, self.db_addr)
+        if ok_done and done_res ~= false then
+            self.claimed_inbox_ids = remove_claimed_ids(self.claimed_inbox_ids, snapshot.done_ids)
+            audit.emit("inbox_done", {
+                player_id = self.player_id,
+                op_ids = snapshot.done_ids,
+                count = #snapshot.done_ids,
+            })
         else
-            local err = (not ok_ack and ack_res) or ack_err or "inbox ack failed"
+            local err = (not ok_done and done_res) or done_err or "inbox mark_done failed"
             log.warn(
                 "player",
-                "inbox_ack",
-                "收件箱确认删除失败，将在下次存盘重试 player_id=%s err=%s",
+                "inbox_done",
+                "收件箱标记 done 失败（玩家档已落盘且不会重发），将在下次存盘重试 player_id=%s err=%s",
                 self.player_id,
                 tostring(err)
             )
@@ -617,7 +610,7 @@ function Player:commit_save_snapshot(snapshot)
         end
     end
 
-    if (wrote_fields or #snapshot.ack_ids > 0) and self.agent and self.agent._record_save then
+    if (wrote_fields or #snapshot.done_ids > 0) and self.agent and self.agent._record_save then
         self.agent:_record_save(true)
     end
 
@@ -731,131 +724,27 @@ function Player:check_rollover()
     return rolled_day, rolled_week
 end
 
----开启一次收件箱拉取/消费防重窗口，返回 Lua 5.5 `<close>` 守卫；若已在处理中则返回 `nil`。
----在 `fetch_inbox()` 与 `apply_inbox_ops()` 跨让出点配合使用时，由调用方持有该守卫覆盖全过程，
----确保期间队外 `inbox.ack()` 清理的 ID 均记入 `recently_acked_inbox_ids` 而不会重复消费。
----@return table? guard
-function Player:begin_inbox_drain()
-    if self.draining_inbox then
-        return nil
-    end
-    self.draining_inbox = true
-    self.recently_acked_inbox_ids = {}
-    return setmetatable({ player = self }, DRAIN_GUARD_MT)
-end
-
----仅执行异步 DB 查询按游标循环拉取全部可消费的收件箱条目，自动越过已消费未 ack 及本会话毒消息，不修改玩家内存状态。
----@param limit integer?
----@return table[]? ops
-function Player:fetch_inbox(limit)
-    local manage_guard = not self.draining_inbox
-    if manage_guard then
-        self.draining_inbox = true
-        self.recently_acked_inbox_ids = {}
-    end
-    local _own_guard <close> = manage_guard and setmetatable({ player = self }, DRAIN_GUARD_MT) or nil
-    local _ = _own_guard
-
-    local page_size = limit or DEFAULT_INBOX_BATCH_LIMIT
-    local collected = {}
-    local seen_in_fetch = {}
-    local after = nil
-    local last_cursor_key = nil
-
-    for _ = 1, MAX_INBOX_DRAIN_PAGES do
-        local fetch_opts = after ~= nil and { after = after } or nil
-        local ok_fetch, batch = pcall(inbox.fetch, self.player_id, page_size, self.db_addr, fetch_opts)
-        if not ok_fetch or type(batch) ~= "table" then
-            log.failure(
-                "player",
-                "drain_inbox",
-                string.format("player_id=%s err=%s", self.player_id, tostring(batch))
-            )
-            return #collected > 0 and collected or nil
-        end
-
-        for i = 1, #batch do
-            local op = batch[i]
-            local op_id = op and (op._id or op.id)
-            if
-                type(op_id) == "string"
-                and op_id ~= ""
-                and not seen_in_fetch[op_id]
-                and not self.processed_inbox_ids[op_id]
-                and not self.recently_acked_inbox_ids[op_id]
-                and not self.skipped_inbox_ids[op_id]
-            then
-                seen_in_fetch[op_id] = true
-                collected[#collected + 1] = op
-            end
-        end
-
-        if #batch < page_size then
-            break
-        end
-
-        local last_op = batch[#batch]
-        local last_id = last_op and (last_op._id or last_op.id)
-        local last_ts = last_op and last_op.created_at
-        if
-            type(last_ts) ~= "number"
-            or math.type(last_ts) ~= "integer"
-            or type(last_id) ~= "string"
-            or last_id == ""
-        then
-            break
-        end
-        local cursor_key = tostring(last_ts) .. "\0" .. last_id
-        if cursor_key == last_cursor_key then
-            break
-        end
-        last_cursor_key = cursor_key
-        after = { created_at = last_ts, id = last_id }
-    end
-
-    if manage_guard and next(self.recently_acked_inbox_ids) ~= nil then
-        local filtered = {}
-        for i = 1, #collected do
-            local op = collected[i]
-            local op_id = op and (op._id or op.id)
-            if not (type(op_id) == "string" and self.recently_acked_inbox_ids[op_id]) then
-                filtered[#filtered + 1] = op
-            end
-        end
-        return filtered
-    end
-    return collected
-end
-
----同步在内存中应用已拉取的收件箱条目；仅记录待确认 ID，待后续存盘成功后再删除。
----对未认领或处理报错的毒消息记入本会话 `skipped_inbox_ids`，避免阻塞后续正常条目。
+---同步在内存中应用已原子认领的收件箱条目：
+---认领成功记入 `claimed_inbox_ids` 并写 `inbox_applied` 审计日志，等待存盘成功后翻为 `"done"`；
+---无模块认领或执行抛错的条目收集至 `failed_ops` 并写 `inbox_failed` 审计日志与错误日志，供调用方标记 `"failed"`。
 ---@param ops table[]?
----@return integer processed_count
-function Player:apply_inbox_ops(ops)
+---@return integer applied_count
+---@return game.FailedInboxOp[] failed_ops
+function Player:apply_claimed_inbox_ops(ops)
+    ---@type game.FailedInboxOp[]
+    local failed_ops = {}
     if type(ops) ~= "table" or #ops == 0 then
-        return 0
+        return 0, failed_ops
     end
-    local manage_guard = not self.draining_inbox
-    if manage_guard then
-        self.draining_inbox = true
-        self.recently_acked_inbox_ids = {}
-    end
-    local _own_guard <close> = manage_guard and setmetatable({ player = self }, DRAIN_GUARD_MT) or nil
-    local _ = _own_guard
 
-    local processed_count = 0
+    local applied_count = 0
     for i = 1, #ops do
         local op = ops[i]
         local op_id = op and (op._id or op.id)
-        if
-            type(op_id) == "string"
-            and op_id ~= ""
-            and not self.processed_inbox_ids[op_id]
-            and not self.recently_acked_inbox_ids[op_id]
-            and not self.skipped_inbox_ids[op_id]
-        then
+        if type(op_id) == "string" and op_id ~= "" then
+            local kind = type(op.kind) == "string" and op.kind or ""
             local handled = false
-            local failed = false
+            local fail_err = nil
             for m = 1, #self.registry.order do
                 local name = self.registry.order[m].name
                 local mod = self.modules[name]
@@ -863,7 +752,7 @@ function Player:apply_inbox_ops(ops)
                 if type(fn) == "function" then
                     local ok_op, res = xpcall(fn, debug.traceback, mod, op)
                     if not ok_op then
-                        failed = true
+                        fail_err = string.format("module=%s err=%s", name, tostring(res))
                         log.failure(
                             "player",
                             "on_inbox",
@@ -885,42 +774,43 @@ function Player:apply_inbox_ops(ops)
                 end
             end
 
-            if handled and not failed then
-                self.processed_inbox_ids[op_id] = true
-                self.pending_inbox_acks[#self.pending_inbox_acks + 1] = op_id
-                processed_count = processed_count + 1
+            if handled and fail_err == nil then
+                self.claimed_inbox_ids[#self.claimed_inbox_ids + 1] = op_id
+                applied_count = applied_count + 1
+                audit.emit("inbox_applied", {
+                    player_id = self.player_id,
+                    op_id = op_id,
+                    kind = kind,
+                })
             else
-                -- 毒消息（抛错或无模块认领）在本会话内跳过，防止阻塞后续收件箱条目；下次冷登录仍可重试。
-                self.skipped_inbox_ids[op_id] = true
-                if not failed then
-                    log.warn(
+                if fail_err == nil then
+                    fail_err = "unhandled inbox kind: " .. tostring(op.kind)
+                    log.failure(
                         "player",
-                        "drain_inbox",
-                        "未找到处理该收件箱消息的模块 player_id=%s op_id=%s kind=%s",
-                        self.player_id,
-                        op_id,
-                        tostring(op.kind)
+                        "on_inbox",
+                        string.format(
+                            "未找到处理该收件箱消息的模块 player_id=%s op_id=%s kind=%s",
+                            self.player_id,
+                            op_id,
+                            tostring(op.kind)
+                        )
                     )
                 end
+                failed_ops[#failed_ops + 1] = {
+                    op_id = op_id,
+                    kind = kind,
+                    error = fail_err,
+                }
+                audit.emit("inbox_failed", {
+                    player_id = self.player_id,
+                    op_id = op_id,
+                    kind = kind,
+                    error = fail_err,
+                })
             end
         end
     end
-    return processed_count
-end
-
----拉取并消费玩家延迟投递收件箱（`pending_ops`）；仅记录待确认 ID，待后续存盘成功后再删除。
----@param limit integer?
----@return integer processed_count
-function Player:drain_inbox(limit)
-    local _guard <close> = self:begin_inbox_drain()
-    if not _guard then
-        return 0
-    end
-    local ops = self:fetch_inbox(limit)
-    if not ops then
-        return 0
-    end
-    return self:apply_inbox_ops(ops)
+    return applied_count, failed_ops
 end
 
 ---@return boolean

@@ -16,6 +16,7 @@ local game_error = require("game.error")
 local datatable = require("game.datatable")
 local clock = require("game.clock")
 local audit = require("game.audit")
+local inbox = require("game.inbox")
 local player_call = require("game.player_call")
 local Player = require("player.player")
 local Registry = require("player.registry")
@@ -26,6 +27,7 @@ local OUTBOX_FLUSH_BYTES = 32768
 local SHUTDOWN_RETRY_SLEEP_TICKS = 50
 local LEASE_CHECK_INTERVAL_SEC = 1
 local SAVE_RETRY_SEC = 5
+local INBOX_CLAIM_LIMIT = 50
 
 ---@class game.OutboxItem
 ---@field session_id integer
@@ -419,6 +421,169 @@ end
 
 ---@param pid string
 ---@param expected_player game.Player
+---@param snapshot game.SaveSnapshot?
+function Agent:_commit_async_save_loop(pid, expected_player, snapshot)
+    while snapshot ~= nil do
+        local ok_commit = expected_player:commit_save_snapshot(snapshot)
+        snapshot = nil
+        if not ok_commit or self.closing then
+            break
+        end
+        if expected_player.resave_after_flight then
+            self.queue:run(pid, function()
+                expected_player.resave_after_flight = false
+                if self.players[pid] ~= expected_player or self.closing or expected_player.state == "unloaded" then
+                    return
+                end
+                snapshot = expected_player:begin_async_save()
+            end)
+        end
+    end
+end
+
+---@param pid string
+---@param expected_player game.Player
+function Agent:_trigger_async_save(pid, expected_player)
+    if self.closing then
+        return
+    end
+    skynet.fork(function()
+        local snapshot
+        self.queue:run(pid, function()
+            if self.players[pid] ~= expected_player or self.closing or expected_player.state == "unloaded" then
+                return
+            end
+            snapshot = expected_player:begin_async_save()
+            if snapshot == nil and expected_player.saving and expected_player:has_dirty() then
+                expected_player.resave_after_flight = true
+            end
+        end)
+        if snapshot then
+            self:_commit_async_save_loop(pid, expected_player, snapshot)
+        end
+    end)
+end
+
+---@param pid string
+---@param db_addr string?
+---@return table[] ops
+---@return any? partial_err
+function Agent:_claim_inbox_batch(pid, db_addr)
+    local ok, ops_or_err, partial_err = pcall(inbox.claim_batch, pid, INBOX_CLAIM_LIMIT, db_addr)
+    if not ok then
+        log.failure(self.service_name, "claim_inbox", string.format("player_id=%s err=%s", pid, tostring(ops_or_err)))
+        return {}, ops_or_err
+    end
+    local ops = type(ops_or_err) == "table" and ops_or_err or {}
+    if partial_err ~= nil then
+        log.failure(
+            self.service_name,
+            "claim_inbox",
+            string.format("player_id=%s claimed=%d err=%s", pid, #ops, tostring(partial_err))
+        )
+    end
+    return ops, partial_err
+end
+
+---@param pid string
+---@param db_addr string?
+---@param failed_ops game.FailedInboxOp[]?
+function Agent:_mark_failed_sync(pid, db_addr, failed_ops)
+    if type(failed_ops) ~= "table" or #failed_ops == 0 then
+        return
+    end
+    for i = 1, #failed_ops do
+        local item = failed_ops[i]
+        local ok_mark, mark_err = pcall(inbox.mark_failed, item.op_id, item.error, db_addr)
+        if not ok_mark then
+            log.warn(
+                self.service_name,
+                "inbox_mark_failed",
+                "收件箱毒消息标记 failed 失败 player_id=%s op_id=%s err=%s",
+                pid,
+                tostring(item.op_id),
+                tostring(mark_err)
+            )
+        end
+    end
+end
+
+---@param pid string
+---@param db_addr string?
+---@param failed_ops game.FailedInboxOp[]?
+function Agent:_mark_failed_async(pid, db_addr, failed_ops)
+    if type(failed_ops) ~= "table" or #failed_ops == 0 then
+        return
+    end
+    skynet.fork(function()
+        self:_mark_failed_sync(pid, db_addr, failed_ops)
+    end)
+end
+
+---@param pid string
+function Agent:_schedule_wake_inbox(pid)
+    if self.closing then
+        return
+    end
+    skynet.fork(function()
+        self:wake_inbox(nil, pid)
+    end)
+end
+
+---当登录/重连/唤醒在已原子认领收件箱条目后发生关服或前置失效而中止时，
+---同步完成应用、`mark_failed` 与 `flush_save()`（落盘并翻 `"done"`），确保不遗留孤儿 `"claimed"`。
+---@param player game.Player
+---@param ops table[]?
+function Agent:_settle_claimed_ops_on_abort(player, ops)
+    if type(ops) ~= "table" or #ops == 0 then
+        return
+    end
+    local prev = player_call.set_current_player(player.player_id)
+    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+    local _ = _pc_guard
+
+    player:check_rollover()
+    local applied_count, failed_ops = player:apply_claimed_inbox_ops(ops)
+    if #failed_ops > 0 then
+        self:_mark_failed_sync(player.player_id, player.db_addr, failed_ops)
+    end
+    if applied_count > 0 then
+        local ok_call, res_or_err, flush_err = xpcall(player.flush_save, debug.traceback, player)
+        local ok_save = ok_call and res_or_err == true
+        if not ok_save then
+            log.failure(
+                self.service_name,
+                "inbox_abort_save",
+                string.format(
+                    "中止路径收件箱兜底落盘失败 player_id=%s err=%s",
+                    player.player_id,
+                    tostring(ok_call and flush_err or res_or_err)
+                )
+            )
+        end
+    end
+end
+
+---@param pid string
+---@param post_player game.Player?
+---@param post_db_addr string?
+---@param failed_ops game.FailedInboxOp[]?
+---@param need_save boolean
+---@param need_more_inbox boolean
+function Agent:_finalize_inbox_post_actions(pid, post_player, post_db_addr, failed_ops, need_save, need_more_inbox)
+    if failed_ops and #failed_ops > 0 then
+        self:_mark_failed_async(pid, post_db_addr, failed_ops)
+    end
+    if need_save and post_player then
+        self:_trigger_async_save(pid, post_player)
+    end
+    if need_more_inbox and not self.closing then
+        self:_schedule_wake_inbox(pid)
+    end
+end
+
+---@param pid string
+---@param expected_player game.Player
 function Agent:_on_periodic_save(pid, expected_player)
     local snapshot
     self.queue:run(pid, function()
@@ -431,7 +596,7 @@ function Agent:_on_periodic_save(pid, expected_player)
     end)
     -- 在玩家串行队列外执行 MongoDB 写入，避免存盘 IO 阻塞后续客户端请求。
     if snapshot then
-        expected_player:commit_save_snapshot(snapshot)
+        self:_commit_async_save_loop(pid, expected_player, snapshot)
     end
 end
 
@@ -632,7 +797,13 @@ function Agent:login(_, req)
         return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
     end
 
-    return self.queue:run(pid, function()
+    local post_player = nil
+    local post_db_addr = nil
+    local post_failed_ops = nil
+    local need_save = false
+    local need_more_inbox = false
+
+    local res = self.queue:run(pid, function()
         if self.closing then
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
@@ -704,11 +875,13 @@ function Agent:login(_, req)
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
 
-        -- 先完成收件箱 DB 拉取，再踢旧会话、绑定新会话并发送 LoginRes，避免让出期间提前冲刷 LoginRes。
-        local _drain_guard <close> = player:begin_inbox_drain()
-        local inbox_ops = _drain_guard and player:fetch_inbox() or nil
+        -- 先完成收件箱原子认领，再踢旧会话、绑定新会话并发送 LoginRes，避免让出期间提前冲刷 LoginRes。
+        local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
 
         if self.closing then
+            if is_new_loaded or self.players[pid] == player then
+                self:_settle_claimed_ops_on_abort(player, inbox_ops)
+            end
             abort_new_player()
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
@@ -745,7 +918,7 @@ function Agent:login(_, req)
         player:clear_replay_ring()
         player.resume_token = crypto.random_hex(32)
 
-        -- 顺序硬约束：先发 LoginRes(sid=0)，再同步跨天检查(NewDayPush)、消费收件箱、触发 on_login 推送(sid=1..N)。
+        -- 顺序硬约束：先发 LoginRes(sid=0)，再同步跨天检查(NewDayPush)、消费已认领收件箱、触发 on_login 推送(sid=1..N)。
         player:send_response("LoginRes", {
             player_id = pid,
             resume_token = player.resume_token,
@@ -755,8 +928,17 @@ function Agent:login(_, req)
         }, req.seq or 0, { untracked = true })
 
         player:check_rollover()
-        if inbox_ops then
-            player:apply_inbox_ops(inbox_ops)
+        if #inbox_ops > 0 then
+            local applied_count, failed_ops = player:apply_claimed_inbox_ops(inbox_ops)
+            post_db_addr = player.db_addr
+            post_failed_ops = failed_ops
+            if applied_count > 0 then
+                post_player = player
+                need_save = true
+            end
+            if claim_err == nil and #inbox_ops >= INBOX_CLAIM_LIMIT then
+                need_more_inbox = true
+            end
         end
         player:call_hook("on_login")
 
@@ -765,6 +947,9 @@ function Agent:login(_, req)
 
         return { ok = true, player_id = pid }
     end)
+
+    self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)
+    return res
 end
 
 ---@param _ base.CommandContext
@@ -782,7 +967,13 @@ function Agent:reconnect(_, req)
         return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
     end
 
-    return self.queue:run(pid, function()
+    local post_player = nil
+    local post_db_addr = nil
+    local post_failed_ops = nil
+    local need_save = false
+    local need_more_inbox = false
+
+    local res = self.queue:run(pid, function()
         if self.closing then
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
@@ -806,11 +997,13 @@ function Agent:reconnect(_, req)
             return { ok = false, code = game_error.SESSION_EXPIRED, error = "session expired" }
         end
 
-        -- 先完成收件箱 DB 拉取，再复检前置条件并发送 ReconnectRes，避免让出期间提前冲刷 ReconnectRes。
-        local _drain_guard <close> = player:begin_inbox_drain()
-        local inbox_ops = _drain_guard and player:fetch_inbox() or nil
+        -- 先完成收件箱原子认领，再复检前置条件并发送 ReconnectRes，避免让出期间提前冲刷 ReconnectRes。
+        local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
 
         if self.closing then
+            if self.players[pid] == player and player.state ~= "unloaded" then
+                self:_settle_claimed_ops_on_abort(player, inbox_ops)
+            end
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
         if
@@ -821,6 +1014,9 @@ function Agent:reconnect(_, req)
             or not crypto.equals(player.resume_token, req.resume_token)
             or not player:can_replay(last_sid)
         then
+            if self.players[pid] == player and player.state ~= "unloaded" then
+                self:_settle_claimed_ops_on_abort(player, inbox_ops)
+            end
             return { ok = false, code = game_error.SESSION_EXPIRED, error = "session expired" }
         end
 
@@ -845,7 +1041,7 @@ function Agent:reconnect(_, req)
         local head_sid = player.head_sid
         local replay_frames = player:frames_since(last_sid)
 
-        -- 顺序硬约束：先发 ReconnectRes(sid=0)，再按序重放遗漏帧，最后同步跨天/消费收件箱/on_reconnect。
+        -- 顺序硬约束：先发 ReconnectRes(sid=0)，再按序重放遗漏帧，最后同步跨天/消费已认领收件箱/on_reconnect。
         player:send_response("ReconnectRes", {
             player_id = pid,
             resume_token = player.resume_token,
@@ -862,8 +1058,17 @@ function Agent:reconnect(_, req)
         local _ = _pc_guard
 
         player:check_rollover()
-        if inbox_ops then
-            player:apply_inbox_ops(inbox_ops)
+        if #inbox_ops > 0 then
+            local applied_count, failed_ops = player:apply_claimed_inbox_ops(inbox_ops)
+            post_db_addr = player.db_addr
+            post_failed_ops = failed_ops
+            if applied_count > 0 then
+                post_player = player
+                need_save = true
+            end
+            if claim_err == nil and #inbox_ops >= INBOX_CLAIM_LIMIT then
+                need_more_inbox = true
+            end
         end
         player:call_hook("on_reconnect")
 
@@ -871,6 +1076,9 @@ function Agent:reconnect(_, req)
 
         return { ok = true, player_id = pid }
     end)
+
+    self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)
+    return res
 end
 
 ---@param player game.Player
@@ -1499,23 +1707,59 @@ function Agent:player_gm(_, pid, command, args)
     end)
 end
 
----@param _ base.CommandContext
+---@param _ base.CommandContext?
 ---@param pid string
 function Agent:wake_inbox(_, pid)
-    if not self.players[pid] and not self.busy[pid] then
+    if self.closing or (not self.players[pid] and not self.busy[pid]) then
         return
     end
+    local post_player = nil
+    local post_db_addr = nil
+    local post_failed_ops = nil
+    local need_save = false
+    local need_more_inbox = false
+
     self.queue:run(pid, function()
         local player = self.players[pid]
-        if player and not player.logged_out and (player.state == "online" or player.state == "grace") then
-            local prev = player_call.set_current_player(pid)
-            local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-            local _ = _pc_guard
+        if
+            self.closing
+            or not player
+            or player.logged_out
+            or (player.state ~= "online" and player.state ~= "grace")
+        then
+            return
+        end
 
-            player:check_rollover()
-            player:drain_inbox()
+        local prev = player_call.set_current_player(pid)
+        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+        local _ = _pc_guard
+
+        player:check_rollover()
+        local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
+        if #inbox_ops == 0 then
+            return
+        end
+        if self.closing or self.players[pid] ~= player or player.logged_out or player.state == "unloaded" then
+            if self.players[pid] == player and player.state ~= "unloaded" then
+                self:_settle_claimed_ops_on_abort(player, inbox_ops)
+            end
+            return
+        end
+
+        player:check_rollover()
+        local applied_count, failed_ops = player:apply_claimed_inbox_ops(inbox_ops)
+        post_db_addr = player.db_addr
+        post_failed_ops = failed_ops
+        if applied_count > 0 then
+            post_player = player
+            need_save = true
+        end
+        if claim_err == nil and #inbox_ops >= INBOX_CLAIM_LIMIT then
+            need_more_inbox = true
         end
     end)
+
+    self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)
 end
 
 ---@param _ base.CommandContext

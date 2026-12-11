@@ -42,8 +42,8 @@
     - `players`：唯一索引 `player_id`
     - `accounts`：唯一索引 `account` 与 `player_id`
     - `counters`：号段计数器（按 `_id` 主键）
-    - `pending_ops`：复合索引 `(player_id, created_at, _id)` 与 TTL 索引 `expire_at`（`expireAfterSeconds = 0`）
-  - 提供 `delete_many` 批量删除命令供 `game.inbox.ack` 使用；在 `runtime.env == "dev"` 下，对未在 `known_collections` 登记的集合执行 `write` 或 `find_and_modify` 会立即断言失败，倒逼新集合先登记索引再上线。
+    - `pending_ops`：复合索引 `(player_id, status, created_at, _id)`、滞留对账索引 `(status, claimed_at)` 与 TTL 索引 `expire_at`（`expireAfterSeconds = 0`）
+  - 提供 `update_many_fields` 批量更新命令供 `game.inbox.mark_done` 使用（不提供批量删除，避免误删账本记录）；在 `runtime.env == "dev"` 下，对未在 `known_collections` 登记的集合执行 `write` 或 `find_and_modify` 会立即断言失败，倒逼新集合先登记索引再上线。
 
 ---
 
@@ -64,7 +64,7 @@ flowchart LR
   - 负责登录入口保护：先执行 `game.auth.verify` 与 `min_client_version` 校验，再经独立令牌桶（`login_bucket` 与 `reconnect_bucket` 各自 `login_rate_capacity = 200`、`login_rate_per_sec = 100`，刷重连不影响真实登录）限流，并基于 1 秒定时器单飞刷新的缓存校验 `max_online = 10000`（GM 与白名单豁免）。
   - 首次登录通过 `game.id` 申请 `player_id` 并以 `$setOnInsert` + `upsert = true` 幂等写入 `accounts`（多节点并发首登撞唯一索引时自动回读），避免同账号并发首次登录产生双档。
   - 执行封禁（基于真实墙钟 `ban_until > os.time()`，并在 `agent:login` 成功后二次复检）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
-  - 同时承载 `gate` 重启/断网恢复集群通道刷新（SB-002）与 11 条服级 GM 命令（维护、配表热更、日志级别与时钟偏移自动同步至多 `game` 节点）。
+  - 同时承载 `gate` 重启/断网恢复集群通道刷新（SB-002）与 12 条服级 GM 命令（维护、配表热更、日志级别、时钟偏移自动同步至多 `game` 节点，以及收件箱投递与滞留查询）。
 - **`agent×N` 分片服务（`.agent_1..N` / `@agent_1..N`）**：
   - 由 `game/src/main.lua` 按 `topology.agents_per_game`（默认 `2`）通过 `instance:launch_indexed("agent", N)` 启动并注册集群名 `agent_<index>`。
   - 每个 `agent` 持有一份 `helper.keyed_queue`（按 `player_id` 分键串行）：**所有修改玩家状态的入口**（`login`、`reconnect`、`client`（含在线 `PingReq`）、`disconnect`、`push`/`push_many`/`broadcast`、`kick`/`kick_all`、`player_cmd`、`player_gm`、`wake_inbox`、玩家定时器、租约超时卸载、关服落盘）一律在对应 `player_id` 的串行队列内执行；`client` 在入队前零让出，严格保证单玩家消息 FIFO。
@@ -100,8 +100,8 @@ flowchart LR
    - **退出 `keyed_queue` 后**再执行 `commit_save_snapshot(snapshot)` 写 MongoDB，存盘网络 IO 不阻塞该玩家后续客户端请求。
 3. **写库安全语义**：
    - 仅更新本次采集到的脏字段（`"modules." .. name` 与元信息字段），且强制 `update_fields(..., { upsert = false })`——**禁止存盘路径意外创建残缺空文档**。
-   - 仅当数据库返回 `base_error.succ` 且 `matched == 1` 时，才将 `saved_rev` 推进至快照采集时的修订号（期间新发生的写入使 `dirty_rev > snapshot_rev`，自动保留待下次存盘），并在落库成功后执行 `inbox.ack(snapshot.ack_ids)`。
-   - 若任一脏模块或元信息 `dump` / BSON 校验失败，整次拒绝写入数据库并返回失败（不产生跨模块撕裂写库，也不触发无 ack 导致的重放双倍发奖）；若写库失败，`saved_rev` 保持不变，脏标记完整保留等待下次重试；通过 `SAVE_GUARD_MT` `<close>` 守卫释放 `saving` 并唤醒 `flush_save()` 等待者。
+   - 仅当数据库返回 `base_error.succ` 且 `matched == 1` 时，才将 `saved_rev` 推进至快照采集时的修订号（期间新发生的写入使 `dirty_rev > snapshot_rev`，自动保留待下次存盘），并在落库成功后执行 `inbox.mark_done(snapshot.done_ids)` 将已认领收件箱条目翻为 `"done"`。
+   - 若任一脏模块或元信息 `dump` / BSON 校验失败，整次拒绝写入数据库并返回失败（不产生跨模块撕裂写库，也不误标收件箱完成）；若写库失败，`saved_rev` 保持不变，脏标记完整保留等待下次重试；通过 `SAVE_GUARD_MT` `<close>` 守卫释放 `saving` 并唤醒 `flush_save()` 等待者。
 4. **Fail-Closed 加载与租约到期落盘保底**：
    - 已有存档加载时，任一模块 `load()` 抛错，`Player:load()` 立即返回 `false` 拒绝登录，**绝不把残缺对象登记进内存，更不会在后续存盘中覆盖线上好档**。
    - 租约到期（`session_timeout_sec` 无上行消息/心跳）执行 `on_logout` + `flush_save()`；若 `flush_save()` 失败，**绝不驱逐内存玩家**，保持 `player.logged_out = true`（确保 `on_logout` 只触发一次且阻断重连/推送）并在 `min(session_timeout_sec, 5)s` 后由巡检定时器自动重试落盘；若玩家此时发起完整 `LoginReq` 则恢复正常在线。
@@ -137,8 +137,8 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
 | `on_create()` | 内存常驻 | 玩家首次创角，写入初始 MongoDB 文档前 | 初始化新手道具、默认配置 |
 | `load(data)` | 内存常驻 | 从数据库加载玩家入内存；新模块上线旧档 `data` 可能为 `nil`，须容忍缺省 | 反序列化模块内存状态（fail-closed） |
 | `dump()` | 内存常驻 | 创角与增量存盘时调用；无持久化状态可返回 `nil` | 返回可安全写 BSON 的纯表快照 |
-| `on_login()` | 连接会话 | 每次完整 `LoginReq` 成功后；严格晚于 `LoginRes(sid=0)`、`check_rollover()`、`drain_inbox()` | 下发登录全量同步推送（`sid = 1..N`） |
-| `on_reconnect()` | 连接会话 | 每次 `ReconnectReq` 成功后；严格晚于 `ReconnectRes(sid=0)`、回放环补帧、`check_rollover()`、`drain_inbox()` | 仅做必要的重连后增量提示（勿重复发全量） |
+| `on_login()` | 连接会话 | 每次完整 `LoginReq` 成功后；严格晚于 `LoginRes(sid=0)`、`check_rollover()`、`apply_claimed_inbox_ops()` | 下发登录全量同步推送（`sid = 1..N`） |
+| `on_reconnect()` | 连接会话 | 每次 `ReconnectReq` 成功后；严格晚于 `ReconnectRes(sid=0)`、回放环补帧、`check_rollover()`、`apply_claimed_inbox_ops()` | 仅做必要的重连后增量提示（勿重复发全量） |
 | `on_disconnect()` | 连接会话 | 连接断开或租约到期卸载（若尚未断开）时 | 暂停强实时交互状态（保留玩家内存直至租约到期） |
 | `on_logout()` | 内存常驻 | 租约到期或关服卸载、最终 `flush_save()` 之前（保证只触发一次） | 结算离线态、清理外部房间/组队登记 |
 | `on_new_day(prev, cur)` | 逻辑跨天 | 逻辑日推进时按模块顺序触发一次 | 重置每日计数与每日任务 |

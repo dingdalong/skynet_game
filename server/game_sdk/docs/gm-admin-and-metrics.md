@@ -1,6 +1,6 @@
 # GM 控制台、管理 HTTP 服务、审计日志与监控指标
 
-本手册说明 `admin` 内部运维 HTTP 服务、`game.signed_request` 规范 HMAC 签名、11 条服级 GM 命令、客户端 `GmReq` 权限隔离、`game.audit` 结构化审计日志，以及全节点 O(1) 有界基数监控指标。底座 HTTP 与 Prometheus 渲染细节参见 [http-and-metrics.md](../../skynet_base/docs/http-and-metrics.md)。
+本手册说明 `admin` 内部运维 HTTP 服务、`game.signed_request` 规范 HMAC 签名、12 条服级 GM 命令、客户端 `GmReq` 权限隔离、`game.audit` 结构化审计日志，以及全节点 O(1) 有界基数监控指标。底座 HTTP 与 Prometheus 渲染细节参见 [http-and-metrics.md](../../skynet_base/docs/http-and-metrics.md)。
 
 ## 能力与源码入口
 
@@ -11,7 +11,7 @@
 | 服级与玩家级 GM 命令注册表（全路径自带审计） | `require("game.gm")` | [gm.lua](../src/lualib/game/gm.lua) |
 | 结构化 JSON 审计日志门面 | `require("game.audit")` | [audit.lua](../src/lualib/game/audit.lua) |
 | 网关 5 项 O(1) `gate_*` 指标采集 | `ws_gate:metrics` | [ws_gate/init.lua](../../gate/src/service/ws_gate/init.lua) |
-| 登录 2 项 `login_*` 指标与 11 条服级 GM 实现 | `login` 服务 | [login/init.lua](../../game/src/service/login/init.lua) |
+| 登录 2 项 `login_*` 指标与 12 条服级 GM 实现 | `login` 服务 | [login/init.lua](../../game/src/service/login/init.lua) |
 | 代理 7 项 `agent_*` 指标与客户端 `GmReq` 处理 | `agent` 服务 | [agent/init.lua](../../game/src/service/agent/init.lua) |
 
 ---
@@ -68,9 +68,9 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 
 ---
 
-## 三、11 条内置服级 GM 命令清单
+## 三、12 条内置服级 GM 命令清单
 
-`game` 节点的 `.login` 服务在启动期通过 `game.gm` 注册了全部 11 条服级命令，经 `POST /gm/<command>` 调用，每次执行无论成功或失败均由 `game.gm:execute_server` 自动记录 `audit` 审计事件：
+`game` 节点的 `.login` 服务在启动期通过 `game.gm` 注册了全部 12 条服级命令，经 `POST /gm/<command>` 调用，每次执行无论成功或失败均由 `game.gm:execute_server` 自动记录 `audit` 审计事件：
 
 | # | 命令名 | 请求体 JSON 参数 | 行为与结果 |
 | --- | --- | --- | --- |
@@ -84,7 +84,8 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | 8 | `log_level` | `{ level }` | 调 `.main:set_log_level` 广播切换本节点全部服务日志级别（`debug`/`info`/`warn`/`error`） |
 | 9 | `clock_offset` | `{ offset_sec, trigger_rollover? }` | 调整逻辑时钟偏移并同步全服 `agent`（默认触发在线玩家 `check_rollover`）；**`prod` 环境强制返回 `FORBIDDEN (403)`** |
 | 10 | `player_cmd` | `{ player_id, command, args? }` | 路由到目标 `agent:player_gm` 对在线/宽限期玩家执行模块注册的 `module.gm` 命令（支持 `"cmd"` 或 `"<mod>.<cmd>"`） |
-| 11 | `inbox_enqueue` | `{ player_id, kind, id?, payload?, ttl_sec? }` | 调用 `game.inbox.enqueue` 幂等写入 `pending_ops` 并唤醒目标 `agent`（未传 `id` 时自动生成 `"gm-" .. random_hex(16)`），返回 `{ id, player_id, kind, created }` |
+| 11 | `inbox_enqueue` | `{ player_id, kind, id?, payload?, ttl_sec? }` | 调用 `game.inbox.enqueue` 幂等写入 `pending_ops`（`$setOnInsert` 置 `status="pending"`，未传 `id` 时自动生成 `"gm-" .. random_hex(16)`），仅首次创建或仍为 `pending` 时唤醒目标 `agent`，返回 `{ id, player_id, kind, created, status }` |
+| 12 | `inbox_stuck` | `{ stale_sec?, limit?, player_id?, status? }` | 只读调用 `game.inbox.list_stuck` 排查滞留 `claimed`（默认超过 60s）或 `failed` 的收件箱条目（`limit` 默认 50、上限 200），返回 `{ count, items }` 供对账与人工补发 |
 
 ---
 
@@ -112,6 +113,9 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 - `ban`：账号封禁/解封（`account`、`player_id`、`ban_until`）
 - `gm`：服级 GM 执行全路径（`scope = "server"`、`command`、`ok`、`code`、`args`、`actor`、`source`、`error`）
 - `gm_client`：客户端 `GmReq` 执行全路径（`player_id`、`command`、`ok`、`code`、`error`）
+- `inbox_applied`：收件箱条目原子认领后已应用到玩家内存（`player_id`、`op_id`、`kind`）
+- `inbox_failed`：收件箱毒消息无模块处理或抛错被隔离（`player_id`、`op_id`、`kind`、`error`）
+- `inbox_done`：玩家档落盘成功后收件箱条目批量翻为终态 `done`（`player_id`、`op_ids`、`count`）
 
 ---
 

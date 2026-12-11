@@ -237,19 +237,49 @@ describe("game_sdk", function()
         assert.are.equal("player_id", indexed_collections.accounts[2].name)
         assert.is_true(indexed_collections.accounts[2].unique)
         assert.are.same({ "player_id", 1, n = 2 }, indexed_collections.accounts[2].key.ordered)
-        assert.are.equal(2, #indexed_collections.pending_ops)
-        assert.are.equal("player_created_id", indexed_collections.pending_ops[1].name)
+        assert.are.equal(3, #indexed_collections.pending_ops)
+        assert.are.equal("player_status_created", indexed_collections.pending_ops[1].name)
         assert.are.same(
-            { "player_id", 1, "created_at", 1, "_id", 1, n = 6 },
+            { "player_id", 1, "status", 1, "created_at", 1, "_id", 1, n = 8 },
             indexed_collections.pending_ops[1].key.ordered
         )
-        assert.are.equal("expire_at_ttl", indexed_collections.pending_ops[2].name)
-        assert.are.equal(0, indexed_collections.pending_ops[2].expireAfterSeconds)
+        assert.are.equal("status_claimed_at", indexed_collections.pending_ops[2].name)
+        assert.are.same(
+            { "status", 1, "claimed_at", 1, n = 4 },
+            indexed_collections.pending_ops[2].key.ordered
+        )
+        assert.are.equal("expire_at_ttl", indexed_collections.pending_ops[3].name)
+        assert.are.equal(0, indexed_collections.pending_ops[3].expireAfterSeconds)
+
+        assert.is_nil(GameDB.commands.delete_many)
+        assert.is_true(GameDB.commands.update_many_fields)
 
         local ctx = { source = 0, session = 0 }
-        -- 允许写入与批量删除已登记集合
+        -- 允许写入与批量更新已登记集合
         assert.are.equal(1, instance:insert(ctx, "players", { player_id = "100001" }))
-        assert.are.equal(1, instance:delete_many(ctx, "pending_ops", { _id = { ["$in"] = { "op-1", "op-2" } } }))
+        local matched, modified = instance:update_many_fields(
+            ctx,
+            "pending_ops",
+            { _id = { ["$in"] = { "op-1", "op-2" } }, status = "claimed" },
+            { status = "done", done_at = 1700000001 }
+        )
+        assert.are.equal(1, matched)
+        assert.are.equal(1, modified)
+        local last_update_cmd = commands_called[#commands_called]
+        assert.are.equal("update", last_update_cmd[1])
+        assert.are.equal("pending_ops", last_update_cmd[2])
+        assert.is_true(last_update_cmd[4][1].encoded.multi)
+        assert.is_false(last_update_cmd[4][1].encoded.upsert)
+        assert.are.same({ status = "done", done_at = 1700000001 }, last_update_cmd[4][1].encoded.u["$set"])
+
+        -- update_many_fields 拒绝空过滤条件与空更新字段
+        assert.error_matches(function()
+            instance:update_many_fields(ctx, "pending_ops", {}, { status = "done" })
+        end, "过滤条件")
+        assert.error_matches(function()
+            instance:update_many_fields(ctx, "pending_ops", { status = "claimed" }, {})
+        end, "更新字段")
+
         local doc = assert(instance:find_and_modify(ctx, "counters", {
             query = { _id = "player_id" },
             update = { ["$inc"] = { next_id = 100 } },
@@ -258,9 +288,13 @@ describe("game_sdk", function()
         }))
         assert.are.equal("ok", doc._id)
 
-        -- dev 环境禁止写入或 find_and_modify 未登记集合
+        -- dev 环境禁止写入、update_many_fields 或 find_and_modify 未登记集合
         assert.error_matches(function()
             instance:insert(ctx, "unregistered_col", { a = 1 })
+        end, "未登记的数据库集合")
+
+        assert.error_matches(function()
+            instance:update_many_fields(ctx, "unregistered_col", { _id = "x" }, { v = 1 })
         end, "未登记的数据库集合")
 
         assert.error_matches(function()

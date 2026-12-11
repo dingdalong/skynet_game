@@ -23,7 +23,7 @@ Database.collection_order = {
 }
 
 Database.commands = setmetatable({
-    delete_many = true,
+    update_many_fields = true,
 }, { __index = Base.commands })
 
 function Database:ctor()
@@ -54,8 +54,12 @@ function Database:init()
         { key = { { "player_id", 1 } }, name = "player_id", unique = true },
     })
     self:ensure_indexes("pending_ops", {
-        { key = { { "player_id", 1 }, { "created_at", 1 }, { "_id", 1 } }, name = "player_created_id" },
-        { key = { { "expire_at", 1 } },                                    name = "expire_at_ttl",    expireAfterSeconds = 0 },
+        {
+            key = { { "player_id", 1 }, { "status", 1 }, { "created_at", 1 }, { "_id", 1 } },
+            name = "player_status_created",
+        },
+        { key = { { "status", 1 }, { "claimed_at", 1 } }, name = "status_claimed_at" },
+        { key = { { "expire_at", 1 } },                   name = "expire_at_ttl",    expireAfterSeconds = 0 },
     })
 end
 
@@ -90,16 +94,23 @@ function Database:find_and_modify(context, collection, opts)
     return Base.find_and_modify(self, context, collection, opts)
 end
 
----按非空过滤条件批量删除匹配文档（`limit = 0`），用于收件箱批量 `ack`。
+---按非空过滤条件批量更新匹配文档字段（`multi = true, upsert = false`），用于收件箱批量标记终态。
 ---@param _ base.CommandContext
 ---@param collection string
 ---@param filter table
----@return integer
-function Database:delete_many(_, collection, filter)
+---@param fields table
+---@return integer matched
+---@return integer? modified
+function Database:update_many_fields(_, collection, filter, fields)
     assert(type(collection) == "string" and collection ~= "", "集合名必须是非空字符串")
-    assert(type(filter) == "table" and next(filter) ~= nil, "delete_many 过滤条件必须是非空 table")
-    local count = self:write("delete", collection, "deletes", { q = filter, limit = 0 })
-    return count
+    assert(type(filter) == "table" and next(filter) ~= nil, "update_many_fields 过滤条件必须是非空 table")
+    assert(type(fields) == "table" and next(fields) ~= nil, "update_many_fields 更新字段必须是非空 table")
+    return self:write("update", collection, "updates", {
+        q = filter,
+        u = { ["$set"] = fields },
+        upsert = false,
+        multi = true,
+    })
 end
 
 return Database

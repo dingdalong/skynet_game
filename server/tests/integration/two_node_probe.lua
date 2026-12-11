@@ -134,6 +134,55 @@ local function verify_prometheus_metrics(body, required_metrics, label)
     end
 end
 
+---@param game_admin_host string
+---@param admin_secret string
+---@param player_id string
+---@param op_id string
+---@param kind string
+---@param payload table
+---@param expected_status string
+---@param timeout_ticks integer
+---@return table result
+local function wait_inbox_dedup_status(
+    game_admin_host,
+    admin_secret,
+    player_id,
+    op_id,
+    kind,
+    payload,
+    expected_status,
+    timeout_ticks
+)
+    local deadline = skynet.now() + timeout_ticks
+    local last_status = nil
+    while true do
+        local st, body = post_gm(game_admin_host, admin_secret, "inbox_enqueue", {
+            player_id = player_id,
+            id = op_id,
+            kind = kind,
+            payload = payload,
+        })
+        support.equal(st, 200, "重复投递 POST /gm/inbox_enqueue 应返回 200")
+        assert(type(body) == "table" and body.ok == true and type(body.result) == "table")
+        support.equal(body.result.created, false, "已消费 op.id 重投绝不能重新创建文档: " .. op_id)
+        last_status = body.result.status
+        if last_status == expected_status then
+            return body.result
+        end
+        if skynet.now() >= deadline then
+            error(
+                string.format(
+                    "等待 pending_ops %s 状态变为 %s 超时，当前=%s",
+                    op_id,
+                    expected_status,
+                    tostring(last_status)
+                )
+            )
+        end
+        skynet.sleep(5)
+    end
+end
+
 ---@param ws_url string
 ---@param auth_secret string
 ---@param admin_secret string
@@ -421,7 +470,7 @@ local function run_phase1(
         support.equal(maint_off_body and maint_off_body.ok, true)
         support.equal(maint_off_body.result.enabled, false)
 
-        -- 12. 签名 POST /gm/inbox_enqueue 投递离线 B（demo_grant count=5）-> 关闭维护后 B 登录并 EchoReq 计数 >= 6
+        -- 12. 签名 POST /gm/inbox_enqueue 投递离线 B（demo_grant count=5）-> 登录消费并立即异步翻 done -> 同 _id 重投绝不重复加次数 -> inbox_stuck 为空
         local inbox_status, inbox_body = post_gm(game_admin_host, admin_secret, "inbox_enqueue", {
             player_id = login_b.player_id,
             id = "smoke-inbox-grant-phase1",
@@ -431,6 +480,7 @@ local function run_phase1(
         support.equal(inbox_status, 200, "签名 POST /gm/inbox_enqueue 应返回 200")
         support.equal(inbox_body and inbox_body.ok, true)
         support.equal(inbox_body.result.created, true)
+        support.equal(inbox_body.result.status, "pending")
         support.equal(inbox_body.result.player_id, login_b.player_id)
 
         client_b:connect()
@@ -444,6 +494,28 @@ local function run_phase1(
         local echo_b_frame, echo_b = assert(client_b:request("EchoReq", { message = "after-inbox-phase1" }))
         support.equal(echo_b_frame.code, game_error.OK, "B EchoRes code 应为 OK")
         support.equal(echo_b.count, 6, "B 收到 demo_grant(5) 后首次 Echo 计数应为 6")
+
+        -- 等待立即异步存盘把 pending_ops 翻为 done，随后用同 _id 重复投递并验证绝不重插、绝不重复加次数
+        wait_inbox_dedup_status(
+            game_admin_host,
+            admin_secret,
+            login_b.player_id,
+            "smoke-inbox-grant-phase1",
+            "demo_grant",
+            { count = 5 },
+            "done",
+            300
+        )
+        local echo_b_dedup_frame, echo_b_dedup = assert(client_b:request("EchoReq", { message = "after-inbox-dedup" }))
+        support.equal(echo_b_dedup_frame.code, game_error.OK)
+        support.equal(echo_b_dedup.count, 7, "同 _id 重投后 B 计数应严格为 7（绝不重复加 5）")
+
+        local stuck1_status, stuck1_body = post_gm(game_admin_host, admin_secret, "inbox_stuck", {
+            stale_sec = 0,
+        })
+        support.equal(stuck1_status, 200, "签名 POST /gm/inbox_stuck 应返回 200")
+        support.equal(stuck1_body and stuck1_body.ok, true)
+        support.equal(stuck1_body.result.count, 0, "阶段 1 消费后不应存在任何滞留 claimed 或 failed 条目")
 
         -- 13. 签名 POST /gm/reload_data（针对临时 DATA_DIR）：合法热重载生效 + 非法配置 400 原子回滚
         support.write(
@@ -629,7 +701,7 @@ local function run_phase1(
             player_a_id = login_a.player_id,
             player_a_count = 43,
             player_b_id = login_b.player_id,
-            player_b_count = 6,
+            player_b_count = 7,
         })))
     end, debug.traceback)
 
@@ -640,6 +712,55 @@ local function run_phase1(
     assert(ok, err)
     io.stderr:write("TWO_NODE_SMOKE_PHASE1_OK\n")
     io.stderr:flush()
+end
+
+---@param game_admin_host string
+---@param admin_secret string
+---@param player_id string
+---@param op_id string
+---@param kind string
+---@param payload table
+---@param expected_status string
+---@param timeout_ticks integer
+---@return table result
+local function wait_inbox_dedup_status(
+    game_admin_host,
+    admin_secret,
+    player_id,
+    op_id,
+    kind,
+    payload,
+    expected_status,
+    timeout_ticks
+)
+    local deadline = skynet.now() + timeout_ticks
+    local last_status = nil
+    while true do
+        local st, body = post_gm(game_admin_host, admin_secret, "inbox_enqueue", {
+            player_id = player_id,
+            id = op_id,
+            kind = kind,
+            payload = payload,
+        })
+        support.equal(st, 200, "重复投递 POST /gm/inbox_enqueue 应返回 200")
+        assert(type(body) == "table" and body.ok == true and type(body.result) == "table")
+        support.equal(body.result.created, false, "已消费 op.id 重投绝不能重新创建文档: " .. op_id)
+        last_status = body.result.status
+        if last_status == expected_status then
+            return body.result
+        end
+        if skynet.now() >= deadline then
+            error(
+                string.format(
+                    "等待 pending_ops %s 状态变为 %s 超时，当前=%s",
+                    op_id,
+                    expected_status,
+                    tostring(last_status)
+                )
+            )
+        end
+        skynet.sleep(5)
+    end
 end
 
 ---@param ws_url string
@@ -666,6 +787,18 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(online_body.result.online, 0)
         support.equal(online_body.result.loaded, 0)
 
+        -- 验证重启后阶段 1 的同 _id 仍保留在 pending_ops 且为 done，重投绝不重插
+        local replay_p1_status, replay_p1_body = post_gm(game_admin_host, admin_secret, "inbox_enqueue", {
+            player_id = expected_b_pid,
+            id = "smoke-inbox-grant-phase1",
+            kind = "demo_grant",
+            payload = { count = 5 },
+        })
+        support.equal(replay_p1_status, 200, "重启后同 _id 重投应返回 200")
+        support.equal(replay_p1_body and replay_p1_body.ok, true)
+        support.equal(replay_p1_body.result.created, false, "重启后阶段 1 同 _id 绝不重插")
+        support.equal(replay_p1_body.result.status, "done", "重启后阶段 1 文档应保持 status=done")
+
         local inbox2_status, inbox2_body = post_gm(game_admin_host, admin_secret, "inbox_enqueue", {
             player_id = expected_b_pid,
             id = "smoke-inbox-grant-phase2",
@@ -675,6 +808,7 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(inbox2_status, 200, "重启后离线投递 POST /gm/inbox_enqueue 应返回 200")
         support.equal(inbox2_body and inbox2_body.ok, true)
         support.equal(inbox2_body.result.created, true)
+        support.equal(inbox2_body.result.status, "pending")
 
         -- 验证 A 停机存盘 + 重启加载持久化（延续 set_count=42 + EchoReq=43 -> 44）
         client_a:connect()
@@ -693,7 +827,7 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(echo_a.count, expected_a_count + 1, "停机存盘并重启后 A Echo 计数应续接")
         support.equal(echo_a.demo_item_name, expected_demo_name)
 
-        -- 验证 B：阶段 1 的 pending_ops 已在落盘后 ack 删除（不会重复发放），且阶段 2 离线投递的 +5 在登录时被拉取生效
+        -- 验证 B：阶段 1 的 pending_ops 保持 done（不会重复发放），且阶段 2 离线投递的 +5 在登录时被原子认领生效
         client_b:connect()
         local token_b = auth.sign_hmac("smoke_bob", os.time() + 240, auth_secret)
         local login_b_frame, login_b_res = assert(client_b:login(token_b, {
@@ -711,6 +845,27 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
             "重启后 B 计数应精确等于阶段 1 持久值 + 阶段 2 离线 demo_grant(5) + 本次 Echo(1)"
         )
         support.equal(echo_b.demo_item_name, expected_demo_name)
+
+        wait_inbox_dedup_status(
+            game_admin_host,
+            admin_secret,
+            expected_b_pid,
+            "smoke-inbox-grant-phase2",
+            "demo_grant",
+            { count = 5 },
+            "done",
+            300
+        )
+        local echo_b2_frame, echo_b2 = assert(client_b:request("EchoReq", { message = "after-restart-b-dedup" }))
+        support.equal(echo_b2_frame.code, game_error.OK)
+        support.equal(echo_b2.count, expected_b_count + 5 + 2, "阶段 2 同 _id 重投绝不重复加次数")
+
+        local stuck2_status, stuck2_body = post_gm(game_admin_host, admin_secret, "inbox_stuck", {
+            stale_sec = 0,
+        })
+        support.equal(stuck2_status, 200, "阶段 2 POST /gm/inbox_stuck 应返回 200")
+        support.equal(stuck2_body and stuck2_body.ok, true)
+        support.equal(stuck2_body.result.count, 0, "阶段 2 消费后不应存在任何滞留 claimed 或 failed 条目")
     end, debug.traceback)
 
     client_b:close()

@@ -108,11 +108,13 @@ local function setup_login(opts)
     local select_calls = {}
     local main_calls = {}
     local inbox_enqueues = {}
+    local inbox_stuck_calls = {}
     local reload_calls = {}
     local db_find_hook = opts.db_find_hook
     local agent_login_hook = opts.agent_login_hook
     local reload_hook = opts.reload_hook
     local inbox_hook = opts.inbox_hook
+    local inbox_stuck_hook = opts.inbox_stuck_hook
     local player_gm_hook = opts.player_gm_hook
     local reconnect_hook = opts.reconnect_hook
 
@@ -178,7 +180,14 @@ local function setup_login(opts)
                 if inbox_hook then
                     return inbox_hook(pid, op)
                 end
-                return { _id = op.id, player_id = pid, kind = op.kind, payload = op.payload }, true
+                return { _id = op.id, player_id = pid, kind = op.kind, payload = op.payload, status = "pending" }, true
+            end,
+            list_stuck = function(list_opts)
+                inbox_stuck_calls[#inbox_stuck_calls + 1] = list_opts
+                if inbox_stuck_hook then
+                    return inbox_stuck_hook(list_opts)
+                end
+                return {}
             end,
         },
         ["game.audit"] = {
@@ -357,6 +366,7 @@ local function setup_login(opts)
         select_calls = select_calls,
         main_calls = main_calls,
         inbox_enqueues = inbox_enqueues,
+        inbox_stuck_calls = inbox_stuck_calls,
         reload_calls = reload_calls,
         set_now = function(ts)
             now_sec = ts
@@ -619,7 +629,7 @@ describe("login service", function()
         assert.are.equal("login_requests_total", families[1].name)
     end)
 
-    it("全量 11 条服级 GM 命令：参数校验、封禁/解封、维护通知、重载回滚、时钟偏移 prod 拦截、玩家命令白名单与收件箱", function()
+    it("全量 12 条服级 GM 命令：参数校验、封禁/解封、维护通知、重载回滚、时钟偏移 prod 拦截、玩家命令白名单与收件箱运维", function()
         local reload_mode = "ok"
         local env = setup_login({
             online_total = 3,
@@ -826,9 +836,38 @@ describe("login service", function()
         assert.is_true(r_inb.ok)
         assert.are.equal("100002", r_inb.result.player_id)
         assert.are.equal("demo_grant", r_inb.result.kind)
+        assert.are.equal("pending", r_inb.result.status)
         assert.is_true(type(r_inb.result.id) == "string" and #r_inb.result.id > 0)
         assert.are.equal(1, #env.inbox_enqueues)
         assert.are.same({ count = 5 }, env.inbox_enqueues[1].op.payload)
+
+        -- 12. inbox_stuck（参数校验 + 过滤透传）
+        local r_stuck_bad_stale = env.service:gm_execute({}, "inbox_stuck", { stale_sec = -1 })
+        assert.is_false(r_stuck_bad_stale.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_stuck_bad_stale.code)
+
+        local r_stuck_bad_limit = env.service:gm_execute({}, "inbox_stuck", { limit = 500 })
+        assert.is_false(r_stuck_bad_limit.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_stuck_bad_limit.code)
+
+        local r_stuck_bad_status = env.service:gm_execute({}, "inbox_stuck", { status = "done" })
+        assert.is_false(r_stuck_bad_status.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_stuck_bad_status.code)
+
+        local r_stuck_ok = env.service:gm_execute({}, "inbox_stuck", {
+            stale_sec = 30,
+            limit = 20,
+            player_id = "100002",
+            status = "claimed",
+        })
+        assert.is_true(r_stuck_ok.ok)
+        assert.are.equal(0, r_stuck_ok.result.count)
+        assert.are.same({}, r_stuck_ok.result.items)
+        assert.are.equal(1, #env.inbox_stuck_calls)
+        assert.are.equal(30, env.inbox_stuck_calls[1].stale_sec)
+        assert.are.equal(20, env.inbox_stuck_calls[1].limit)
+        assert.are.equal("100002", env.inbox_stuck_calls[1].player_id)
+        assert.are.equal("claimed", env.inbox_stuck_calls[1].status)
 
         -- 校验全部 GM 调用均通过 game.gm 写入审计日志
         local gm_audit_count = 0
@@ -837,7 +876,7 @@ describe("login service", function()
                 gm_audit_count = gm_audit_count + 1
             end
         end
-        assert.is_true(gm_audit_count >= 11)
+        assert.is_true(gm_audit_count >= 12)
     end)
 
     it("agent:login RPC 超时、返回 BUSY 或抛异常时 <close> 释放账号忙锁并透传错误码", function()

@@ -483,23 +483,35 @@ describe("player.player and migrations", function()
         assert.are.equal(0, applied3)
     end)
 
-    it("收件箱 drain_inbox 幂等去重且严格在玩家存档落库成功后才 ack", function()
-        local pending_ops = {
-            { _id = "op-1", player_id = "100001", kind = "demo_grant",          payload = { count = 3 } },
-            { _id = "op-2", player_id = "100001", kind = "unknown_future_kind", payload = {} },
-        }
+    it("收件箱 apply_claimed_inbox_ops 隔离毒消息、记录审计日志且严格在玩家存档落库成功后才 mark_done", function()
+        local ThrowMod = setmetatable(class(), { __index = PlayerModule })
+        ThrowMod.name = "throw_inbox"
+        function ThrowMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function ThrowMod:on_inbox(op)
+            if op.kind == "boom_kind" then
+                error("inbox handler boom")
+            end
+            return false
+        end
+
         local events = {}
+        local audits = {}
         local fail_update = true
 
         local scope = Scope.new({
             skynet = { time = function() return 1700000000 end },
             log = { info = function() end, warn = function() end, failure = function() end },
-            ["game.inbox"] = {
-                fetch = function(_pid, _limit, _db)
-                    return pending_ops
+            ["game.audit"] = {
+                emit = function(event, fields)
+                    audits[#audits + 1] = { event = event, fields = table.deep_copy(fields) }
                 end,
-                ack = function(ids)
-                    events[#events + 1] = { "ack", table.deep_copy(ids) }
+            },
+            ["game.inbox"] = {
+                mark_done = function(ids)
+                    events[#events + 1] = { "mark_done", table.deep_copy(ids) }
                     return #ids
                 end,
             },
@@ -526,7 +538,7 @@ describe("player.player and migrations", function()
         end)
 
         local Player = require("player.player")
-        local reg = Registry.build(Modules, protocol)
+        local reg = Registry.build({ Modules[1], ThrowMod }, protocol)
         local player = Player:new({
             player_id = "100001",
             account = "alice",
@@ -535,31 +547,51 @@ describe("player.player and migrations", function()
         })
         assert.is_true(player:create_initial_doc())
 
-        -- 第一次拉取仅消费 demo_grant，不立即 ack
-        assert.are.equal(1, player:drain_inbox())
-        assert.are.equal(3, player.modules.demo.echo_count)
+        -- 同时应用有效条目与两类毒消息（未知 kind 与抛错），毒消息绝不阻塞后续有效条目
+        local applied, failed_ops = player:apply_claimed_inbox_ops({
+            { _id = "op-1", player_id = "100001", kind = "demo_grant",          payload = { count = 3 } },
+            { _id = "op-2", player_id = "100001", kind = "unknown_future_kind", payload = {} },
+            { _id = "op-3", player_id = "100001", kind = "boom_kind",           payload = {} },
+            { _id = "op-4", player_id = "100001", kind = "demo_grant",          payload = { count = 2 } },
+        })
+        assert.are.equal(2, applied)
+        assert.are.equal(5, player.modules.demo.echo_count)
+        assert.are.same({ "op-1", "op-4" }, player.claimed_inbox_ids)
+        assert.are.equal(2, #failed_ops)
+        assert.are.equal("op-2", failed_ops[1].op_id)
+        assert.are.equal("op-3", failed_ops[2].op_id)
+        assert.is_truthy(failed_ops[2].error:find("inbox handler boom", 1, true))
         assert.are.same({}, events)
 
-        -- 存盘前再次拉取不会重复消费 op-1
-        assert.are.equal(0, player:drain_inbox())
-        assert.are.equal(3, player.modules.demo.echo_count)
-
-        -- 存盘失败时不调用 ack
+        -- 存盘失败时不调用 mark_done
         assert.is_false(player:flush_save())
         assert.are.same({ { "update_fail" } }, events)
 
-        -- 存盘成功后先落盘再 ack op-1（未知 kind op-2 不 ack）
+        -- 存盘成功后先落盘再 mark_done op-1 与 op-4（毒消息 op-2/op-3 不进入 done）
         fail_update = false
         assert.is_true(player:flush_save())
         assert.are.same({
             { "update_fail" },
             { "update_ok" },
-            { "ack",        { "op-1" } },
+            { "mark_done",  { "op-1", "op-4" } },
         }, events)
+        assert.are.same({}, player.claimed_inbox_ids)
         assert.is_false(player:has_dirty())
+
+        -- 审计事件涵盖 inbox_applied / inbox_failed / inbox_done
+        local audit_counts = {}
+        for i = 1, #audits do
+            local ev = audits[i].event
+            audit_counts[ev] = (audit_counts[ev] or 0) + 1
+        end
+        assert.are.same({
+            inbox_applied = 2,
+            inbox_failed = 2,
+            inbox_done = 1,
+        }, audit_counts)
     end)
 
-    it("部分模块 dump 失败或返回非 BSON 安全数据时整次拒写（防撕裂与双倍发奖）且保留全部脏标记与阻断 inbox ack", function()
+    it("部分模块或元信息 dump 失败或返回非 BSON 安全数据时整次拒写且保留全部脏标记与阻断 mark_done", function()
         local flaky_mode = "throw"
         local FlakyMod = setmetatable(class(), { __index = PlayerModule })
         FlakyMod.name = "flaky"
@@ -578,22 +610,17 @@ describe("player.player and migrations", function()
             return { value = self.value }
         end
 
-        local pending_ops = {
-            { _id = "op-flaky-1", player_id = "100001", kind = "demo_grant", payload = { count = 2 } },
-        }
-        local ack_calls = {}
+        local done_calls = {}
         local update_calls = 0
         local save_metrics = { ok = 0, fail = 0 }
 
         local scope = Scope.new({
             skynet = { time = function() return 1700000000 end },
             log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.audit"] = { emit = function() end },
             ["game.inbox"] = {
-                fetch = function()
-                    return pending_ops
-                end,
-                ack = function(ids)
-                    ack_calls[#ack_calls + 1] = table.deep_copy(ids)
+                mark_done = function(ids)
+                    done_calls[#done_calls + 1] = table.deep_copy(ids)
                     return #ids
                 end,
             },
@@ -631,9 +658,13 @@ describe("player.player and migrations", function()
 
         flaky_mode = "ok"
         assert.is_true(player:create_initial_doc())
-        assert.are.equal(1, player:drain_inbox())
+        local applied, failed_ops = player:apply_claimed_inbox_ops({
+            { _id = "op-flaky-1", player_id = "100001", kind = "demo_grant", payload = { count = 2 } },
+        })
+        assert.are.equal(1, applied)
+        assert.are.equal(0, #failed_ops)
 
-        -- flaky dump 抛错时：整次拒写，不调用 update_fields，保留 _meta/demo/flaky 脏标记且阻断 inbox.ack
+        -- 1. flaky dump 抛错时：整次拒写，不调用 update_fields，保留 _meta/demo/flaky 脏标记且阻断 mark_done
         player:mark_meta_dirty()
         player.modules.flaky.value = 10
         player.modules.flaky:mark_dirty()
@@ -646,31 +677,40 @@ describe("player.player and migrations", function()
         assert.is_true(player.module_dirty_rev.demo > player.module_saved_rev.demo)
         assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
         assert.is_true(player:has_dirty())
-        assert.are.equal(0, #ack_calls)
+        assert.are.equal(0, #done_calls)
         assert.are.equal(0, save_metrics.ok)
         assert.are.equal(1, save_metrics.fail)
 
-        -- flaky 返回非 BSON 安全数据时同样整次拒写并阻断 inbox.ack
+        -- 2. flaky 返回非 BSON 安全数据时同样整次拒写并阻断 mark_done
         flaky_mode = "unsafe"
         local ok2 = player:flush_save()
         assert.is_false(ok2)
         assert.are.equal(0, update_calls)
         assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
-        assert.are.equal(0, #ack_calls)
+        assert.are.equal(0, #done_calls)
         assert.are.equal(0, save_metrics.ok)
         assert.are.equal(2, save_metrics.fail)
 
-        -- 恢复后重试一次性原子落盘成功，推进全部 saved_rev 并 ack 收件箱
+        -- 3. 元信息 flags BSON 不安全时同样触发 dump_failed 整次拒写
         flaky_mode = "ok"
+        player.flags.bad = function() end
+        local ok3 = player:flush_save()
+        assert.is_false(ok3)
+        assert.are.equal(0, update_calls)
+        assert.are.equal(0, #done_calls)
+        assert.are.equal(3, save_metrics.fail)
+        player.flags.bad = nil
+
+        -- 4. 恢复后重试一次性原子落盘成功，推进全部 saved_rev 并 mark_done
         assert.is_true(player:flush_save())
         assert.are.equal(1, update_calls)
         assert.are.equal(player.meta_dirty_rev, player.meta_saved_rev)
         assert.are.equal(player.module_dirty_rev.demo, player.module_saved_rev.demo)
         assert.are.equal(player.module_dirty_rev.flaky, player.module_saved_rev.flaky)
         assert.is_false(player:has_dirty())
-        assert.are.same({ { "op-flaky-1" } }, ack_calls)
+        assert.are.same({ { "op-flaky-1" } }, done_calls)
         assert.are.equal(1, save_metrics.ok)
-        assert.are.equal(2, save_metrics.fail)
+        assert.are.equal(3, save_metrics.fail)
     end)
 
     it("存盘 RPC 抛异常时 <close> 守卫释放 saving 锁、保留 dirty_rev > saved_rev 并唤醒等待者", function()
@@ -791,19 +831,86 @@ describe("player.player and migrations", function()
         assert.are.equal(4096, env.game.replay_ring_max_bytes)
     end)
 
-    it("并发 inbox.fetch 与队外 inbox.ack 交错时通过 recently_acked_inbox_ids 杜绝重复消费", function()
-        local fetch_stage = 1
-        local ops_stage1 = {
-            { _id = "op-1", player_id = "100001", kind = "demo_grant", payload = { count = 10 } },
+    it("认领后存档前崩溃绝不重发且可被 list_stuck 发现；队外 mark_done 并发新增 claimed 条目不丢失", function()
+        local docs = {
+            ["op-crash"] = {
+                _id = "op-crash",
+                player_id = "100001",
+                kind = "demo_grant",
+                payload = { count = 10 },
+                status = "pending",
+                created_at = 1700000000,
+            },
         }
-        -- 模拟 MongoDB find 在 delete_one 之前求值，因而返回了旧的 op-1 与新的 op-2
-        local ops_stage2 = {
-            { _id = "op-1", player_id = "100001", kind = "demo_grant", payload = { count = 10 } },
-            { _id = "op-2", player_id = "100001", kind = "demo_grant", payload = { count = 5 } },
+        local done_co = nil
+        local done_batches = {}
+        local pause_mark_done = false
+
+        local fake_rpc = {
+            call_no_timeout = function(_addr, cmd, col, arg1, arg2)
+                if col == "players" then
+                    return base_error.succ, 1
+                end
+                if col == "pending_ops" and cmd == "find_and_modify" then
+                    local candidates = {}
+                    for _, d in pairs(docs) do
+                        if d.player_id == arg1.query.player_id and d.status == arg1.query.status then
+                            candidates[#candidates + 1] = d
+                        end
+                    end
+                    table.sort(candidates, function(a, b)
+                        if (a.created_at or 0) ~= (b.created_at or 0) then
+                            return (a.created_at or 0) < (b.created_at or 0)
+                        end
+                        return a._id < b._id
+                    end)
+                    local chosen = candidates[1]
+                    if not chosen then
+                        return base_error.succ, nil
+                    end
+                    for k, v in pairs(arg1.update["$set"]) do
+                        chosen[k] = v
+                    end
+                    return base_error.succ, table.deep_copy(chosen)
+                end
+                if col == "pending_ops" and cmd == "update_many_fields" then
+                    if pause_mark_done then
+                        done_co = coroutine.running()
+                        coroutine.yield("paused_in_mark_done")
+                    end
+                    local ids = arg1._id["$in"]
+                    done_batches[#done_batches + 1] = table.deep_copy(ids)
+                    local n = 0
+                    for i = 1, #ids do
+                        local d = docs[ids[i]]
+                        if d and d.status == arg1.status then
+                            for k, v in pairs(arg2) do
+                                d[k] = v
+                            end
+                            n = n + 1
+                        end
+                    end
+                    return base_error.succ, n
+                end
+                return base_error.succ, 1
+            end,
+            call = function(_addr, cmd, col, filter)
+                assert.are.equal("find", cmd)
+                assert.are.equal("pending_ops", col)
+                local rows = {}
+                for _, d in pairs(docs) do
+                    for _, branch in ipairs(filter["$or"] or {}) do
+                        if d.status == branch.status then
+                            if branch.claimed_at == nil or (d.claimed_at or 0) <= branch.claimed_at["$lte"] then
+                                rows[#rows + 1] = table.deep_copy(d)
+                                break
+                            end
+                        end
+                    end
+                end
+                return base_error.succ, rows
+            end,
         }
-        local fetch_co
-        local ack_co
-        local acked_batches = {}
 
         local scope = Scope.new({
             skynet = {
@@ -812,106 +919,98 @@ describe("player.player and migrations", function()
                 wakeup = function() end,
             },
             log = { info = function() end, warn = function() end, failure = function() end },
-            ["game.inbox"] = {
-                fetch = function()
-                    if fetch_stage == 1 then
-                        return ops_stage1
-                    end
-                    fetch_co = coroutine.running()
-                    coroutine.yield("paused_in_fetch")
-                    return ops_stage2
-                end,
-                ack = function(ids)
-                    ack_co = coroutine.running()
-                    coroutine.yield("paused_in_ack")
-                    acked_batches[#acked_batches + 1] = table.deep_copy(ids)
-                    return #ids
-                end,
-            },
-            ["network.rpc"] = {
-                call_no_timeout = function()
-                    return base_error.succ, 1
-                end,
-            },
+            ["game.audit"] = { emit = function() end },
+            ["network.rpc"] = fake_rpc,
+            ["game.inbox"] = false,
             ["player.player"] = false,
         })
         finally(function()
             scope:restore()
         end)
 
+        local inbox = require("game.inbox")
         local Player = require("player.player")
         local reg = Registry.build(Modules, protocol)
-        local player = Player:new({
-            player_id = "100001",
-            account = "alice",
-            registry = reg,
-            config = make_config(),
-        })
-        assert.is_true(player:create_initial_doc())
 
-        -- 1. 首次拉取消费 op-1（echo_count = 10），准备异步存盘并在 inbox.ack 处让出
-        assert.are.equal(1, player:drain_inbox())
-        assert.are.equal(10, player.modules.demo.echo_count)
-        local snap = assert(player:begin_async_save())
+        -- 1. 模拟在原子认领并应用到内存后、尚未落盘前进程崩溃
+        local p1 = Player:new({ player_id = "100001", account = "alice", registry = reg, config = make_config() })
+        assert.is_true(p1:create_initial_doc())
+        local ops1 = inbox.claim_batch("100001", 10, ".database", {
+            rpc = fake_rpc,
+            now = 1700000000,
+            filter_expired = false,
+        })
+        assert.are.equal(1, #ops1)
+        assert.are.equal("claimed", docs["op-crash"].status)
+        assert.are.equal(1, p1:apply_claimed_inbox_ops(ops1))
+        -- 崩溃：不调用 flush_save，直接丢弃 p1
+
+        -- 2. 重启后新实例再次认领：op-crash 仍为 claimed 绝不重复认领，且 60 秒后可被 list_stuck 暴露供对账补发
+        local ops_after_crash = inbox.claim_batch("100001", 10, ".database", {
+            rpc = fake_rpc,
+            now = 1700000010,
+            filter_expired = false,
+        })
+        assert.are.equal(0, #ops_after_crash)
+        local stuck = inbox.list_stuck({ rpc = fake_rpc, now = 1700000100, stale_sec = 60 })
+        assert.are.equal(1, #stuck)
+        assert.are.equal("op-crash", stuck[1]._id)
+        assert.are.equal("claimed", stuck[1].status)
+
+        -- 3. 队外异步存盘在 mark_done 让出期间，新认领并应用的 op-b 保留在 claimed_inbox_ids 中不被误清
+        docs["op-a"] = {
+            _id = "op-a",
+            player_id = "100001",
+            kind = "demo_grant",
+            payload = { count = 4 },
+            status = "pending",
+            created_at = 1700000010,
+        }
+        docs["op-b"] = {
+            _id = "op-b",
+            player_id = "100001",
+            kind = "demo_grant",
+            payload = { count = 6 },
+            status = "pending",
+            created_at = 1700000020,
+        }
+        local p2 = Player:new({ player_id = "100001", account = "alice", registry = reg, config = make_config() })
+        assert.is_true(p2:create_initial_doc())
+        local claimed_a = inbox.claim_next("100001", ".database", {
+            rpc = fake_rpc,
+            now = 1700000020,
+            filter_expired = false,
+        })
+        assert.are.equal(1, p2:apply_claimed_inbox_ops({ claimed_a }))
+        local snap = assert(p2:begin_async_save())
+        pause_mark_done = true
         local save_co = coroutine.create(function()
-            return player:commit_save_snapshot(snap)
+            return p2:commit_save_snapshot(snap)
         end)
         local ok_s1, tag_s1 = coroutine.resume(save_co)
         assert.is_true(ok_s1)
-        assert.are.equal("paused_in_ack", tag_s1)
-        assert.are.equal(save_co, ack_co)
+        assert.are.equal("paused_in_mark_done", tag_s1)
+        assert.are.equal(save_co, done_co)
 
-        -- 2. 并发执行 drain_inbox()，在 inbox.fetch() 让出期间由队外存盘完成 ack({"op-1"})
-        fetch_stage = 2
-        local drain_co = coroutine.create(function()
-            return player:drain_inbox()
-        end)
-        local ok_d1, tag_d1 = coroutine.resume(drain_co)
-        assert.is_true(ok_d1)
-        assert.are.equal("paused_in_fetch", tag_d1)
-        assert.are.equal(drain_co, fetch_co)
-        assert.is_true(player.draining_inbox)
+        local claimed_b = inbox.claim_next("100001", ".database", {
+            rpc = fake_rpc,
+            now = 1700000025,
+            filter_expired = false,
+        })
+        assert.are.equal(1, p2:apply_claimed_inbox_ops({ claimed_b }))
 
-        -- 队外 inbox.ack 先返回，从 processed_inbox_ids 删除 op-1 并写入 recently_acked_inbox_ids
-        local ok_s2, save_res = coroutine.resume(save_co)
+        pause_mark_done = false
+        local ok_s2, res_s2 = coroutine.resume(save_co)
         assert.is_true(ok_s2)
-        assert.is_true(save_res)
-        assert.is_nil(player.processed_inbox_ids["op-1"])
-        assert.is_true(player.recently_acked_inbox_ids["op-1"])
+        assert.is_true(res_s2)
+        assert.are.equal("done", docs["op-a"].status)
+        assert.are.equal("claimed", docs["op-b"].status)
+        assert.are.same({ "op-b" }, p2.claimed_inbox_ids)
 
-        -- 3. drain_inbox 恢复拿到 {op-1, op-2}：必须跳过 op-1，仅消费 op-2（echo_count = 15，非 25）
-        local ok_d2, processed = coroutine.resume(drain_co)
-        assert.is_true(ok_d2)
-        assert.are.equal(1, processed)
-        assert.are.equal(15, player.modules.demo.echo_count)
-        assert.are.equal(2, player.modules.demo.inbox_count)
-        assert.is_false(player.draining_inbox)
-        assert.is_nil(next(player.recently_acked_inbox_ids))
-        assert.are.same({ { "op-1" } }, acked_batches)
-
-        -- 4. 独立调用 fetch_inbox() + apply_inbox_ops() 同样在 fetch 期间拦截并发 ack
-        local snap2 = assert(player:begin_async_save())
-        local save_co2 = coroutine.create(function()
-            return player:commit_save_snapshot(snap2)
-        end)
-        assert.is_true(coroutine.resume(save_co2))
-        local standalone_ops
-        local fetch_only_co = coroutine.create(function()
-            standalone_ops = player:fetch_inbox()
-        end)
-        assert.is_true(coroutine.resume(fetch_only_co))
-        assert.is_true(player.draining_inbox)
-        -- 存盘 ack op-2 在独立 fetch_inbox 让出期间完成
-        assert.is_true(coroutine.resume(save_co2))
-        assert.is_true(coroutine.resume(fetch_only_co))
-        assert.is_false(player.draining_inbox)
-        assert.is_nil(next(player.recently_acked_inbox_ids))
-        -- 返回结果中 op-2 已被过滤，再应用仅剩未处理的 ID（此处 op-1 若还在 DB 则验证 op-2 不重复）
-        local ids_returned = {}
-        for i = 1, #standalone_ops do
-            ids_returned[standalone_ops[i]._id] = true
-        end
-        assert.is_nil(ids_returned["op-2"])
+        assert.is_true(p2:flush_save())
+        assert.are.equal("done", docs["op-b"].status)
+        assert.are.same({}, p2.claimed_inbox_ids)
+        assert.are.same({ { "op-a" }, { "op-b" } }, done_batches)
     end)
 
     it("create_initial_doc 分两轮执行全部 on_create 再统一 dump，不丢失跨模块创角修改", function()
@@ -982,29 +1081,24 @@ describe("player.player and migrations", function()
         assert.are.same({}, player:check_unsaved_mutations())
     end)
 
-    it("commit_save_snapshot 在 inbox.ack 失败时返回 false，重试跳过 update_fields 仅重试 inbox.ack", function()
-        local pending_ops = {
-            { _id = "op-ack-1", player_id = "100001", kind = "demo_grant", payload = { count = 4 } },
-        }
-        local ack_mode = "throw"
+    it("commit_save_snapshot 在 inbox.mark_done 失败时保留玩家档已落盘状态、不重发，重试跳过 update_fields 仅重试 mark_done", function()
+        local done_mode = "throw"
         local update_calls = 0
-        local ack_calls = 0
+        local done_calls = 0
         local save_metrics = { ok = 0, fail = 0 }
 
         local scope = Scope.new({
             skynet = { time = function() return 1700000000 end },
             log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.audit"] = { emit = function() end },
             ["game.inbox"] = {
-                fetch = function()
-                    return pending_ops
-                end,
-                ack = function(ids)
-                    ack_calls = ack_calls + 1
-                    if ack_mode == "throw" then
-                        error("ack rpc timeout")
+                mark_done = function(ids)
+                    done_calls = done_calls + 1
+                    if done_mode == "throw" then
+                        error("mark_done rpc timeout")
                     end
-                    if ack_mode == "false" then
-                        return false, "ack rejected"
+                    if done_mode == "false" then
+                        return false, "mark_done rejected"
                     end
                     return #ids
                 end,
@@ -1041,35 +1135,37 @@ describe("player.player and migrations", function()
             config = make_config(),
         })
         assert.is_true(player:create_initial_doc())
-        assert.are.equal(1, player:drain_inbox())
+        assert.are.equal(1, player:apply_claimed_inbox_ops({
+            { _id = "op-done-1", player_id = "100001", kind = "demo_grant", payload = { count = 4 } },
+        }))
 
-        -- 首次存盘：update_fields 成功推进 saved_rev，但 inbox.ack 抛错 -> 必须返回 false
+        -- 首次存盘：update_fields 成功推进 saved_rev，但 mark_done 抛错 -> 必须返回 false 并保留待 done ID
         local ok1, err1 = player:flush_save()
         assert.is_false(ok1)
-        assert.is_truthy(tostring(err1):find("ack rpc timeout", 1, true))
+        assert.is_truthy(tostring(err1):find("mark_done rpc timeout", 1, true))
         assert.are.equal(1, update_calls)
-        assert.are.equal(1, ack_calls)
+        assert.are.equal(1, done_calls)
         assert.are.equal(player.module_dirty_rev.demo, player.module_saved_rev.demo)
         assert.is_true(player:has_dirty())
         assert.are.equal(0, save_metrics.ok)
         assert.are.equal(1, save_metrics.fail)
 
-        -- 第二次重试：inbox.ack 返回 false -> 跳过 update_fields，仍返回 false
-        ack_mode = "false"
+        -- 第二次重试：mark_done 返回 false -> 跳过 update_fields，仍返回 false
+        done_mode = "false"
         local ok2, err2 = player:flush_save()
         assert.is_false(ok2)
-        assert.are.equal("ack rejected", err2)
+        assert.are.equal("mark_done rejected", err2)
         assert.are.equal(1, update_calls)
-        assert.are.equal(2, ack_calls)
+        assert.are.equal(2, done_calls)
         assert.is_true(player:has_dirty())
         assert.are.equal(0, save_metrics.ok)
         assert.are.equal(2, save_metrics.fail)
 
-        -- 第三次重试恢复成功：仍跳过 update_fields，仅完成 inbox.ack 并清理脏状态
-        ack_mode = "ok"
+        -- 第三次重试恢复成功：仍跳过 update_fields，仅完成 mark_done 并清理脏状态
+        done_mode = "ok"
         assert.is_true(player:flush_save())
         assert.are.equal(1, update_calls)
-        assert.are.equal(3, ack_calls)
+        assert.are.equal(3, done_calls)
         assert.is_false(player:has_dirty())
         assert.are.equal(1, save_metrics.ok)
         assert.are.equal(2, save_metrics.fail)
@@ -1155,10 +1251,10 @@ describe("player.player and migrations", function()
         assert.are.equal(1, player:oldest_sid())
     end)
 
-    it("新建角色预标全部已有迁移、宽限期跨天写入回放环、收件箱游标分页越过毒消息并一次拉空百条", function()
+    it("新建角色预标全部已有迁移、宽限期跨天写入回放环、百条含毒消息收件箱全部隔离不阻塞", function()
         local now_ts = 1704600000
         local all_ops = {}
-        -- 前 64 条均为未知 kind 毒消息，后 40 条为正常 demo_grant（总数 104 > 64）
+        -- 前 64 条均为未知 kind 毒消息，后 40 条为正常 demo_grant（总数 104）
         for i = 1, 64 do
             all_ops[#all_ops + 1] = {
                 _id = string.format("poison-%03d", i),
@@ -1182,27 +1278,9 @@ describe("player.player and migrations", function()
         local scope = Scope.new({
             skynet = { time = function() return now_ts end },
             log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.audit"] = { emit = function() end },
             ["game.inbox"] = {
-                fetch = function(_pid, limit, _db, opts)
-                    local after = opts and opts.after
-                    local out = {}
-                    for i = 1, #all_ops do
-                        local op = all_ops[i]
-                        local pass = true
-                        if after then
-                            pass = (op.created_at > after.created_at)
-                                or (op.created_at == after.created_at and op._id > after.id)
-                        end
-                        if pass then
-                            out[#out + 1] = op
-                            if #out >= limit then
-                                break
-                            end
-                        end
-                    end
-                    return out
-                end,
-                ack = function(ids)
+                mark_done = function(ids)
                     return #ids
                 end,
             },
@@ -1246,10 +1324,12 @@ describe("player.player and migrations", function()
         assert.are.equal(0, applied)
         assert.is_false(migration_ran)
 
-        -- 2. 收件箱分页越过 64 条毒消息，一次拉取消费全部 40 条正常消息
-        assert.are.equal(40, player:drain_inbox(64))
+        -- 2. 64 条毒消息全部收集入 failed_ops 且绝不阻塞后续 40 条正常消息
+        local applied_n, failed_ops = player:apply_claimed_inbox_ops(all_ops)
+        assert.are.equal(40, applied_n)
+        assert.are.equal(64, #failed_ops)
         assert.are.equal(40, player.modules.demo.echo_count)
-        assert.is_true(player.skipped_inbox_ids["poison-001"])
+        assert.are.equal("poison-001", failed_ops[1].op_id)
 
         -- 3. 宽限期跨天必须写入 replay_ring（重连可补发 NewDayPush）
         player.state = "grace"

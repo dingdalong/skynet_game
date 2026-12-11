@@ -95,10 +95,10 @@ end
 ---首次创角时调用（在写入初始存档之前）。
 function PlayerModule:on_create() end
 
----每次完整登录成功后调用（在 `LoginRes`、`check_rollover`、`drain_inbox` 之后）。
+---每次完整登录成功后调用（在 `LoginRes`、`check_rollover`、`apply_claimed_inbox_ops` 之后）。
 function PlayerModule:on_login() end
 
----断线重连成功后调用（在 `ReconnectRes`、回放补帧、`check_rollover`、`drain_inbox` 之后）。
+---断线重连成功后调用（在 `ReconnectRes`、回放补帧、`check_rollover`、`apply_claimed_inbox_ops` 之后）。
 function PlayerModule:on_reconnect() end
 
 ---网络连接断开进入宽限期时调用。

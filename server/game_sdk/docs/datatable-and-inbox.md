@@ -7,7 +7,7 @@
 | 场景 | 用什么 | 源码（以源码为准） |
 | --- | --- | --- |
 | 沙箱配表加载、`sharetable` 共享与 `multicast` 热重载 | `require("game.datatable")` | [datatable.lua](../src/lualib/game/datatable.lua) |
-| 离线/延迟操作幂等投递、拉取与落盘后确认 | `require("game.inbox")` | [inbox.lua](../src/lualib/game/inbox.lua) |
+| 离线/延迟操作幂等投递、原子认领、终态标记与滞留查询 | `require("game.inbox")` | [inbox.lua](../src/lualib/game/inbox.lua) |
 | `pending_ops` 复合索引与 TTL 自动过期索引声明 | `database.game` 服务 | [database/game.lua](../src/service/database/game.lua) |
 | 示例纯 Lua 共享配表 | `data/demo.lua` | [data/demo.lua](../../../data/demo.lua) |
 | 示例配表校验器与 `by_code` 二级索引构建 | `require("datacheck.demo")` | [datacheck/demo.lua](../../game/src/lualib/datacheck/demo.lua) |
@@ -67,44 +67,52 @@ local chunk = load(source, "@" .. path, "t", {})
 
 ## 二、离线/延迟操作收件箱（`game.inbox` + `pending_ops`）
 
-当业务操作**必须可靠送达（无论目标玩家在线、宽限期还是离线）**时——例如发放奖励、补发邮件、跨服结算、GM 补偿——严禁只用 `game.push` 或 `player_call.send`（离线会丢），一律通过 `game.inbox` 写入 MongoDB `pending_ops` 集合。
+当业务操作**需要静默离线送达（无论目标玩家在线、宽限期还是离线）**时，严禁只用 `game.push` 或 `player_call.send`（离线会丢），统一通过 `game.inbox` 写入 MongoDB `pending_ops` 集合（注意：不依赖在线状态的离线发奖仍优先走独立邮件集合，由玩家主动领奖做原子防重）。`game.inbox` 严格遵循 **“宁可少发，不能多发；少发必须能被发现、能补发”** 原则，采用**至多一次原子认领（`pending → claimed → done | failed`）**模型，**绝不主动删除账本记录**，仅靠 TTL 自然过期。
 
 ### 2.1 数据模型与索引
 
-`database.game` 在启动期为 `pending_ops` 预建两条索引：
+`database.game` 在启动期为 `pending_ops` 预建三条索引：
 
-- `player_created_id`：`{ { "player_id", 1 }, { "created_at", 1 }, { "_id", 1 } }`，完整覆盖按玩家按 `(created_at, _id)` 有序游标分页拉取。
-- `expire_at_ttl`：`{ { "expire_at", 1 } }, expireAfterSeconds = 0`，配合基于真实墙钟 `os.time()` 计算的 `expire_at = bson.date(now + ttl_sec)`（默认 `ttl_sec = 7 * 86400`）由 MongoDB 自动清理过期未消费记录，且 `Inbox.fetch` 在查询侧同时过滤已过期条目。
+- `player_status_created`：`{ { "player_id", 1 }, { "status", 1 }, { "created_at", 1 }, { "_id", 1 } }`，完整覆盖 `claim_next` 按玩家、状态与 `(created_at, _id)` 升序原子认领。
+- `status_claimed_at`：`{ { "status", 1 }, { "claimed_at", 1 } }`，覆盖 `list_stuck` 与 `POST /gm/inbox_stuck` 排查滞留 `"claimed"` 与 `"failed"` 条目。
+- `expire_at_ttl`：`{ { "expire_at", 1 } }, expireAfterSeconds = 0`，配合基于真实墙钟 `os.time()` 计算的 `expire_at = bson.date(now + ttl_sec)`（默认保留期 `ttl_sec = 30 * 86400`，即 30 天对账窗口）由 MongoDB 自动清理过期记录，且 `claim_next` 在认领查询侧同时过滤已过期条目。
 
-### 2.2 全链路：幂等投递 → 在线唤醒 → 登录排空 → 存盘后确认
+### 2.2 全链路：幂等投递 → 原子认领 → 立即异步落盘 → 终态标记（`done` / `failed`）
 
 ```mermaid
 sequenceDiagram
     participant S as 投递方 (GM / 活动 / 跨服)
     participant DB as .database (pending_ops / players)
     participant A as 目标 agent (Player)
-    S->>DB: inbox.enqueue(pid, { id, kind, payload }) [$setOnInsert _id=id]
-    S--)A: wake_inbox(pid) [默认异步唤醒]
+    S->>DB: inbox.enqueue(pid, { id, kind, payload }) [$setOnInsert status="pending"]
+    S--)A: wake_inbox(pid) [仅 created 或 status=="pending" 时唤醒]
     Note over A: 玩家在线/宽限期立即触发，或下次 login/reconnect 自动触发
-    A->>DB: inbox.fetch(pid, limit) [sort created_at ASC, _id ASC]
-    DB-->>A: ops[]
-    A->>A: 按模块顺序调用 mod:on_inbox(op) -> 返回 true 认领并 mark_dirty()
-    A->>A: 记入 processed_inbox_ids 与 pending_inbox_acks（暂不删库）
-    A->>DB: Player 增量存盘 update_fields(players)
-    DB-->>A: matched = 1 (落库成功)
-    A->>DB: inbox.ack(ack_ids) [delete_many _id $in]
+    A->>DB: inbox.claim_batch(pid) [find_and_modify pending -> claimed]
+    DB-->>A: ops[] (status="claimed", claimed_at=now)
+    A->>A: 按模块顺序调用 mod:on_inbox(op) + 写 inbox_applied / inbox_failed 审计
+    alt 无人认领或抛错（毒消息）
+        A->>DB: inbox.mark_failed(op_id, err) [claimed -> failed]
+    else 应用成功（记入 claimed_inbox_ids）
+        A->>DB: 立刻异步存盘 update_fields(players)
+        DB-->>A: matched = 1 (落库成功)
+        A->>DB: inbox.mark_done(done_ids) [update_many_fields claimed -> done]
+    end
 ```
 
 1. **幂等投递（`Inbox.enqueue`）**：
-   - 调用方为每条业务操作指定全局唯一的字符串幂等键 `op.id`（如 `"mail:20260101:100001"` 或 `"order:<order_id>"`），写入时映射为文档 `_id`。
-   - 底层使用 `find_and_modify` + `$setOnInsert` + `upsert = true`，同一 `op.id` 重试投递不会重复入库，也不会抛出 DuplicateKey 异常，同时通过第二返回值 `created` 告知本次是否首次创建。
-2. **在线即时唤醒（Online Poke）**：
-   - 写入成功后（除非显式传 `opts.wake = false`），`enqueue` 自动通过 `game.route.locate` 定位目标 `agent` 并异步发送 `wake_inbox(player_id)`。
-   - 若目标玩家当前在线或处于宽限期，`agent` 立刻在其 `keyed_queue` 内执行 `player:drain_inbox()`；若玩家离线则忽略唤醒，留待登录排空。
-3. **登录/重连自动排空（Login / Reconnect Drain）**：
-   - `agent:login` 与 `agent:reconnect` 均在发出 `LoginRes`/`ReconnectRes` 与 `check_rollover()` 之后执行 `player:drain_inbox()`（按 `(created_at, _id)` 游标分页循环拉取，每页 64 条、单次最多 16 页，带 `<close>` 防重入守卫）。
-   - `drain_inbox()` 按 `modules.lua` 顺序依次调用 `mod:on_inbox(op)`；首个返回 `true` 的模块即认领该操作（模块内修改状态并调 `self:mark_dirty()`）；无模块认领或处理抛错的毒消息会记入本会话 `skipped_inbox_ids`，游标自动越过它们拉取后续正常条目，绝不队头阻塞。
-4. **落盘后确认（Ack-After-Save）**：
-   - 消费完成时只将 `op_id` 写入内存 `processed_inbox_ids`（防未 ack 前重复消费）和 `pending_inbox_acks`，**绝不在存盘前删除 `pending_ops`**。
-   - 直到下一次周期存盘、宽限期卸载或关服 `commit_save_snapshot()` 成功将玩家新状态写入 `players` 集合后，才调用 `inbox.ack(snapshot.ack_ids)` 经 `delete_many` 批量删除对应 `pending_ops` 文档；若 `ack` 网络失败，待确认 ID 保留在内存并在下次存盘重试。
-   - 由此保证：**进程在存盘前崩溃 → 下次登录重放不丢发奖**；极端情况下若进程恰好在 `players` 落盘成功与 `inbox.ack` 完成之间崩溃，下次登录会重放同一 `op._id`，因此对高价值发奖（如充值/订单）建议模块在自身存档中对关键 `op._id` 做有限窗口幂等去重。
+   - 调用方为每条业务操作指定全局唯一的字符串幂等键 `op.id`（如 `"mail:20260101:100001"` 或 `"order:<order_id>"`），写入时映射为文档 `_id` 并以 `$setOnInsert` 初始化 `status = "pending"`。
+   - 由于已处理的文档**永不主动删除**（保留在 `pending_ops` 中直至 30 天 TTL 过期），上游用相同 `op.id` 重试 `enqueue` 时 `$setOnInsert` 恒为空操作，**绝不重插、绝不重复发放**；且仅在 `created == true` 或既有文档仍为 `status == "pending"` 时才发送 `wake_inbox` 唤醒。
+2. **原子认领（`Inbox.claim_next` / `Inbox.claim_batch`）**：
+   - 消费前先经 MongoDB `find_and_modify` 原子地将 `{ player_id, status = "pending", expire_at > now }` 按 `(created_at, _id)` 升序翻为 `status = "claimed", claimed_at = now`（每次最多认领 50 条，满批时自动异步续排下一批）。
+   - `agent:login` 与 `agent:reconnect` 在发送 `LoginRes`/`ReconnectRes` 之前完成认领；若认领期间发生关服或前置失效而中止登录/重连，会自动同步应用已认领条目并 `flush_save()` + `mark_done`/`mark_failed`，避免遗留孤儿 `"claimed"`。
+   - 若 `claim_batch` 在认领多条的中途遭遇 DB 异常，已认领到的条目仍会随 `partial_err` 一并返回并安全处理。
+3. **毒消息隔离（`Inbox.mark_failed`）**：
+   - `Player:apply_claimed_inbox_ops(ops)` 按 `modules.lua` 顺序依次调用 `mod:on_inbox(op)`；首个返回 `true` 的模块即认领该操作（修改内存状态并调 `self:mark_dirty()`，记入 `claimed_inbox_ids` 并写 `inbox_applied` 审计日志）。
+   - 无模块认领或执行抛错的毒消息已被原子翻出 `"pending"`，由 `agent` 异步调用 `Inbox.mark_failed(op_id, err)` 标记为 `status = "failed"`（记录安全截断的 `error`、`failed_at` 并写 `inbox_failed` 审计与 `log.failure`），既不阻塞后续条目也不静默丢弃。
+4. **立即异步落盘与终态标记（`Inbox.mark_done`）**：
+   - 只要本批有应用成功条目，`agent` 在完成当前请求/登录后**立刻 `skynet.fork` 触发一次异步存盘**（毫秒级将 `"claimed"` 翻为 `"done"`，不等 5 分钟周期存盘；若恰逢已有在途存盘则自动置位 `resave_after_flight` 紧随续存）。
+   - `commit_save_snapshot()` 仅在 `players` 集合 `$set` 落盘成功后调用 `Inbox.mark_done(snapshot.done_ids)`（经 `database.game:update_many_fields` 批量将 `claimed → done`），并写 `inbox_done` 审计日志。
+   - 崩溃与对账语义：
+     - **`claim_next` 前崩溃**：仍为 `"pending"`，下次上线正常认领；
+     - **`claim_next` 后、玩家存档前崩溃**：停留在 `"claimed"`，重启绝不重复认领；运维可通过签名接口 `POST /gm/inbox_stuck`（底层 `Inbox.list_stuck`）检索滞留 `"claimed"`（默认超过 60s）与 `"failed"` 条目并对照 `inbox_applied` 审计日志精准 GM 补发；
+     - **玩家存档后、`mark_done` 前崩溃或网络失败**：玩家档已落盘、文档为 `"claimed"`，绝不重发（在线则下次存盘跳过 `players` 写入仅重试 `mark_done`），核对 `inbox_applied` 审计日志可知已到账。

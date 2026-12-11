@@ -218,7 +218,7 @@ function DemoModule:on_inbox(op)
         then
             return false
         end
-        -- 先发送通知推送再修改状态并标脏，避免编码抛错时状态已递增却未 ack 导致重复递增。
+        -- 先发送通知推送再修改状态并标脏，避免编码抛错时状态已递增却被标记 failed 造成状态与通知不一致。
         self:send("NoticePush", {
             from_player_id = from_id or "system",
             message = msg_text or "",

@@ -19,7 +19,7 @@ metadata:
 | 客户端协议契约（16B 帧头、FNV-1a ID、`ErrorCode` 真源、重连补帧、上行幂等、WS 子协议怪癖） | [proto/README.md](../../../proto/README.md) · [proto/schema.proto](../../../proto/schema.proto) |
 | 协议编解码、路由（`game.route`）、推送（`game.push`）、跨玩家调用（`game.player_call`）与 `ws_gate` | [protocol-and-push.md](../../../server/game_sdk/docs/protocol-and-push.md) |
 | 配置红线、鉴权/发号、`login` + `agent×N`、玩家模块生命周期、`<close>` 忙守卫、增量存盘、BSON 与跨天 | [player-and-modules.md](../../../server/game_sdk/docs/player-and-modules.md) |
-| `admin` HTTP（`19201`/`19202`）、HMAC 签名、11 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](../../../server/game_sdk/docs/gm-admin-and-metrics.md) |
+| `admin` HTTP（`19201`/`19202`）、HMAC 签名、12 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](../../../server/game_sdk/docs/gm-admin-and-metrics.md) |
 | 配表热重载（`game.datatable` + `datacheck`）与离线收件箱（`game.inbox` + `pending_ops`） | [datatable-and-inbox.md](../../../server/game_sdk/docs/datatable-and-inbox.md) |
 | `game_sdk` 全部 18 个模块清单、构建测试与预制环境离线打包 | [server/game_sdk/README.md](../../../server/game_sdk/README.md) · [README.md](../../../README.md) |
 
@@ -139,7 +139,7 @@ player_call.send(target_player_id, "demo", "deliver_notice", {
 })
 ```
 
-- **离线/跨服可靠送达（发奖、邮件、补偿）**：投递方用 `game.inbox.enqueue` 携带业务幂等键 `id`（自动 `$setOnInsert` 防重并发送 `wake_inbox`）；目标模块实现 `on_inbox(op)`，修改状态后 `self:mark_dirty()` 并返回 `true`，框架在玩家存档成功落库后自动 `inbox.ack`：
+- **离线/跨服静默投递（至多一次原子认领，离线发奖优先独立邮件）**：投递方用 `game.inbox.enqueue` 携带业务幂等键 `id`（`$setOnInsert` 置 `status="pending"` 防重插，仅新建或仍为 `pending` 时唤醒 `wake_inbox`）；框架在消费前先经 `claim_batch` 原子翻为 `claimed`，目标模块实现 `on_inbox(op)` 修改状态后 `self:mark_dirty()` 并返回 `true`，框架随即异步落盘并调用 `inbox.mark_done` 翻为终态 `done`（毒消息翻 `failed`，文档保留至 TTL 过期供防重插与 `POST /gm/inbox_stuck` 对账）：
 
 ```lua
 -- 投递侧（如 GM、活动、发奖服务）

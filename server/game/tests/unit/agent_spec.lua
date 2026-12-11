@@ -115,10 +115,11 @@ local function setup_agent(opts)
     local forked_tasks = {}
     local defer_fork = opts.defer_fork == true
     local fail_save_pids = opts.fail_save_pids or {}
-    local fail_ack_ids = opts.fail_ack_ids or {}
+    local fail_done_ids = opts.fail_done_ids or {}
     local db_find_hook = opts.db_find_hook
-    local inbox_find_hook = opts.inbox_find_hook
-    local inbox_ack_hook = opts.inbox_ack_hook
+    local inbox_claim_hook = opts.inbox_claim_hook
+    local inbox_done_hook = opts.inbox_done_hook
+    local inbox_fail_hook = opts.inbox_fail_hook
     local db_update_calls = 0
 
     local cfg = {
@@ -258,13 +259,6 @@ local function setup_agent(opts)
                     local doc = db_players[filter.player_id]
                     return base_error.succ, doc and table.deep_copy(doc) or nil
                 end
-                if target == ".database" and cmd == "find" and col == "pending_ops" then
-                    local rows = table.deep_copy(pending_ops[filter.player_id] or {})
-                    if inbox_find_hook then
-                        inbox_find_hook(filter.player_id)
-                    end
-                    return base_error.succ, rows
-                end
                 return base_error.succ, { ok = true }
             end,
             call_no_timeout = function(target, cmd, col, arg1, arg2)
@@ -293,49 +287,80 @@ local function setup_agent(opts)
                     end
                     return base_error.succ, 1
                 end
-                if target == ".database" and cmd == "delete_many" and col == "pending_ops" then
+                if target == ".database" and cmd == "find_and_modify" and col == "pending_ops" then
+                    local pid = arg1.query.player_id
+                    if inbox_claim_hook then
+                        inbox_claim_hook(pid, arg1)
+                    end
+                    local list = pending_ops[pid] or {}
+                    local candidates = {}
+                    for i = 1, #list do
+                        local doc = list[i]
+                        local cur_status = doc.status or "pending"
+                        if cur_status == arg1.query.status then
+                            candidates[#candidates + 1] = doc
+                        end
+                    end
+                    table.sort(candidates, function(a, b)
+                        local ca = a.created_at or 0
+                        local cb = b.created_at or 0
+                        if ca ~= cb then
+                            return ca < cb
+                        end
+                        return (a._id or "") < (b._id or "")
+                    end)
+                    local chosen = candidates[1]
+                    if not chosen then
+                        return base_error.succ, nil
+                    end
+                    for k, v in pairs(arg1.update["$set"]) do
+                        chosen[k] = v
+                    end
+                    return base_error.succ, table.deep_copy(chosen)
+                end
+                if target == ".database" and cmd == "update_many_fields" and col == "pending_ops" then
                     local ids = arg1 and arg1._id and arg1._id["$in"] or {}
                     local id_set = {}
                     for i = 1, #ids do
-                        if inbox_ack_hook then
-                            inbox_ack_hook(ids[i])
+                        if inbox_done_hook then
+                            inbox_done_hook(ids[i])
                         end
-                        if fail_ack_ids[ids[i]] then
+                        if fail_done_ids[ids[i]] then
                             return base_error.call_fail, 0
                         end
                         id_set[ids[i]] = true
                     end
-                    local removed = 0
-                    for pid, list in pairs(pending_ops) do
-                        local kept = {}
+                    local updated = 0
+                    for _, list in pairs(pending_ops) do
                         for i = 1, #list do
-                            if id_set[list[i]._id] then
-                                removed = removed + 1
-                            else
-                                kept[#kept + 1] = list[i]
+                            local doc = list[i]
+                            if id_set[doc._id] and (doc.status or "pending") == arg1.status then
+                                for k, v in pairs(arg2) do
+                                    doc[k] = v
+                                end
+                                updated = updated + 1
                             end
                         end
-                        pending_ops[pid] = kept
                     end
-                    return base_error.succ, removed
+                    return base_error.succ, updated
                 end
-                if target == ".database" and cmd == "delete_one" and col == "pending_ops" then
-                    if inbox_ack_hook then
-                        inbox_ack_hook(arg1._id)
+                if target == ".database" and cmd == "update_fields" and col == "pending_ops" then
+                    if inbox_fail_hook then
+                        inbox_fail_hook(arg1._id, arg2)
                     end
-                    if fail_ack_ids[arg1._id] then
-                        return base_error.call_fail, 0
-                    end
-                    for pid, list in pairs(pending_ops) do
-                        local kept = {}
+                    local updated = 0
+                    for _, list in pairs(pending_ops) do
                         for i = 1, #list do
-                            if list[i]._id ~= arg1._id then
-                                kept[#kept + 1] = list[i]
+                            local doc = list[i]
+                            if doc._id == arg1._id and (doc.status or "pending") == arg1.status then
+                                for k, v in pairs(arg2) do
+                                    doc[k] = v
+                                end
+                                updated = updated + 1
                             end
                         end
-                        pending_ops[pid] = kept
                     end
-                    return base_error.succ, 1
+                    return base_error.succ, updated
                 end
                 return base_error.succ, 1
             end,
@@ -390,7 +415,15 @@ local function setup_agent(opts)
         rpc_calls = rpc_calls,
         audits = audits,
         fail_save_pids = fail_save_pids,
-        fail_ack_ids = fail_ack_ids,
+        fail_done_ids = fail_done_ids,
+        get_pending_op = function(pid, op_id)
+            for _, doc in ipairs(pending_ops[pid] or {}) do
+                if doc._id == op_id then
+                    return doc
+                end
+            end
+            return nil
+        end,
         collect_delivered_frames = collect_delivered_frames,
         publish_datatable_reload = function(names)
             for _, list in pairs(multicast_subs) do
@@ -1378,7 +1411,7 @@ describe("agent service", function()
         assert.are.equal(55, env.db_players["100060"].modules.demo.echo_count)
     end)
 
-    it("Agent:login 与 Agent:reconnect 在 fetch_inbox DB 让出之前绝不发送 LoginRes/ReconnectRes，恢复后复检前置条件", function()
+    it("Agent:login 与 Agent:reconnect 在 claim_batch DB 让出前绝不发帧，中止登录/重连时兜底落盘不遗留孤儿 claimed", function()
         local pause_inbox = true
         local env = setup_agent({
             defer_fork = true,
@@ -1389,12 +1422,15 @@ describe("agent service", function()
                         player_id = "100070",
                         kind = "demo_notice",
                         payload = { from = "gm", message = "inbox-on-login" },
+                        status = "pending",
+                        created_at = 1,
                     },
                 },
             },
-            inbox_find_hook = function()
+            inbox_claim_hook = function()
                 if pause_inbox then
-                    coroutine.yield("paused_inbox_fetch")
+                    pause_inbox = false
+                    coroutine.yield("paused_inbox_claim")
                 end
             end,
         })
@@ -1403,7 +1439,7 @@ describe("agent service", function()
             env.scope:restore()
         end)
 
-        -- 1. Agent:login 在 fetch_inbox 让出期间：未注册玩家、未发任何帧（即使 flush_forks 也是 0 帧）
+        -- 1. Agent:login 在 claim_batch 让出期间：未注册玩家、未发任何帧（即使 flush_forks 也是 0 帧）
         local co_login = coroutine.create(function()
             return env.service:login({}, {
                 player_id = "100070",
@@ -1417,7 +1453,7 @@ describe("agent service", function()
         end)
         local ok1, tag1 = coroutine.resume(co_login)
         assert.is_true(ok1)
-        assert.are.equal("paused_inbox_fetch", tag1)
+        assert.are.equal("paused_inbox_claim", tag1)
         env.flush_forks()
         assert.are.equal(0, #env.gate_events)
         assert.is_nil(env.service.players["100070"])
@@ -1431,11 +1467,16 @@ describe("agent service", function()
         assert.are.equal(0, frames[1].frame.sid)
         assert.are.equal("NoticePush", frames[2].name)
         assert.are.equal(1, frames[2].frame.sid)
+        -- 触发的立即异步存盘 fork 执行后，op-login-1 立刻从 claimed 翻为 done
+        assert.are.equal("claimed", env.get_pending_op("100070", "op-login-1").status)
+        env.flush_forks()
+        assert.are.equal("done", env.get_pending_op("100070", "op-login-1").status)
 
-        -- 2. Agent:reconnect 在 fetch_inbox 让出期间不踢旧会话、不发 ReconnectRes；若前置条件失效则拒绝
+        -- 2. Agent:reconnect 在 claim_batch 让出期间不踢旧会话、不发 ReconnectRes；若前置条件失效则拒绝
         local p = env.service.players["100070"]
         local tok = p.resume_token
         env.clear_events()
+        pause_inbox = true
         local co_rec_fail = coroutine.create(function()
             return env.service:reconnect({}, {
                 player_id = "100070",
@@ -1450,7 +1491,7 @@ describe("agent service", function()
         end)
         local ok_rf1, tag_rf1 = coroutine.resume(co_rec_fail)
         assert.is_true(ok_rf1)
-        assert.are.equal("paused_inbox_fetch", tag_rf1)
+        assert.are.equal("paused_inbox_claim", tag_rf1)
         env.flush_forks()
         assert.are.equal(0, #env.gate_events)
         assert.are.equal(1, p.session_id)
@@ -1463,8 +1504,18 @@ describe("agent service", function()
         assert.are.equal(game_error.SESSION_EXPIRED, rec_fail_res.code)
         assert.are.equal(0, #env.gate_events)
 
-        -- 3. Agent:reconnect 在 fetch_inbox 让出期间遇到 self.closing=true -> 返回 SERVER_BUSY 且不发帧
+        -- 3. Agent:reconnect 在已认领到 op 后遇 self.closing=true -> 返回 SERVER_BUSY，但同步落盘翻 done 不留孤儿 claimed
         p.resume_token = tok
+        env.pending_ops["100070"] = {
+            {
+                _id = "op-rec-abort",
+                player_id = "100070",
+                kind = "demo_grant",
+                payload = { count = 4 },
+                status = "pending",
+                created_at = 2,
+            },
+        }
         local co_rec_close = coroutine.create(function()
             return env.service:reconnect({}, {
                 player_id = "100070",
@@ -1477,18 +1528,67 @@ describe("agent service", function()
                 seq = 3,
             })
         end)
+        -- 利用 pause_inbox 触发暂停并验证认领到条目后关闭
+        pause_inbox = true
         local ok_rc1, tag_rc1 = coroutine.resume(co_rec_close)
         assert.is_true(ok_rc1)
-        assert.are.equal("paused_inbox_fetch", tag_rc1)
+        assert.are.equal("paused_inbox_claim", tag_rc1)
         env.service.closing = true
         local ok_rc2, rec_close_res = coroutine.resume(co_rec_close)
         assert.is_true(ok_rc2)
         assert.is_false(rec_close_res.ok)
         assert.are.equal(game_error.SERVER_BUSY, rec_close_res.code)
         assert.are.equal(0, #env.gate_events)
+        assert.are.equal(4, env.db_players["100070"].modules.demo.echo_count)
+        assert.are.equal("done", env.get_pending_op("100070", "op-rec-abort").status)
         env.service.closing = false
 
-        -- 4. 正常重连：fetch_inbox 恢复后按序发 ReconnectRes(sid=0) -> 补帧 -> inbox NoticePush
+        -- 4. Agent:login 在认领期间遇 self.closing=true -> 中止登录不登记玩家，但同步应用+落盘翻 done/failed 不留孤儿 claimed
+        env.pending_ops["100079"] = {
+            {
+                _id = "op-login-abort-good",
+                player_id = "100079",
+                kind = "demo_grant",
+                payload = { count = 9 },
+                status = "pending",
+                created_at = 1,
+            },
+            {
+                _id = "op-login-abort-bad",
+                player_id = "100079",
+                kind = "unknown_abort_kind",
+                payload = {},
+                status = "pending",
+                created_at = 2,
+            },
+        }
+        pause_inbox = true
+        local co_login_abort = coroutine.create(function()
+            return env.service:login({}, {
+                player_id = "100079",
+                account = "abort_user",
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "boot-1",
+                session_id = 9,
+                seq = 1,
+            })
+        end)
+        local ok_la1, tag_la1 = coroutine.resume(co_login_abort)
+        assert.is_true(ok_la1)
+        assert.are.equal("paused_inbox_claim", tag_la1)
+        env.service.closing = true
+        local ok_la2, login_abort_res = coroutine.resume(co_login_abort)
+        assert.is_true(ok_la2)
+        assert.is_false(login_abort_res.ok)
+        assert.are.equal(game_error.SERVER_BUSY, login_abort_res.code)
+        assert.is_nil(env.service.players["100079"])
+        assert.are.equal(9, env.db_players["100079"].modules.demo.echo_count)
+        assert.are.equal("done", env.get_pending_op("100079", "op-login-abort-good").status)
+        assert.are.equal("failed", env.get_pending_op("100079", "op-login-abort-bad").status)
+        env.service.closing = false
+
+        -- 5. 正常重连：claim_batch 恢复后按序发 ReconnectRes(sid=0) -> 补帧 -> inbox NoticePush，并异步落盘翻 done
         env.service:disconnect({}, "100070", "gate", "gate", "boot-1", 1)
         p:send_push("NoticePush", { from_player_id = "sys", message = "buffered-while-grace" })
         env.pending_ops["100070"] = {
@@ -1497,9 +1597,12 @@ describe("agent service", function()
                 player_id = "100070",
                 kind = "demo_notice",
                 payload = { from = "gm", message = "inbox-on-reconnect" },
+                status = "pending",
+                created_at = 3,
             },
         }
         env.clear_events()
+        pause_inbox = true
         local co_rec_ok = coroutine.create(function()
             return env.service:reconnect({}, {
                 player_id = "100070",
@@ -1514,7 +1617,7 @@ describe("agent service", function()
         end)
         local ok_ro1, tag_ro1 = coroutine.resume(co_rec_ok)
         assert.is_true(ok_ro1)
-        assert.are.equal("paused_inbox_fetch", tag_ro1)
+        assert.are.equal("paused_inbox_claim", tag_ro1)
         env.flush_forks()
         assert.are.equal(0, #env.gate_events)
 
@@ -1529,6 +1632,8 @@ describe("agent service", function()
         assert.are.equal(2, rec_frames[2].frame.sid)
         assert.are.equal("NoticePush", rec_frames[3].name)
         assert.are.equal(3, rec_frames[3].frame.sid)
+        env.flush_forks()
+        assert.are.equal("done", env.get_pending_op("100070", "op-rec-1").status)
     end)
 
     it("Agent:login 在 Migrations.apply 失败时 fail-closed 不登记玩家且不发帧", function()
@@ -1766,7 +1871,7 @@ describe("agent service", function()
         assert.is_nil(player_call.get_current_player())
     end)
 
-    it("宽限期卸载遇到 inbox.ack 失败时滞留重试；响应编码失败回退错误帧不产生 sid 断层；周期存盘 ack 与 wake_inbox 并发不重复发奖", function()
+    it("毒消息转 failed 不阻塞后续、在途存盘并发 wake_inbox 续刷翻 done、mark_done 失败滞留不重发且响应编码失败无 sid 断层", function()
         local BadResMod = setmetatable(class(), { __index = PlayerModule })
         BadResMod.name = "bad_res"
         BadResMod.requests = {
@@ -1781,32 +1886,37 @@ describe("agent service", function()
             return "not-a-table"
         end
 
+        function BadResMod:on_inbox(op)
+            if op.kind == "explode" then
+                error("handler explode")
+            end
+            return false
+        end
+
         local demo_mod = require("player.modules.demo")
-        -- 替换 demo.requests 避免 NoticeReq 冲突，独立构造注册模块
         local DemoLite = setmetatable(class(), { __index = demo_mod })
         DemoLite.name = "demo"
         DemoLite.requests = { EchoReq = "on_echo" }
         DemoLite.commands = demo_mod.commands
         DemoLite.gm = demo_mod.gm
 
-        local pause_ack = false
-        local pause_fetch = false
+        local pause_done = false
+        local shared_db_players = {}
+        local shared_pending_ops = {
+            ["100090"] = {
+                { _id = "op-race-1", player_id = "100090", kind = "demo_grant", payload = { count = 3 }, status = "pending", created_at = 1 },
+            },
+        }
         local env = setup_agent({
             modules = { DemoLite, BadResMod },
             session_timeout_sec = 5,
-            pending_ops = {
-                ["100090"] = {
-                    { _id = "op-race-1", player_id = "100090", kind = "demo_grant", payload = { count = 3 } },
-                },
-            },
-            inbox_ack_hook = function()
-                if pause_ack then
-                    coroutine.yield("paused_ack")
-                end
-            end,
-            inbox_find_hook = function()
-                if pause_fetch then
-                    coroutine.yield("paused_fetch")
+            defer_fork = true,
+            db_players = shared_db_players,
+            pending_ops = shared_pending_ops,
+            inbox_done_hook = function()
+                if pause_done then
+                    pause_done = false
+                    coroutine.yield("paused_done")
                 end
             end,
         })
@@ -1841,53 +1951,137 @@ describe("agent service", function()
             10,
             protocol.encode_payload("NoticeReq", { target_player_id = "100091", message = "hi" })
         )
+        env.flush_forks()
+        assert.are.equal("done", env.get_pending_op("100090", "op-race-1").status)
         local err_frames = env.collect_delivered_frames()
         assert.are.equal(1, #err_frames)
         assert.are.equal(game_error.INTERNAL_ERROR, err_frames[1].frame.code)
         assert.are.equal(1, err_frames[1].frame.sid)
         assert.are.equal(1, p.head_sid)
 
-        -- 2. 周期存盘在队外 inbox.ack 让出期间，wake_inbox 并发 fetch 返回旧 op-race-1 与新 op-race-2 -> 不重复消费
-        env.pending_ops["100090"] = {
-            { _id = "op-race-1", player_id = "100090", kind = "demo_grant", payload = { count = 3 } },
-            { _id = "op-race-2", player_id = "100090", kind = "demo_grant", payload = { count = 4 } },
+        -- 2. 周期存盘在 mark_done 让出期间，wake_inbox 并发认领新条目与毒消息 -> 毒消息转 failed，op-race-2 经 resave_after_flight 紧随翻 done
+        shared_pending_ops["100090"][#shared_pending_ops["100090"] + 1] = {
+            _id = "op-inflight-1",
+            player_id = "100090",
+            kind = "demo_grant",
+            payload = { count = 2 },
+            status = "pending",
+            created_at = 2,
         }
-        pause_ack = true
-        pause_fetch = true
+        env.service:wake_inbox({}, "100090")
+        assert.are.equal(5, p.modules.demo.echo_count)
 
+        pause_done = true
         local save_co = coroutine.create(function()
-            env.service:_on_periodic_save("100090", p)
+            env.flush_forks()
         end)
         local ok_s1, tag_s1 = coroutine.resume(save_co)
         assert.is_true(ok_s1)
-        assert.are.equal("paused_ack", tag_s1)
+        assert.are.equal("paused_done", tag_s1)
+        assert.is_true(p.saving)
 
-        local wake_co = coroutine.create(function()
-            env.service:wake_inbox({}, "100090")
-        end)
-        local ok_w1, tag_w1 = coroutine.resume(wake_co)
-        assert.is_true(ok_w1)
-        assert.are.equal("paused_fetch", tag_w1)
+        -- 在途存盘期间又到达毒消息（未知 kind + 抛错）与有效 op-race-2
+        shared_pending_ops["100090"][#shared_pending_ops["100090"] + 1] = {
+            _id = "op-poison-unknown",
+            player_id = "100090",
+            kind = "no_such_kind",
+            payload = {},
+            status = "pending",
+            created_at = 3,
+        }
+        shared_pending_ops["100090"][#shared_pending_ops["100090"] + 1] = {
+            _id = "op-poison-throw",
+            player_id = "100090",
+            kind = "explode",
+            payload = {},
+            status = "pending",
+            created_at = 4,
+        }
+        shared_pending_ops["100090"][#shared_pending_ops["100090"] + 1] = {
+            _id = "op-race-2",
+            player_id = "100090",
+            kind = "demo_grant",
+            payload = { count = 4 },
+            status = "pending",
+            created_at = 5,
+        }
+        env.service:wake_inbox({}, "100090")
+        assert.are.equal(9, p.modules.demo.echo_count)
 
-        -- ack 先完成（将 op-race-1 记入 recently_acked_inbox_ids），随后 wake_inbox 恢复
-        pause_ack = false
+        -- 恢复在途存盘协程（触发 resave_after_flight 自动落盘并完成 op-race-2 翻 done 与毒消息翻 failed）
         assert.is_true(coroutine.resume(save_co))
-        assert.is_true(p.recently_acked_inbox_ids["op-race-1"])
-        pause_fetch = false
-        assert.is_true(coroutine.resume(wake_co))
-        assert.are.equal(7, p.modules.demo.echo_count)
-        assert.is_nil(next(p.recently_acked_inbox_ids))
+        assert.are.equal("done", env.get_pending_op("100090", "op-inflight-1").status)
+        assert.are.equal("done", env.get_pending_op("100090", "op-race-2").status)
+        assert.are.equal("failed", env.get_pending_op("100090", "op-poison-unknown").status)
+        assert.are.equal("failed", env.get_pending_op("100090", "op-poison-throw").status)
+        assert.is_truthy(env.get_pending_op("100090", "op-poison-throw").error:find("handler explode", 1, true))
+        assert.are.equal(9, shared_db_players["100090"].modules.demo.echo_count)
 
-        -- 3. 宽限期卸载时 inbox.ack 失败不得驱逐玩家，恢复后重试卸载成功
+        -- 3. 宽限期卸载时 mark_done 失败：玩家档已落盘，不驱逐等待重试；恢复后卸载成功且绝不重发
+        shared_pending_ops["100090"][#shared_pending_ops["100090"] + 1] = {
+            _id = "op-done-fail",
+            player_id = "100090",
+            kind = "demo_grant",
+            payload = { count = 1 },
+            status = "pending",
+            created_at = 6,
+        }
+        env.fail_done_ids["op-done-fail"] = true
+        env.service:wake_inbox({}, "100090")
+        env.flush_forks()
+        assert.are.equal(10, p.modules.demo.echo_count)
+        assert.are.equal(10, shared_db_players["100090"].modules.demo.echo_count)
+        assert.are.equal("claimed", env.get_pending_op("100090", "op-done-fail").status)
+
         env.service:disconnect({}, "100090", "gate", "gate", "boot-1", 1)
-        env.fail_ack_ids["op-race-2"] = true
         env.service.timer:advance(5)
         assert.are.equal(p, env.service.players["100090"])
         assert.is_true(p:has_dirty())
 
-        env.fail_ack_ids["op-race-2"] = nil
+        env.fail_done_ids["op-done-fail"] = nil
         env.service.timer:advance(5)
         assert.is_nil(env.service.players["100090"])
+        assert.are.equal("done", env.get_pending_op("100090", "op-done-fail").status)
+
+        -- 4. 模拟“认领后、玩家存档前”崩溃：重启新 Agent 复用同一 DB，op-crash-before-save 停在 claimed 绝不重发
+        shared_pending_ops["100090"][#shared_pending_ops["100090"] + 1] = {
+            _id = "op-crash-before-save",
+            player_id = "100090",
+            kind = "demo_grant",
+            payload = { count = 50 },
+            status = "pending",
+            created_at = 7,
+        }
+        env.fail_save_pids["100090"] = true
+        assert.is_true(env.service:login({}, {
+            player_id = "100090",
+            account = "r1",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 1,
+        }).ok)
+        env.flush_forks()
+        -- 内存中已应用 (+50 -> 60)，但玩家档写入失败停在 10，pending_ops 为 claimed
+        assert.are.equal(10, shared_db_players["100090"].modules.demo.echo_count)
+        assert.are.equal("claimed", env.get_pending_op("100090", "op-crash-before-save").status)
+        -- 模拟崩溃：直接丢弃旧服务内存态，新建 Agent 重新登录 -> 绝不重复认领 +50
+        env.fail_save_pids["100090"] = nil
+        env.service.players = {}
+        env.service.loaded_count = 0
+        env.service.online_count = 0
+        assert.is_true(env.service:login({}, {
+            player_id = "100090",
+            account = "r1",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 3,
+            seq = 1,
+        }).ok)
+        assert.are.equal(10, env.service.players["100090"].modules.demo.echo_count)
+        assert.are.equal("claimed", env.get_pending_op("100090", "op-crash-before-save").status)
     end)
 
     it("登录在途不丢弃 kick/wake_inbox、on_logout 后屏蔽玩家定时器、客户端 GM 拒绝数组且清洗 null、deliver 携带自愈元信息", function()

@@ -12,25 +12,132 @@ describe("game.inbox, game.datatable & service.admin", function()
         datatable.reset()
     end)
 
-    it("game.inbox 幂等投递 pending_ops（含 BSON TTL 日期）并支持拉取与确认删除", function()
+    it("game.inbox 支持四态原子认领、mark_done/mark_failed/list_stuck，且已处理 op.id 重投绝不重插不唤醒", function()
+        local docs = {}
         local calls = {}
+        local fail_claim_on_call = nil
+        local claim_call_count = 0
+
         local fake_rpc = {
-            call_no_timeout = function(addr, cmd, col, arg)
-                calls[#calls + 1] = { kind = "call_no_timeout", addr = addr, cmd = cmd, col = col, arg = arg }
-                if cmd == "find_and_modify" then
-                    return base_error.succ, arg.update["$setOnInsert"],
-                        { updatedExisting = false, upserted = arg.query._id }
+            call_no_timeout = function(addr, cmd, col, arg1, arg2, arg3)
+                calls[#calls + 1] = {
+                    kind = "call_no_timeout",
+                    addr = addr,
+                    cmd = cmd,
+                    col = col,
+                    arg1 = arg1,
+                    arg2 = arg2,
+                    arg3 = arg3,
+                }
+                if cmd == "find_and_modify" and arg1.upsert == true then
+                    local id = arg1.query._id
+                    local existing = docs[id]
+                    if existing then
+                        return base_error.succ, table.deep_copy(existing), { updatedExisting = true }
+                    end
+                    local inserted = table.deep_copy(arg1.update["$setOnInsert"])
+                    docs[id] = inserted
+                    return base_error.succ, table.deep_copy(inserted), { updatedExisting = false, upserted = id }
                 end
-                if cmd == "delete_many" then
-                    return base_error.succ, #arg._id["$in"]
+                if cmd == "find_and_modify" and arg1.update and arg1.update["$set"] then
+                    claim_call_count = claim_call_count + 1
+                    if fail_claim_on_call ~= nil and claim_call_count == fail_claim_on_call then
+                        return base_error.call_fail
+                    end
+                    local q = arg1.query
+                    local candidates = {}
+                    for _, d in pairs(docs) do
+                        local expire_ok = true
+                        if q.expire_at and q.expire_at["$gt"] then
+                            expire_ok = d.expire_at and d.expire_at.__bson_date > q.expire_at["$gt"].__bson_date
+                        end
+                        if d.player_id == q.player_id and d.status == q.status and expire_ok then
+                            candidates[#candidates + 1] = d
+                        end
+                    end
+                    table.sort(candidates, function(a, b)
+                        if a.created_at ~= b.created_at then
+                            return a.created_at < b.created_at
+                        end
+                        return a._id < b._id
+                    end)
+                    local chosen = candidates[1]
+                    if not chosen then
+                        return base_error.succ, nil
+                    end
+                    for k, v in pairs(arg1.update["$set"]) do
+                        chosen[k] = v
+                    end
+                    return base_error.succ, table.deep_copy(chosen)
+                end
+                if cmd == "update_many_fields" then
+                    local ids = arg1._id["$in"]
+                    local id_set = {}
+                    for i = 1, #ids do
+                        id_set[ids[i]] = true
+                    end
+                    local matched = 0
+                    for _, d in pairs(docs) do
+                        if id_set[d._id] and d.status == arg1.status then
+                            for k, v in pairs(arg2) do
+                                d[k] = v
+                            end
+                            matched = matched + 1
+                        end
+                    end
+                    return base_error.succ, matched
+                end
+                if cmd == "update_fields" then
+                    local d = docs[arg1._id]
+                    if d and d.status == arg1.status then
+                        for k, v in pairs(arg2) do
+                            d[k] = v
+                        end
+                        return base_error.succ, 1
+                    end
+                    return base_error.succ, 0
                 end
                 error("unexpected cmd: " .. tostring(cmd))
             end,
             call = function(addr, cmd, col, filter, opts)
                 calls[#calls + 1] = { kind = "call", addr = addr, cmd = cmd, col = col, filter = filter, opts = opts }
-                return base_error.succ, {
-                    { _id = "op-1", player_id = "100001", kind = "mail", payload = { gold = 50 }, created_at = 100 },
-                }
+                assert.are.equal("find", cmd)
+                local rows = {}
+                for _, d in pairs(docs) do
+                    local pid_ok = (filter.player_id == nil) or (d.player_id == filter.player_id)
+                    local match = false
+                    if filter["$or"] then
+                        for _, branch in ipairs(filter["$or"]) do
+                            if branch.status == d.status then
+                                if branch.claimed_at == nil or (d.claimed_at or 0) <= branch.claimed_at["$lte"] then
+                                    match = true
+                                end
+                            end
+                        end
+                    elseif filter.status == d.status then
+                        if filter.claimed_at == nil or (d.claimed_at or 0) <= filter.claimed_at["$lte"] then
+                            match = true
+                        end
+                    end
+                    if pid_ok and match then
+                        local copy = table.deep_copy(d)
+                        if opts and opts.projection and opts.projection.expire_at == 0 then
+                            copy.expire_at = nil
+                        end
+                        rows[#rows + 1] = copy
+                    end
+                end
+                table.sort(rows, function(a, b)
+                    if (a.claimed_at or 0) ~= (b.claimed_at or 0) then
+                        return (a.claimed_at or 0) < (b.claimed_at or 0)
+                    end
+                    return a._id < b._id
+                end)
+                local limit = opts and opts.limit or #rows
+                while #rows > limit do
+                    rows[#rows] = nil
+                end
+                return base_error.succ, rows
             end,
             send = function(target, method, ...)
                 calls[#calls + 1] = { kind = "send", target = target, method = method, args = table.pack(...) }
@@ -42,51 +149,192 @@ describe("game.inbox, game.datatable & service.admin", function()
                 return { __bson_date = ts }
             end,
         }
-
-        local doc, created = inbox.enqueue("100001", {
-            id = "op-1",
-            kind = "mail",
-            payload = { gold = 50 },
-            ttl_sec = 3600,
-        }, {
+        local base_opts = {
             rpc = fake_rpc,
             bson = fake_bson,
             now = 1700000000,
             topology = { game_nodes = { "game" }, agents_per_game = 2 },
             local_node = "game",
-        })
-        assert.is_true(created)
-        assert.is_table(doc)
-        assert.are.equal("op-1", assert(doc)._id)
-        assert.are.same({ __bson_date = 1700003600 }, assert(doc).expire_at)
-        assert.are.equal(2, #calls)
-        assert.are.equal("find_and_modify", calls[1].cmd)
-        assert.are.equal("pending_ops", calls[1].col)
-        assert.are.equal("send", calls[2].kind)
-        assert.are.equal("wake_inbox", calls[2].method)
-        assert.are.equal("100001", calls[2].args[1])
+        }
+        local function wake_count()
+            local n = 0
+            for i = 1, #calls do
+                if calls[i].kind == "send" and calls[i].method == "wake_inbox" then
+                    n = n + 1
+                end
+            end
+            return n
+        end
 
-        local rows = inbox.fetch("100001", 20, ".database", {
+        -- 1. 首次投递写入 status="pending"、默认 30 天 TTL 并发送 wake_inbox
+        local doc1, created1 = inbox.enqueue("100001", {
+            id = "op-1",
+            kind = "mail",
+            payload = { gold = 50 },
+        }, base_opts)
+        assert.is_true(created1)
+        assert.are.equal("op-1", assert(doc1)._id)
+        assert.are.equal("pending", assert(doc1).status)
+        assert.are.same({ __bson_date = 1700000000 + 30 * 86400 }, assert(doc1).expire_at)
+        assert.are.equal(1, wake_count())
+
+        -- 仍为 pending 时重复投递：created=false 但允许重新唤醒
+        local doc1_retry, created1_retry = inbox.enqueue("100001", {
+            id = "op-1",
+            kind = "mail",
+            payload = { gold = 50 },
+        }, base_opts)
+        assert.is_false(created1_retry)
+        assert.are.equal("pending", assert(doc1_retry).status)
+        assert.are.equal(2, wake_count())
+
+        -- 再投递 op-2（稍晚）与已过期 op-expired
+        inbox.enqueue("100001", { id = "op-2", kind = "poison", payload = {}, ttl_sec = 3600 }, {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000010,
+            wake = false,
+        })
+        inbox.enqueue("100001", { id = "op-expired", kind = "mail", payload = {}, ttl_sec = 5 }, {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000000,
+            wake = false,
+        })
+
+        -- 2. claim_batch 原子按 (created_at, _id) 升序认领未过期条目，跳过 op-expired
+        local claimed = inbox.claim_batch("100001", 10, ".database", {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000020,
+        })
+        assert.are.equal(2, #claimed)
+        assert.are.equal("op-1", claimed[1]._id)
+        assert.are.equal("claimed", claimed[1].status)
+        assert.are.equal(1700000020, claimed[1].claimed_at)
+        assert.are.equal("op-2", claimed[2]._id)
+        assert.are.equal("claimed", claimed[2].status)
+
+        -- 再次 claim_next 无剩余可认领条目
+        assert.is_nil(inbox.claim_next("100001", ".database", {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000020,
+        }))
+
+        -- 3. op-1 处于 claimed 时重投同 id：绝不重插且不发送 wake_inbox
+        local wakes_before_claimed = wake_count()
+        local doc1_claimed, created1_claimed = inbox.enqueue("100001", {
+            id = "op-1",
+            kind = "mail",
+            payload = { gold = 50 },
+        }, base_opts)
+        assert.is_false(created1_claimed)
+        assert.are.equal("claimed", assert(doc1_claimed).status)
+        assert.are.equal(wakes_before_claimed, wake_count())
+
+        -- 4. mark_done 仅将 claimed 翻为 done，不删除文档；done 后重投同 id 绝不重插不唤醒
+        local done_n = inbox.mark_done({ "op-1" }, ".database", { rpc = fake_rpc, now = 1700000030 })
+        assert.are.equal(1, done_n)
+        assert.are.equal("done", docs["op-1"].status)
+        assert.are.equal(1700000030, docs["op-1"].done_at)
+
+        local doc1_done, created1_done = inbox.enqueue("100001", {
+            id = "op-1",
+            kind = "mail",
+            payload = { gold = 50 },
+        }, base_opts)
+        assert.is_false(created1_done)
+        assert.are.equal("done", assert(doc1_done).status)
+        assert.are.equal(wakes_before_claimed, wake_count())
+
+        -- 5. mark_failed 将毒消息翻为 failed 并安全截断超长中文错误至 <=512 字节合法 UTF-8
+        local long_cn_err = string.rep("错误详情", 200)
+        local fail_n = inbox.mark_failed("op-2", long_cn_err, ".database", { rpc = fake_rpc, now = 1700000040 })
+        assert.are.equal(1, fail_n)
+        assert.are.equal("failed", docs["op-2"].status)
+        assert.are.equal(1700000040, docs["op-2"].failed_at)
+        assert.is_true(#docs["op-2"].error <= 512)
+        assert.is_not_nil(utf8.len(docs["op-2"].error))
+
+        -- failed 后重投同 id 同样绝不重插不唤醒
+        local doc2_failed, created2_failed = inbox.enqueue("100001", {
+            id = "op-2",
+            kind = "poison",
+            payload = {},
+        }, base_opts)
+        assert.is_false(created2_failed)
+        assert.are.equal("failed", assert(doc2_failed).status)
+        assert.are.equal(wakes_before_claimed, wake_count())
+
+        -- 6. list_stuck 查滞留 claimed（claimed_at <= now - stale_sec）与 failed，且剔除 expire_at
+        inbox.enqueue("100001", { id = "op-stuck", kind = "mail", payload = {} }, {
             rpc = fake_rpc,
             bson = fake_bson,
             now = 1700000050,
-            after = { created_at = 90, id = "op-0" },
+            wake = false,
         })
-        assert.are.equal(1, #rows)
-        assert.are.equal("op-1", rows[1]._id)
-        assert.are.equal(20, calls[3].opts.limit)
-        assert.are.same({ ["$gt"] = { __bson_date = 1700000050 } }, calls[3].filter.expire_at)
-        assert.are.same({
-            { created_at = { ["$gt"] = 90 } },
-            { created_at = 90,              _id = { ["$gt"] = "op-0" } },
-        }, calls[3].filter["$or"])
+        inbox.enqueue("100001", { id = "op-fresh", kind = "mail", payload = {} }, {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000120,
+            wake = false,
+        })
+        assert.are.equal("op-stuck", assert(inbox.claim_next("100001", {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000050,
+        }))._id)
+        assert.are.equal("op-fresh", assert(inbox.claim_next("100001", {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000120,
+        }))._id)
 
-        local deleted = inbox.ack({ "op-1", "op-2" }, ".database", { rpc = fake_rpc })
-        assert.are.equal(2, deleted)
-        assert.are.equal("delete_many", calls[4].cmd)
-        assert.are.same({ _id = { ["$in"] = { "op-1", "op-2" } } }, calls[4].arg)
+        local stuck = inbox.list_stuck({ rpc = fake_rpc, now = 1700000130, stale_sec = 60, limit = 50 })
+        assert.are.equal(2, #stuck)
+        assert.are.equal("op-2", stuck[1]._id)
+        assert.are.equal("failed", stuck[1].status)
+        assert.is_nil(stuck[1].expire_at)
+        assert.are.equal("op-stuck", stuck[2]._id)
+        assert.are.equal("claimed", stuck[2].status)
+        assert.is_nil(stuck[2].expire_at)
 
-        -- 拒绝不安全 BSON payload（非法 UTF-8 / 稀疏数组）及跨玩家 op.id 冲突
+        local only_claimed = inbox.list_stuck({
+            rpc = fake_rpc,
+            now = 1700000130,
+            stale_sec = 60,
+            status = "claimed",
+            player_id = "100001",
+        })
+        assert.are.equal(1, #only_claimed)
+        assert.are.equal("op-stuck", only_claimed[1]._id)
+
+        -- 7. claim_batch 中途 DB 失败时返回此前已认领条目与 partial_err，绝不抛弃已认领条目
+        inbox.enqueue("100001", { id = "op-p1", kind = "mail", payload = {} }, {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000200,
+            wake = false,
+        })
+        inbox.enqueue("100001", { id = "op-p2", kind = "mail", payload = {} }, {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000201,
+            wake = false,
+        })
+        fail_claim_on_call = claim_call_count + 2
+        local partial_ops, partial_err = inbox.claim_batch("100001", 10, {
+            rpc = fake_rpc,
+            bson = fake_bson,
+            now = 1700000210,
+        })
+        fail_claim_on_call = nil
+        assert.are.equal(1, #partial_ops)
+        assert.are.equal("op-p1", partial_ops[1]._id)
+        assert.is_not_nil(partial_err)
+
+        -- 8. 拒绝不安全 BSON payload（非法 UTF-8 / 稀疏数组）及跨玩家 op.id 冲突
         assert.error_matches(function()
             inbox.enqueue("100001", { id = "op-bad-utf8", kind = "mail", payload = { text = "\xff\xfe" } }, {
                 rpc = fake_rpc,
@@ -98,18 +346,14 @@ describe("game.inbox, game.datatable & service.admin", function()
 
         assert.error_matches(function()
             inbox.enqueue("100002", { id = "op-1", kind = "mail", payload = {} }, {
-                rpc = {
-                    call_no_timeout = function()
-                        return base_error.succ, { _id = "op-1", player_id = "100001" }, { updatedExisting = true }
-                    end,
-                },
+                rpc = fake_rpc,
                 bson = fake_bson,
                 now = 1700000000,
                 wake = false,
             })
         end, "归属冲突")
 
-        -- bson.date 32 位上限边界：0xFFFFFFFF 允许，超界与溢出拒绝
+        -- 9. bson.date 32 位上限边界：0xFFFFFFFF 允许，超界与溢出拒绝
         local boundary_doc = inbox.enqueue("100001", {
             id = "op-max-ts",
             kind = "mail",
