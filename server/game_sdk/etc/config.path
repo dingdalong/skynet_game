@@ -1,5 +1,6 @@
 root = root or "./"
 proto_root = proto_root or "../../proto/"
+data_root = data_root or "../../data/"
 base_root = base_root or "../skynet_base/"
 if extra_layers == nil then
     extra_layers = "../game_sdk/"

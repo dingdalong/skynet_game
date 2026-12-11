@@ -1,5 +1,7 @@
 **
 !proto/**
+!data/
+!data/**
 !server/tests/**
 **/.git
 **/.git/**

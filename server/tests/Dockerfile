@@ -9,5 +9,6 @@ FROM ${GAME_SDK_DEV_IMAGE} AS server-test
 COPY --from=gate-dev /opt/skynet/server/gate /opt/skynet/server/gate
 COPY --from=game-dev /opt/skynet/server/game /opt/skynet/server/game
 COPY proto /opt/skynet/proto
+COPY data /opt/skynet/data
 COPY server/tests /opt/skynet/server/tests
 WORKDIR /opt/skynet/server/tests

@@ -1,5 +1,7 @@
 **
 !proto/**
+!data/
+!data/**
 !server/game_sdk/**
 **/.git
 **/.git/**
