@@ -559,4 +559,224 @@ describe("player.player and migrations", function()
         }, events)
         assert.is_false(player:has_dirty())
     end)
+
+    it("部分模块 dump 失败或返回非 BSON 安全数据时保留对应 dirty_rev > saved_rev 且阻断 inbox ack", function()
+        local flaky_mode = "throw"
+        local FlakyMod = setmetatable(class(), { __index = PlayerModule })
+        FlakyMod.name = "flaky"
+        function FlakyMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.value = 0
+        end
+
+        function FlakyMod:dump()
+            if flaky_mode == "throw" then
+                error("dump boom")
+            end
+            if flaky_mode == "unsafe" then
+                return { bad = function() end }
+            end
+            return { value = self.value }
+        end
+
+        local pending_ops = {
+            { _id = "op-flaky-1", player_id = "100001", kind = "demo_grant", payload = { count = 2 } },
+        }
+        local ack_calls = {}
+        local save_metrics = { ok = 0, fail = 0 }
+
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.inbox"] = {
+                fetch = function()
+                    return pending_ops
+                end,
+                ack = function(ids)
+                    ack_calls[#ack_calls + 1] = table.deep_copy(ids)
+                    return #ids
+                end,
+            },
+            ["network.rpc"] = {
+                call_no_timeout = function()
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build({ Modules[1], FlakyMod }, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            agent = {
+                _record_save = function(_, ok)
+                    if ok then
+                        save_metrics.ok = save_metrics.ok + 1
+                    else
+                        save_metrics.fail = save_metrics.fail + 1
+                    end
+                end,
+            },
+            config = make_config(),
+        })
+
+        flaky_mode = "ok"
+        assert.is_true(player:create_initial_doc())
+        assert.are.equal(1, player:drain_inbox())
+
+        -- demo 与 _meta 正常落盘，但 flaky dump 抛错：flaky 保持 dirty_rev > saved_rev 且阻断 inbox.ack
+        player:mark_meta_dirty()
+        player.modules.flaky.value = 10
+        player.modules.flaky:mark_dirty()
+        flaky_mode = "throw"
+
+        local ok1 = player:flush_save()
+        assert.is_false(ok1)
+        assert.are.equal(player.meta_dirty_rev, player.meta_saved_rev)
+        assert.are.equal(player.module_dirty_rev.demo, player.module_saved_rev.demo)
+        assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
+        assert.is_true(player:has_dirty())
+        assert.are.same({ "flaky" }, player:dirty_module_names())
+        assert.are.equal(0, #ack_calls)
+        assert.are.equal(1, save_metrics.fail)
+
+        -- flaky 返回非 BSON 安全数据时同样保留 dirty_rev > saved_rev 并阻断 inbox.ack
+        flaky_mode = "unsafe"
+        local ok2 = player:flush_save()
+        assert.is_false(ok2)
+        assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
+        assert.are.equal(0, #ack_calls)
+        assert.are.equal(2, save_metrics.fail)
+
+        -- 恢复后重试落盘成功，推进 saved_rev 并 ack 收件箱
+        flaky_mode = "ok"
+        assert.is_true(player:flush_save())
+        assert.are.equal(player.module_dirty_rev.flaky, player.module_saved_rev.flaky)
+        assert.is_false(player:has_dirty())
+        assert.are.same({ { "op-flaky-1" } }, ack_calls)
+    end)
+
+    it("存盘 RPC 抛异常时 <close> 守卫释放 saving 锁、保留 dirty_rev > saved_rev 并唤醒等待者", function()
+        local ready_cos = {}
+        local db_gate_co = nil
+        local throw_after_yield = false
+        local writes = {}
+
+        local scope = Scope.new({
+            skynet = {
+                time = function() return 1700000000 end,
+                wait = function()
+                    coroutine.yield()
+                end,
+                wakeup = function(co)
+                    ready_cos[#ready_cos + 1] = co
+                end,
+            },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {
+                call_no_timeout = function(_addr, cmd, _col, _filter, fields)
+                    if cmd == "insert" then
+                        return base_error.succ, 1
+                    end
+                    if db_gate_co == "arm" then
+                        db_gate_co = coroutine.running()
+                        coroutine.yield()
+                        if throw_after_yield then
+                            throw_after_yield = false
+                            error("simulated db rpc panic")
+                        end
+                    end
+                    writes[#writes + 1] = table.deep_copy(fields)
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config(),
+        })
+        assert.is_true(player:create_initial_doc())
+
+        player:mark_meta_dirty()
+        player.modules.demo.echo_count = 15
+        player.modules.demo:mark_dirty()
+        local snap = assert(player:begin_async_save())
+        assert.is_true(player.saving)
+
+        db_gate_co = "arm"
+        throw_after_yield = true
+        local co1_ok, co1_err
+        local co1 = coroutine.create(function()
+            co1_ok, co1_err = pcall(player.commit_save_snapshot, player, snap)
+        end)
+        assert.is_true(coroutine.resume(co1))
+        assert.are.equal(co1, db_gate_co)
+
+        -- 并发 flush_save 挂起等待 co1
+        local co2_res
+        local co2 = coroutine.create(function()
+            co2_res = player:flush_save()
+        end)
+        assert.is_true(coroutine.resume(co2))
+        assert.are.equal("suspended", coroutine.status(co2))
+
+        -- co1 抛异常后 <close> 守卫必须清理 saving、唤醒 co2 且保留 meta/module dirty_rev > saved_rev
+        db_gate_co = nil
+        assert.is_true(coroutine.resume(co1))
+        assert.is_false(co1_ok)
+        assert.is_truthy(tostring(co1_err):find("simulated db rpc panic", 1, true))
+        assert.is_false(player.saving)
+        assert.is_true(player.meta_dirty_rev > player.meta_saved_rev)
+        assert.is_true(player.module_dirty_rev.demo > player.module_saved_rev.demo)
+        assert.are.equal(1, #ready_cos)
+        assert.are.equal(co2, ready_cos[1])
+
+        -- 恢复 co2 完成落盘
+        assert.is_true(coroutine.resume(co2))
+        assert.is_true(co2_res)
+        assert.is_false(player:has_dirty())
+        assert.are.equal(1, #writes)
+        assert.are.equal(15, writes[1]["modules.demo"].echo_count)
+    end)
+
+    it("game schema.env 支持 GAME_REPLAY_RING_SIZE 与 GAME_REPLAY_RING_MAX_BYTES 环境变量覆盖", function()
+        local schema = require("etc.cfg.schema")
+        local vars = {
+            GAME_REPLAY_RING_SIZE = "3",
+            GAME_REPLAY_RING_MAX_BYTES = "4096",
+        }
+        local fake_loader = {
+            mongo_database_env = function()
+                return nil
+            end,
+            env = function(k)
+                return vars[k]
+            end,
+            env_number = function(k)
+                local raw = vars[k]
+                return raw and (tonumber(raw) or raw) or nil
+            end,
+            cluster_peer = function()
+                return nil
+            end,
+        }
+        local env = schema.env(fake_loader)
+        assert.are.equal(3, env.game.replay_ring_size)
+        assert.are.equal(4096, env.game.replay_ring_max_bytes)
+    end)
 end)

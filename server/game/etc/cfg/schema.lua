@@ -44,6 +44,8 @@ function Schema.env(loader)
     end
 
     local grace_period_sec = loader.env_number("GAME_GRACE_PERIOD_SEC")
+    local replay_ring_size = loader.env_number("GAME_REPLAY_RING_SIZE")
+    local replay_ring_max_bytes = loader.env_number("GAME_REPLAY_RING_MAX_BYTES")
     local save_interval_sec = loader.env_number("GAME_SAVE_INTERVAL_SEC")
     local gate_timeout_sec = loader.env_number("GAME_GATE_TIMEOUT_SEC")
     local max_online = loader.env_number("GAME_MAX_ONLINE")
@@ -51,6 +53,8 @@ function Schema.env(loader)
     local save_data_check = parse_bool_env(loader.env("GAME_SAVE_DATA_CHECK"))
     if
         grace_period_sec ~= nil
+        or replay_ring_size ~= nil
+        or replay_ring_max_bytes ~= nil
         or save_interval_sec ~= nil
         or gate_timeout_sec ~= nil
         or max_online ~= nil
@@ -59,6 +63,8 @@ function Schema.env(loader)
     then
         env.game = {
             grace_period_sec = grace_period_sec,
+            replay_ring_size = replay_ring_size,
+            replay_ring_max_bytes = replay_ring_max_bytes,
             save_interval_sec = save_interval_sec,
             gate_timeout_sec = gate_timeout_sec,
             max_online = max_online,

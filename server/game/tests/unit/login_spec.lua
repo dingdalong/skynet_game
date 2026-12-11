@@ -814,4 +814,76 @@ describe("login service", function()
         end
         assert.is_true(gm_audit_count >= 11)
     end)
+
+    it("agent:login RPC 超时、返回 BUSY 或抛异常时 <close> 释放账号忙锁并透传错误码", function()
+        local mode = "timeout"
+        local env = setup_login({
+            agent_login_hook = function(_target, req)
+                if mode == "timeout" then
+                    return base_error.timeout
+                end
+                if mode == "busy" then
+                    return base_error.succ, {
+                        ok = false,
+                        code = game_error.BUSY,
+                        error = "player transition in progress",
+                    }
+                end
+                if mode == "yield_throw" then
+                    coroutine.yield("agent_yield")
+                    error("simulated agent rpc panic")
+                end
+                return base_error.succ, { ok = true, player_id = req.player_id }
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        local req = {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gboot-1",
+            session_id = 1,
+            seq = 1,
+            token = auth.sign_hmac("alice_edge", 1700000300, AUTH_SECRET),
+        }
+
+        -- 1. agent RPC 超时 -> INTERNAL_ERROR 且忙锁释放
+        local r_timeout = env.service:login({}, req)
+        assert.is_false(r_timeout.ok)
+        assert.are.equal(game_error.INTERNAL_ERROR, r_timeout.code)
+        assert.is_nil(env.service.in_flight_accounts["alice_edge"])
+        assert.are.equal(1, env.service.login_fail_total)
+
+        -- 2. agent 返回 BUSY -> 透传 BUSY 且忙锁释放
+        mode = "busy"
+        local r_busy = env.service:login({}, req)
+        assert.is_false(r_busy.ok)
+        assert.are.equal(game_error.BUSY, r_busy.code)
+        assert.is_nil(env.service.in_flight_accounts["alice_edge"])
+        assert.are.equal(2, env.service.login_fail_total)
+
+        -- 3. agent 调用阶段抛异常 -> 期间拦截并发登录返回 BUSY，异常后 <close> 立即释放忙锁
+        mode = "yield_throw"
+        local co = coroutine.create(function()
+            return pcall(env.service.login, env.service, {}, req)
+        end)
+        local ok_yield, tag = coroutine.resume(co)
+        assert.is_true(ok_yield)
+        assert.are.equal("agent_yield", tag)
+        assert.is_true(env.service.in_flight_accounts["alice_edge"])
+        assert.are.equal(game_error.BUSY, env.service:login({}, req).code)
+
+        local ok_res, ok_login = coroutine.resume(co)
+        assert.is_true(ok_res)
+        assert.is_false(ok_login)
+        assert.is_nil(env.service.in_flight_accounts["alice_edge"])
+
+        -- 恢复正常后可立即登录成功
+        mode = "ok"
+        local r_ok = env.service:login({}, req)
+        assert.is_true(r_ok.ok)
+    end)
 end)

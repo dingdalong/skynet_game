@@ -332,6 +332,11 @@ describe("gate node", function()
             GATE_WS_TRUST_PROXY = "true",
             GATE_WS_MAX_CONNECTIONS = "1024",
             GATE_WS_MAX_FRAME_BYTES = "32768",
+            GATE_WS_LOGIN_TIMEOUT_SEC = "4",
+            GATE_WS_IDLE_TIMEOUT_SEC = "30",
+            GATE_WS_RATE_CAPACITY = "12",
+            GATE_WS_RATE_PER_SEC = "6",
+            GATE_WS_MAX_VIOLATIONS = "3",
             GATE_LIVENESS_PING_INTERVAL_SEC = "3",
             GATE_LIVENESS_FAIL_THRESHOLD = "2",
         }
@@ -352,6 +357,11 @@ describe("gate node", function()
         assert.is_true(parsed_env.gate.ws.trust_proxy)
         assert.are.equal(1024, parsed_env.gate.ws.max_connections)
         assert.are.equal(32768, parsed_env.gate.ws.max_frame_bytes)
+        assert.are.equal(4, parsed_env.gate.ws.login_timeout_sec)
+        assert.are.equal(30, parsed_env.gate.ws.idle_timeout_sec)
+        assert.are.equal(12, parsed_env.gate.ws.rate_capacity)
+        assert.are.equal(6, parsed_env.gate.ws.rate_per_sec)
+        assert.are.equal(3, parsed_env.gate.ws.max_violations)
         assert.are.equal(3, parsed_env.gate.liveness.ping_interval_sec)
         assert.are.equal(2, parsed_env.gate.liveness.fail_threshold)
         assert.are.equal("10.0.0.9:19002", parsed_env.cluster.peers.game)
@@ -1042,5 +1052,91 @@ describe("gate node", function()
         assert.is_truthy(rendered:find("# TYPE gate_errors_total counter", 1, true))
         assert.is_nil(rendered:find("raw_untrusted_player_100001", 1, true))
         assert.is_false(s1.closed)
+    end)
+
+    it("ReconnectReq 鉴权途中底层 socket 断开、关服途中鉴权返回与 RPC 超时均正确补偿且无状态泄漏", function()
+        local mode = "reconnect_socket_down"
+        local h
+        h = setup_gate({
+            rpc_call_handler = function(_target, method, req)
+                if mode == "reconnect_socket_down" then
+                    assert.are.equal("reconnect", method)
+                    -- 模拟底层 socket 已断开但尚未进入 _cleanup_session 回调的竞态窗口
+                    h.state.socket_disconnected[101] = true
+                    return base_error.succ, {
+                        ok = true,
+                        player_id = req.player_id,
+                        game_node = "game",
+                        agent_service = "agent_1",
+                    }
+                end
+                if mode == "login_rpc_timeout" then
+                    return base_error.timeout
+                end
+                if mode == "login_during_close" then
+                    h.service:close()
+                    return base_error.succ, {
+                        ok = true,
+                        player_id = "100042",
+                        game_node = "game",
+                        agent_service = "agent_2",
+                    }
+                end
+                return base_error.succ, { ok = true }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        -- 1. ReconnectReq 鉴权途中底层 socket 断开 -> 清理会话并发送补偿 disconnect
+        local s1 = h.connect_client(101)
+        h.service:_on_message(
+            101,
+            protocol.encode_request("ReconnectReq", {
+                player_id = "100040",
+                resume_token = "tok-1",
+                last_sid = 2,
+            }, 1),
+            "binary"
+        )
+        assert.is_true(s1.closed)
+        assert.is_nil(h.service.sessions_by_fd[101])
+        assert.are.equal(0, h.service.active_count)
+        assert.are.equal(1, #h.state.rpc_sends)
+        local comp1 = h.state.rpc_sends[1]
+        assert.are.equal("disconnect", comp1.method)
+        assert.are.equal("@agent_1", comp1.target.service)
+        assert.are.equal("100040", comp1.args[1])
+        assert.are.equal(s1.session_id, comp1.args[5])
+
+        -- 2. LoginReq 期间 RPC 超时 -> invalidate + reconnect + 回退 connected + 返回 SERVER_BUSY
+        mode = "login_rpc_timeout"
+        local s2 = h.connect_client(102)
+        h.service:_on_message(102, protocol.encode_request("LoginReq", { token = "tok-2" }, 2), "binary")
+        assert.are.equal("connected", s2.state)
+        assert.are.same({ "game" }, h.state.invalidates)
+        assert.are.same({ "game" }, h.state.reconnects)
+        local busy_frame = protocol.decode_frame(h.state.sent_frames[1].frame)
+        assert.are.equal(game_error.SERVER_BUSY, busy_frame.code)
+        assert.are.equal(2, busy_frame.seq)
+        assert.are.equal(1, #h.state.rpc_sends)
+
+        -- 3. LoginReq 鉴权期间 gate 执行 close() -> 必须补偿 disconnect 且不得绑定 online
+        mode = "login_during_close"
+        local s3 = h.connect_client(103)
+        h.service:_on_message(103, protocol.encode_request("LoginReq", { token = "tok-3" }, 3), "binary")
+        assert.is_true(h.service.closing)
+        assert.is_true(s3.closed)
+        assert.are.equal(0, h.service.active_count)
+        local found_comp = false
+        for i = 1, #h.state.rpc_sends do
+            local rec = h.state.rpc_sends[i]
+            if rec.method == "disconnect" and rec.args[1] == "100042" and rec.args[5] == s3.session_id then
+                found_comp = true
+                assert.are.equal("@agent_2", rec.target.service)
+            end
+        end
+        assert.is_true(found_comp)
     end)
 end)

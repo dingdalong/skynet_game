@@ -9,38 +9,74 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 GAME_SDK_ROOT = REPO_ROOT / "server" / "game_sdk"
+DOCS_DIR = GAME_SDK_ROOT / "docs"
 README_DOC = GAME_SDK_ROOT / "README.md"
+PROTO_README_DOC = REPO_ROOT / "proto" / "README.md"
 SKILL_DOC = Path(__file__).resolve().parents[1] / "SKILL.md"
 GAME_NODES = ("gate", "game")
 
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+ANCHOR_RE = re.compile(r'<a\s+id="([^"]+)"\s*>', re.I)
+
 SOCKET_BIND_RE = re.compile(r"\bsocket\.bind\b")
 GETENV_RE = re.compile(r"\b(?:os|skynet)\.getenv\b")
 GETENV_ALLOWED = {"server/game_sdk/src/lualib/game/config.lua"}
 
+WEBSOCKET_RE = re.compile(r"\bhttp\.websocket\b")
+WEBSOCKET_ALLOWED_PREFIXES = ("server/gate/src/",)
 
-def github_slug(heading: str) -> str:
-    text = heading.strip().lower()
-    text = re.sub(r"`([^`]*)`", r"\1", text)
-    text = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", text)
-    text = re.sub(r"\s+", "-", text)
-    return text.strip("-")
+GATE_DELIVER_KICK_ALLOWED_PREFIXES = (
+    "server/game/src/service/agent/",
+    "server/game/src/lualib/player/",
+)
+AT_GATE_RE = re.compile(
+    r"""["']@gate["']|["']@["']\s*\.\.\s*[A-Za-z0-9_.]*gate[A-Za-z0-9_.]*"""
+)
+RPC_CALL_HEAD_RE = re.compile(
+    r"\b(?:network_rpc|rpc|cluster)\.(?:send|call|call_timeout|call_no_timeout)\s*\("
+)
+DELIVER_LIT_RE = re.compile(r"""["']deliver["']""")
+KICK_LIT_RE = re.compile(r"""["']kick["']""")
+GATE_TARGET_RE = re.compile(
+    r"""["']@?gate["']|\bgate_(?:node|service|boot)\b|\b(?:node|service)\s*=\s*["']@?gate["']"""
+)
+
+PLAYER_MODULES_PREFIX = "server/game/src/lualib/player/modules/"
+SKYNET_CALL_RE = re.compile(r"\bskynet\.call\b")
+PRINT_CALL_RE = re.compile(r"(?:^|[^.\w:]|\b_G\.)print\s*\(")
+DATABASE_ADDR_RE = re.compile(r"""["']\.database["']""")
+OS_TIME_RE = re.compile(r"\bos\.time\s*\(")
 
 
-def collect_headings(md_path: Path) -> set[str]:
-    slugs: set[str] = set()
+def rel_repo_str(path: Path) -> str:
+    try:
+        return path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def collect_anchors(md_path: Path) -> set[str]:
+    text = md_path.read_text(encoding="utf-8")
+    anchors = {a.lower() for a in ANCHOR_RE.findall(text)}
     in_code = False
-    for line in md_path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         if line.strip().startswith("```"):
             in_code = not in_code
             continue
         if in_code:
             continue
         match = HEADING_RE.match(line)
-        if match:
-            slugs.add(github_slug(match.group(1)))
-    return slugs
+        if not match:
+            continue
+        heading = match.group(1).strip().lower()
+        clean = re.sub(r"`([^`]*)`", r"\1", heading)
+        slug1 = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", clean)
+        slug1 = re.sub(r"\s+", "-", slug1).strip("-")
+        anchors.add(slug1)
+        slug2 = re.sub(r"[`*_~()（）【】「」、，。：:；;？！?!./\\]", "", heading)
+        anchors.add(re.sub(r"\s+", "-", slug2).strip("-"))
+    return anchors
 
 
 def strip_code_blocks(text: str) -> str:
@@ -57,36 +93,145 @@ def strip_code_blocks(text: str) -> str:
 
 def check_trailing_newline(path: Path, errors: list[str]) -> None:
     raw = path.read_bytes()
-    rel = path.relative_to(REPO_ROOT)
+    rel = rel_repo_str(path)
     if b"\r\n" in raw:
         errors.append(f"{rel}: 换行符必须为 LF")
     if not raw.endswith(b"\n") or raw.endswith(b"\n\n"):
         errors.append(f"{rel}: 文件末尾必须有且仅有一个换行符")
 
 
-def check_links(md_path: Path, errors: list[str]) -> set[Path]:
+def check_links(
+    md_path: Path,
+    anchor_cache: dict[Path, set[str]],
+    errors: list[str],
+) -> set[Path]:
     resolved_targets: set[Path] = set()
     text = strip_code_blocks(md_path.read_text(encoding="utf-8"))
-    heading_cache: dict[Path, set[str]] = {}
     for target in LINK_RE.findall(text):
         if target.startswith(("http://", "https://", "mailto:")):
             continue
         path_part, _, anchor = target.partition("#")
         dest = (md_path.parent / path_part).resolve() if path_part else md_path.resolve()
         if not dest.exists():
-            errors.append(f"{md_path.relative_to(REPO_ROOT)}: 悬空链接 ({target})")
+            errors.append(f"{rel_repo_str(md_path)}: 悬空链接 ({target})")
             continue
         resolved_targets.add(dest)
         if anchor and dest.is_file() and dest.suffix == ".md":
-            if dest not in heading_cache:
-                heading_cache[dest] = collect_headings(dest)
-            if anchor.lower() not in heading_cache[dest]:
-                anchor_pat = re.compile(rf'<a\s+id="{re.escape(anchor)}"\s*>', re.I)
-                if not anchor_pat.search(dest.read_text(encoding="utf-8")):
-                    errors.append(
-                        f"{md_path.relative_to(REPO_ROOT)}: 找不到锚点 #{anchor} (目标 {dest.relative_to(REPO_ROOT)})"
-                    )
+            if dest not in anchor_cache:
+                anchor_cache[dest] = collect_anchors(dest)
+            if anchor.lower() not in anchor_cache[dest]:
+                errors.append(
+                    f"{rel_repo_str(md_path)}: 找不到锚点 #{anchor} (目标 {rel_repo_str(dest)})"
+                )
     return resolved_targets
+
+
+def _match_long_bracket(text: str, pos: int) -> int | None:
+    """If text[pos:] begins with `[=*[` return number of `=` signs, else None."""
+    if pos >= len(text) or text[pos] != "[":
+        return None
+    j = pos + 1
+    while j < len(text) and text[j] == "=":
+        j += 1
+    if j < len(text) and text[j] == "[":
+        return j - pos - 1
+    return None
+
+
+def strip_lua_comments(text: str) -> str:
+    """Strip Lua line and block comments while preserving line count and string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif c == quote:
+                    break
+            continue
+
+        if ch == "[":
+            eq = _match_long_bracket(text, i)
+            if eq is not None:
+                close_seq = "]" + ("=" * eq) + "]"
+                end = text.find(close_seq, i + eq + 2)
+                if end == -1:
+                    out.append(text[i:])
+                    break
+                out.append(text[i : end + len(close_seq)])
+                i = end + len(close_seq)
+                continue
+
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            eq = _match_long_bracket(text, i + 2)
+            if eq is not None:
+                close_seq = "]" + ("=" * eq) + "]"
+                end = text.find(close_seq, i + 2 + eq + 2)
+                if end == -1:
+                    comment_slice = text[i:]
+                    out.append("\n" * comment_slice.count("\n"))
+                    break
+                comment_slice = text[i : end + len(close_seq)]
+                out.append("\n" * comment_slice.count("\n"))
+                i = end + len(close_seq)
+                continue
+            end = text.find("\n", i + 2)
+            if end == -1:
+                break
+            i = end
+            continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def iter_rpc_calls(code_text: str) -> list[tuple[int, str]]:
+    """Return `(lineno, args_text)` for each `(network_rpc|rpc|cluster).(send|call*)` call."""
+    calls: list[tuple[int, str]] = []
+    n = len(code_text)
+    for match in RPC_CALL_HEAD_RE.finditer(code_text):
+        lineno = code_text.count("\n", 0, match.start()) + 1
+        i = match.end()
+        depth = 1
+        while i < n and depth > 0:
+            ch = code_text[i]
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                while i < n:
+                    c = code_text[i]
+                    i += 1
+                    if c == "\\" and i < n:
+                        i += 1
+                    elif c == quote:
+                        break
+                continue
+            if ch == "[":
+                eq = _match_long_bracket(code_text, i)
+                if eq is not None:
+                    close_seq = "]" + ("=" * eq) + "]"
+                    end = code_text.find(close_seq, i + eq + 2)
+                    i = n if end == -1 else end + len(close_seq)
+                    continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        args_text = code_text[match.end() : max(match.end(), i - 1)]
+        calls.append((lineno, args_text))
+    return calls
 
 
 def check_redlines(errors: list[str]) -> int:
@@ -97,37 +242,121 @@ def check_redlines(errors: list[str]) -> int:
             continue
         for lua_file in sorted(root.rglob("*.lua")):
             scanned += 1
-            rel_repo = lua_file.relative_to(REPO_ROOT).as_posix()
-            for lineno, line in enumerate(lua_file.read_text(encoding="utf-8").splitlines(), start=1):
-                code_line = line.split("--", 1)[0]
+            rel_repo = rel_repo_str(lua_file)
+            raw_text = lua_file.read_text(encoding="utf-8")
+            raw_lines = raw_text.splitlines()
+            code_text = strip_lua_comments(raw_text)
+            code_lines = code_text.splitlines()
+
+            allow_ws = rel_repo.startswith(WEBSOCKET_ALLOWED_PREFIXES)
+            allow_gate_direct = rel_repo.startswith(GATE_DELIVER_KICK_ALLOWED_PREFIXES)
+            in_player_module = rel_repo.startswith(PLAYER_MODULES_PREFIX)
+
+            for lineno, code_line in enumerate(code_lines, start=1):
+                raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else code_line.strip()
                 if SOCKET_BIND_RE.search(code_line):
                     errors.append(
-                        f"禁止在 Skynet 服务中对管道使用 socket.bind (SB-004): {rel_repo}:{lineno}: {line.strip()}"
+                        f"禁止在 Skynet 服务中对管道使用 socket.bind (SB-004): {rel_repo}:{lineno}: {raw_line}"
                     )
                 if rel_repo not in GETENV_ALLOWED and GETENV_RE.search(code_line):
                     errors.append(
-                        f"禁止在业务源码直接调用 os.getenv / skynet.getenv: {rel_repo}:{lineno}: {line.strip()}"
+                        f"禁止在业务源码直接调用 os.getenv / skynet.getenv: {rel_repo}:{lineno}: {raw_line}"
                     )
+                if not allow_ws and WEBSOCKET_RE.search(code_line):
+                    errors.append(
+                        f"禁止在 server/gate/src/ 之外引用 http.websocket: {rel_repo}:{lineno}: {raw_line}"
+                    )
+                if not allow_gate_direct and AT_GATE_RE.search(code_line):
+                    errors.append(
+                        f"禁止绕过 agent 直接寻址 @gate 发送 deliver/kick（请改用 game.push）: {rel_repo}:{lineno}: {raw_line}"
+                    )
+
+                if in_player_module:
+                    if SKYNET_CALL_RE.search(code_line):
+                        errors.append(
+                            f"禁止在玩家模块内使用裸 skynet.call: {rel_repo}:{lineno}: {raw_line}"
+                        )
+                    if PRINT_CALL_RE.search(code_line):
+                        errors.append(
+                            f"禁止在玩家模块内调用 print()（请改用 log）: {rel_repo}:{lineno}: {raw_line}"
+                        )
+                    if DATABASE_ADDR_RE.search(code_line):
+                        errors.append(
+                            f"禁止在玩家模块内直接访问 .database（请改内存状态 + self:mark_dirty()）: {rel_repo}:{lineno}: {raw_line}"
+                        )
+                    if OS_TIME_RE.search(code_line):
+                        errors.append(
+                            f"禁止在玩家模块内直接调用 os.time()（请改用 game.clock.now()）: {rel_repo}:{lineno}: {raw_line}"
+                        )
+
+            if not allow_gate_direct:
+                for lineno, args_text in iter_rpc_calls(code_text):
+                    raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else ""
+                    if DELIVER_LIT_RE.search(args_text):
+                        errors.append(
+                            f"禁止绕过 agent 直接向网关发送 deliver（请改用 game.push）: {rel_repo}:{lineno}: {raw_line}"
+                        )
+                    elif KICK_LIT_RE.search(args_text) and GATE_TARGET_RE.search(args_text):
+                        errors.append(
+                            f"禁止绕过 agent 直接向 gate 发送 kick（请改用 game.push.kick）: {rel_repo}:{lineno}: {raw_line}"
+                        )
     return scanned
 
 
 def main() -> int:
     errors: list[str] = []
-    for doc in (README_DOC, SKILL_DOC, REPO_ROOT / "AGENTS.md", REPO_ROOT / "README.md"):
+    anchor_cache: dict[Path, set[str]] = {}
+
+    required_docs = (
+        README_DOC,
+        SKILL_DOC,
+        PROTO_README_DOC,
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "README.md",
+    )
+    for doc in required_docs:
         if not doc.is_file():
-            errors.append(f"缺少必要文档: {doc.relative_to(REPO_ROOT)}")
+            errors.append(f"缺少必要文档: {rel_repo_str(doc)}")
             continue
         check_trailing_newline(doc, errors)
 
-    doc_targets = check_links(README_DOC, errors) if README_DOC.is_file() else set()
-    for doc in (SKILL_DOC, REPO_ROOT / "AGENTS.md", REPO_ROOT / "README.md"):
+    if not DOCS_DIR.is_dir():
+        errors.append("缺少游戏公共层主题手册目录: server/game_sdk/docs/")
+    topic_docs = sorted(DOCS_DIR.glob("*.md")) if DOCS_DIR.is_dir() else []
+    if not topic_docs:
+        errors.append("游戏公共层主题手册目录为空: server/game_sdk/docs/")
+
+    readme_targets = check_links(README_DOC, anchor_cache, errors) if README_DOC.is_file() else set()
+    skill_targets = check_links(SKILL_DOC, anchor_cache, errors) if SKILL_DOC.is_file() else set()
+    if PROTO_README_DOC.is_file():
+        check_links(PROTO_README_DOC, anchor_cache, errors)
+        proto_resolved = PROTO_README_DOC.resolve()
+        if proto_resolved not in readme_targets:
+            errors.append("server/game_sdk/README.md 未导航到协议文档: proto/README.md")
+        if proto_resolved not in skill_targets:
+            errors.append(".agents/skills/game-sdk/SKILL.md 未导航到协议文档: proto/README.md")
+
+    for doc in (REPO_ROOT / "AGENTS.md", REPO_ROOT / "README.md"):
         if doc.is_file():
-            check_links(doc, errors)
+            check_links(doc, anchor_cache, errors)
+
+    topic_link_targets: set[Path] = set()
+    for topic in topic_docs:
+        check_trailing_newline(topic, errors)
+        topic_link_targets |= check_links(topic, anchor_cache, errors)
+        resolved = topic.resolve()
+        if resolved not in readme_targets:
+            errors.append(f"server/game_sdk/README.md 未导航到主题手册: {rel_repo_str(topic)}")
+        if resolved not in skill_targets:
+            errors.append(f".agents/skills/game-sdk/SKILL.md 未导航到主题手册: {rel_repo_str(topic)}")
 
     lua_files = sorted(GAME_SDK_ROOT.joinpath("src").rglob("*.lua"))
     for path in lua_files:
-        if path.resolve() not in doc_targets:
-            errors.append(f"game_sdk 文档未登记模块: {path.relative_to(GAME_SDK_ROOT)}")
+        resolved = path.resolve()
+        if resolved not in readme_targets:
+            errors.append(f"game_sdk README 未登记模块: {path.relative_to(GAME_SDK_ROOT).as_posix()}")
+        if topic_docs and resolved not in topic_link_targets:
+            errors.append(f"game_sdk docs/*.md 未登记模块: {path.relative_to(GAME_SDK_ROOT).as_posix()}")
 
     scanned = check_redlines(errors)
     if errors:
@@ -137,8 +366,10 @@ def main() -> int:
         return 1
 
     print(
-        f"game_sdk 自检通过：已覆盖 {len(lua_files)} 个游戏公共层模块，"
-        f"扫描 {scanned} 个服务端源码文件无 socket.bind 与 getenv 红线违规，全部文档链接有效。"
+        f"game_sdk 自检通过：{len(topic_docs)} 份主题手册与 proto/README.md 均已接入 README 与 Skill，"
+        f"覆盖全部 {len(lua_files)} 个游戏公共层模块，"
+        f"扫描 {scanned} 个服务端源码文件（socket.bind / getenv / http.websocket / @gate 隔离 / 玩家模块红线全部通过），"
+        f"全部文档格式与链接有效。"
     )
     return 0
 

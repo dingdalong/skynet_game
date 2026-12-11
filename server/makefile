@@ -27,14 +27,14 @@ DEV_IMAGE_DEP ?= dev-image
 .NOTPARALLEL:
 .PHONY: help base-images game-sdk-images build dev-image formatter-image \
 	export-env import-env dev-shell \
-	test test-two-node test-integration check-basic check \
+	test test-two-node test-fault test-integration check-basic check \
 	format format-changed check-format
 
 help:
 	@printf '%s\n' \
 		'  make build             构建底座、游戏公共层及 gate / game 运行镜像（业务层零联网）' \
 		'  make check-basic       格式检查、SDK 自检与全部离线单元测试' \
-		'  make test-integration  运行双节点 WS + Protobuf + MongoDB 真实集成冒烟' \
+		'  make test-integration  运行双节点 WS + Protobuf + MongoDB 功能冒烟与故障演练' \
 		'  make check             完整门禁（基础检查 + 集成冒烟，与 GitHub Actions CI 一致）' \
 		'  make export-env        导出预制环境与测试 MongoDB 离线包（供无网内网开发）' \
 		'  make import-env        在无网内网导入预制环境离线包' \
@@ -83,8 +83,12 @@ test: $(DEV_IMAGE_DEP)
 test-two-node: $(DEV_IMAGE_DEP)
 	@sh tests/integration/with_test_mongo.sh "$(DEV_IMAGE)" sh integration/two_node_smoke.sh
 
+test-fault: $(DEV_IMAGE_DEP)
+	@sh tests/integration/with_test_mongo.sh "$(DEV_IMAGE)" sh integration/fault_smoke.sh
+
 test-integration: dev-image
 	@$(MAKE) DEV_IMAGE_DEP= test-two-node
+	@$(MAKE) DEV_IMAGE_DEP= test-fault
 
 check-basic: format-changed check-format
 	@python3 "$(REPOSITORY)/server/skynet_base/.agents/skills/skynet-base/scripts/check_base_sdk.py"
@@ -93,6 +97,7 @@ check-basic: format-changed check-format
 
 check: check-basic
 	@$(MAKE) DEV_IMAGE_DEP= test-two-node
+	@$(MAKE) DEV_IMAGE_DEP= test-fault
 
 format: formatter-image
 	@$(FORMAT_RUN) lua tools/format_sources.lua --root "$(REPOSITORY)" --scope "$(SCOPE)"

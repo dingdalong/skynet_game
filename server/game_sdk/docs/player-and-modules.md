@@ -1,0 +1,175 @@
+# 玩家体系、模块生命周期与增量存盘
+
+本手册说明 `game` 节点的核心业务架构：`game.config` 配置红线、`game.auth` 鉴权、`game.id` 发号、`database.game` 数据库基类、`login` + `agent×N` 双服务分工、`player` / `module` / `registry` / `migrations` 玩家模块化体系、`<close>` 过渡态忙守卫、增量存盘、BSON 约束与逻辑时间/跨天机制。
+
+## 能力与源码入口
+
+| 场景 | 用什么 | 源码（以源码为准） |
+| --- | --- | --- |
+| 游戏配置加载、公共环境变量与生产红线校验 | `require("game.config")` | [config.lua](../src/lualib/game/config.lua) |
+| 登录票据签发与校验（`hmac` / `dev` / 自定义 `verifier`） | `require("game.auth")` | [auth.lua](../src/lualib/game/auth.lua) |
+| MongoDB 号段式全局字符串 ID 分配器 | `require("game.id")` | [id.lua](../src/lualib/game/id.lua) |
+| 逻辑时钟与非生产环境偏移（业务时间唯一入口） | `require("game.clock")` | [clock.lua](../src/lualib/game/clock.lua) |
+| 纯整数日历（逻辑跨天、周一对齐跨周、次日零点） | `require("game.calendar")` | [calendar.lua](../src/lualib/game/calendar.lua) |
+| BSON 键类型转换与安全存档结构校验 | `require("game.bson_util")` | [bson_util.lua](../src/lualib/game/bson_util.lua) |
+| MongoDB 游戏库子类（4 集合索引与 `dev` 写守卫） | `database.game` 服务 | [database/game.lua](../src/service/database/game.lua) |
+| 节点引导（协议、配表、DB、`agent×N`、`login`、`admin`） | `game` 主入口 | [game/src/main.lua](../../game/src/main.lua) |
+| 鉴权、建号、封禁/维护、网关保活与服级 GM | `login` 服务 | [login/init.lua](../../game/src/service/login/init.lua) |
+| 玩家分片承载、串行队列、回放重连与存盘调度 | `agent` 服务（`agent_1..N`） | [agent/init.lua](../../game/src/service/agent/init.lua) |
+| 玩家状态机、增量脏追踪、回放环、跨天与收件箱 | `require("player.player")` | [player.lua](../../game/src/lualib/player/player.lua) |
+| 玩家模块基类（请求/命令/GM/事件/定时器/钩子） | `require("player.module")` | [module.lua](../../game/src/lualib/player/module.lua) |
+| 启动期模块路由表构建与冲突校验 | `require("player.registry")` | [registry.lua](../../game/src/lualib/player/registry.lua) |
+| 玩家模块有序注册清单 | `require("player.modules")` | [modules.lua](../../game/src/lualib/player/modules.lua) |
+| 有序一次性玩家存档迁移表 | `require("player.migrations")` | [migrations.lua](../../game/src/lualib/player/migrations.lua) |
+| 标准示例玩家模块（覆盖全部开发范式） | `require("player.modules.demo")` | [demo.lua](../../game/src/lualib/player/modules/demo.lua) |
+
+---
+
+## 一、配置入口、鉴权、发号与数据库基类
+
+- **配置红线（`game.config`）**：
+  - 各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`；除 `etc/cfg/` 与 `game/config.lua` 外，禁止业务代码直接调用 `os.getenv` / `skynet.getenv`。
+  - 自动校验 `runtime.env`（`dev` / `staging` / `prod`）、`topology`（非空连续去重 `game_nodes` 与正整数 `agents_per_game`）、`calendar`（`tz_offset_sec` 默认 `+8h`、`reset_offset_sec` 默认 `0`）。
+  - **生产环境强阻断**：当 `runtime.env == "prod"` 时，若配置 `auth.mode == "dev"` 或 `gm.client_enabled == true`，启动阶段直接报错退出。
+- **登录鉴权（`game.auth`）**：
+  - `hmac`（默认）：格式 `account:expire:hex_sig`，基于 `AUTH_SECRET_FILE`（`auth.secret`）做过期时间与常数时间 HMAC-SHA256 校验；`Auth.sign_hmac(account, expire, secret)` 供登录服或测试签发票据。
+  - `dev`：仅限非 `prod` 开发测试，去除首尾空白后将 token 直接作为账号名（禁止冒号与换行）。
+  - `auth.verifier`：支持注入自定义函数或导出函数/`.verify` 的模块名以对接第三方账号平台。
+- **全局字符串 ID 分配（`game.id`）**：
+  - 基于 MongoDB `counters` 集合原子 `find_and_modify`（`$inc = segment_size`，默认每段 `100`，起始 ID `100001`），服务内通过按序列名分桶的 `skynet.queue` + 二次检查防并发重复拉段，返回全局唯一字符串 ID（默认序列 `"player_id"`）。
+- **MongoDB 游戏库（`database.game`）**：
+  - 继承底座 `database.base`（参见 [config-and-database.md](../../skynet_base/docs/config-and-database.md)），启动时预建全部 4 个集合及索引：
+    - `players`：唯一索引 `player_id`
+    - `accounts`：唯一索引 `account`
+    - `counters`：号段计数器（按 `_id` 主键）
+    - `pending_ops`：复合索引 `(player_id, created_at)` 与 TTL 索引 `expire_at`（`expireAfterSeconds = 0`）
+  - **`dev` 集合守卫**：在 `runtime.env == "dev"` 下，对未在 `known_collections` 登记的集合执行 `write` 或 `find_and_modify` 会立即断言失败，倒逼新集合先登记索引再上线。
+
+---
+
+## 二、`login` + `agent×N` 与玩家模块架构
+
+```mermaid
+flowchart LR
+    GATE["gate (ws_gate)"] -- "login / reconnect / ping" --> LOGIN["game .login (@login)"]
+    LOGIN -- "find_one / find_and_modify" --> DB[".database (database.game)"]
+    LOGIN -- "route.locate" --> AGENT["game .agent_1..N (@agent_1..N)"]
+    GATE -- "client / disconnect" --> AGENT
+    AGENT -- "KeyedQueue(player_id)" --> PLAYER["Player + PlayerModules"]
+    AGENT -- "deliver / kick (outbox 微批)" --> GATE
+    PLAYER -- "insert / update_fields / inbox" --> DB
+```
+
+- **`login` 单例服务（`.login` / `@login`）**：
+  - 负责登录入口保护：全局登录令牌桶（`login_rate_capacity = 200`、`login_rate_per_sec = 100`）、全服在线上限检查（`max_online = 10000`）、`game.auth.verify`、`min_client_version` 语义版本校验。
+  - 首次登录通过 `game.id` 申请 `player_id` 并以 `$setOnInsert` + `upsert = true` 幂等写入 `accounts`，避免同账号并发首次登录产生双档。
+  - 执行封禁（`ban_until > clock.now()`）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
+  - 同时承载 `gate` 心跳超时巡检（`gate_timeout_sec = 25`）与 11 条服级 GM 命令。
+- **`agent×N` 分片服务（`.agent_1..N` / `@agent_1..N`）**：
+  - 由 `game/src/main.lua` 按 `topology.agents_per_game`（默认 `2`）通过 `instance:launch_indexed("agent", N)` 启动并注册集群名 `agent_<index>`。
+  - 每个 `agent` 持有一份 `helper.keyed_queue`（按 `player_id` 分键串行）：**所有修改玩家状态的入口**（`login`、`reconnect`、`client`、`disconnect`、`push`/`push_many`/`broadcast`、`kick`/`kick_all`、`player_cmd`、`player_gm`、`wake_inbox`、`gate_lost`、玩家定时器、宽限期超时、关服落盘）一律在对应 `player_id` 的串行队列内执行；`client` 在入队前零让出，严格保证单玩家消息 FIFO。
+- **玩家模块化结构**：
+  - `player/module.lua`（`game.PlayerModule`）：模块基类，声明静态元数据 `name`、`requests`、`commands`、`gm`，提供 `mark_dirty()`、`send()`、`emit()`/`on_event()`/`off_event()`、`timer_after()`/`timer_every()`/`cancel_timer()` 与生命周期钩子。
+  - `player/modules.lua`：有序模块注册数组；决定创角、加载、钩子调用、跨天、收件箱消费的确定性顺序。
+  - `player/registry.lua`（`Registry.build`）：在 `agent:init()` 期间校验模块名合法（不含 `.` 和 `$`）、无重名、`requests` 不得覆盖系统请求（`PingReq`/`LoginReq`/`ReconnectReq`/`GmReq`）、请求消息有效且配对 `*Res`、全部声明的方法确实存在、无重复请求或玩家 GM 命令，启动即暴露配置错误。
+  - `player/migrations.lua`：有序一次性存档迁移列表；每次 `login` 成功后按序检查 `player.applied_migrations[id]`，仅单条迁移成功时落标并标脏元信息，若某条失败立即中止后续依赖迁移且不落标，便于修复代码后下次登录自动重试。
+
+---
+
+## 三、`<close>` 过渡态忙守卫哲学
+
+并发登录、重连与宽限期卸载涉及异步 MongoDB IO（存在协程让出）。本框架刻意采用**「`<close>` 过渡态忙守卫 + 快速失败 `ErrorCode.BUSY (1001)` 可重试」**设计，而非把慢速过渡调用无限制排进长队列：
+
+- **`login` 账号级守卫**：`in_flight_accounts[account]` 在进入建号/查库前加锁并绑定 Lua 5.5 `<close>` 守卫；并发到达的同账号 `LoginReq` 立即收到 `ErrorCode.BUSY (1001)`。
+- **`agent` 玩家级守卫**：`busy[pid]` 标记 `"logging_in"` / `"reconnecting"` / `"unloading"` 三种过渡态，在 `keyed_queue` 内加锁并绑定 `BUSY_GUARD_MT` `<close>` 守卫；在进入队列前与入队后均做检查，冲突时立即返回 `ErrorCode.BUSY`（或由宽限期超时安全让步）。
+- **核心收益**：
+  - 任何异常或提前 `return` 都由 Lua 5.5 `<close>` 确定性清理状态，绝不泄漏“永久卡死”的忙标记。
+  - 客户端收到 `BUSY` 后短暂退避即可重试，避免同账号连点/弱网重传在 DB 抖动期拖垮协程队列。
+
+---
+
+## 四、增量存盘、防丢失机制与开发环境自检
+
+`Player` 采用**单调修订号（`dirty_rev` / `saved_rev`）+ 单飞异步增量 `$set`**模型，严禁玩家模块直接访问 `.database`：
+
+1. **标脏**：模块修改自身状态后调用 `self:mark_dirty()`（递增 `module_dirty_rev[name]`），玩家元信息变更调 `player:mark_meta_dirty()`（递增 `meta_dirty_rev`）。
+2. **周期存盘不阻塞业务**：
+   - 每个玩家登录成功后按 `save_interval_sec + random(0, save_jitter_sec)`（默认 `300s + [0, 30]s`）调度周期存盘，分散写入尖峰。
+   - 触发时先在 `keyed_queue` 内同步执行 `begin_async_save()`：若已有在途存盘（`saving == true`）或无脏数据则直接跳过；否则零让出地对所有 `dirty_rev > saved_rev` 的模块调用 `dump()`、经 `bson_util.assert_bson_safe` 校验并深拷贝成不可变 `SaveSnapshot`，置 `saving = true`。
+   - **退出 `keyed_queue` 后**再执行 `commit_save_snapshot(snapshot)` 写 MongoDB，存盘网络 IO 不阻塞该玩家后续客户端请求。
+3. **写库安全语义**：
+   - 仅更新本次采集到的脏字段（`"modules." .. name` 与元信息字段），且强制 `update_fields(..., { upsert = false })`——**禁止存盘路径意外创建残缺空文档**。
+   - 仅当数据库返回 `base_error.succ` 且 `matched == 1` 时，才将 `saved_rev` 推进至快照采集时的修订号（期间新发生的写入使 `dirty_rev > snapshot_rev`，自动保留待下次存盘），并在落库成功后执行 `inbox.ack(snapshot.ack_ids)`。
+   - 若存盘失败，`saved_rev` 保持不变，脏标记完整保留等待下次重试；通过 `SAVE_GUARD_MT` `<close>` 守卫释放 `saving` 并唤醒 `flush_save()` 等待者。
+4. **Fail-Closed 加载与宽限期保底**：
+   - 已有存档加载时，任一模块 `load()` 抛错，`Player:load()` 立即返回 `false` 拒绝登录，**绝不把残缺对象登记进内存，更不会在后续存盘中覆盖线上好档**。
+   - 宽限期到期执行 `on_logout` + `flush_save()`；若 `flush_save()` 失败，**绝不驱逐内存玩家**，保持 `player.logged_out = true`（确保 `on_logout` 只触发一次且阻断宽限期重连/推送）并在 `min(grace_period_sec, 5)s` 后定时重试落盘；若玩家此时发起完整 `LoginReq` 则恢复正常在线。
+   - 优雅停机（`Agent:close()`）向在线玩家发 `KICK_SERVER_SHUTDOWN`，然后以 `shutdown_save_concurrency = 16` 并发、单玩家最多 `shutdown_save_retries = 3` 次重试完成全部在途与脏数据落盘。
+5. **漏标脏开发环境自检（`game.save_data_check`）**：
+   - 开启 `game.save_data_check = true`（环境变量 `GAME_SAVE_DATA_CHECK=1`）后，系统会记录每个模块最近一次落盘快照；卸载前 `check_unsaved_mutations()` 深度比对当前 `dump()` 与上次落盘快照，若数据已变但未标脏则输出告警日志，帮助开发期第一时间定位漏调 `self:mark_dirty()`。
+
+---
+
+## 五、BSON 安全规则（`game.bson_util`）
+
+Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map 或混合键表。`Player` 在首次创角和每次增量存盘前都会强制执行 `bson_util.assert_bson_safe(dumped)`，拒绝以下非法结构：
+
+- 整数键映射（如 `{ [1001] = item }`）或稀疏数组（存在 `nil` 空洞，如 `[1] = "a", [3] = "c"`）
+- 同时包含字符串键与整数键的混合表
+- 非正整数键（`0`、负数、浮点）或非 string/number 类型键
+- 包含 NUL 字节（`\0`）的字符串键
+- 嵌套深度超过 `64` 层或包含循环引用
+- 包含 `function`、`thread`、`userdata` 等非 BSON 基础值类型
+
+**标准做法**：当业务内存用整数 ID 作 key（如背包格子或物品表 `items[item_id]`）时，在 `dump()` 中通过 `bson_util.to_string_keys(self.items)` 转为字符串键表，在 `load(data)` 中通过 `bson_util.to_int_keys(data.items)` 还原整数键（两者均自带键冲突与非法键校验）。
+
+---
+
+## 六、内存常驻生命周期 vs 网络会话钩子
+
+请严格区分**内存对象存活周期**与**单次连接会话周期**：一次内存常驻期间（登录 → 断线进入宽限期 → 重连恢复 → 再次断线 → 宽限期到期卸载）可能经历多次会话钩子，但仅执行一次 `load` 与一次 `on_logout`：
+
+| 钩子 | 所属阶段 | 触发时机与前置条件 | 典型用途 |
+| --- | --- | --- | --- |
+| `on_create()` | 内存常驻 | 玩家首次创角，写入初始 MongoDB 文档前 | 初始化新手道具、默认配置 |
+| `load(data)` | 内存常驻 | 从数据库加载玩家入内存；新模块上线旧档 `data` 可能为 `nil`，须容忍缺省 | 反序列化模块内存状态（fail-closed） |
+| `dump()` | 内存常驻 | 创角与增量存盘时调用；无持久化状态可返回 `nil` | 返回可安全写 BSON 的纯表快照 |
+| `on_login()` | 连接会话 | 每次完整 `LoginReq` 成功后；严格晚于 `LoginRes(sid=0)`、`check_rollover()`、`drain_inbox()` | 下发登录全量同步推送（`sid = 1..N`） |
+| `on_reconnect()` | 连接会话 | 每次 `ReconnectReq` 成功后；严格晚于 `ReconnectRes(sid=0)`、回放环补帧、`check_rollover()`、`drain_inbox()` | 仅做必要的重连后增量提示（勿重复发全量） |
+| `on_disconnect()` | 连接会话 | 连接断开或 `gate_lost` 进入宽限期时 | 暂停强实时交互状态（保留玩家内存） |
+| `on_logout()` | 内存常驻 | 宽限期到期或关服卸载、最终 `flush_save()` 之前（保证只触发一次） | 结算离线态、清理外部房间/组队登记 |
+| `on_new_day(prev, cur)` | 逻辑跨天 | 逻辑日推进时按模块顺序触发一次 | 重置每日计数与每日任务 |
+| `on_new_week(prev, cur)` | 逻辑跨周 | 逻辑周推进（周一对齐）时触发一次 | 重置每周限购/周常进度 |
+| `on_inbox(op)` | 延迟投递 | 登录/重连排空或在线 `wake_inbox` 唤醒时；认领须返回 `true` | 消费发奖、邮件等可靠离线操作 |
+
+- **玩家内定时器与事件**：
+  - 模块通过 `self:timer_after(delay, "method_name", ...)` / `self:timer_every(interval, "method_name", ...)` 注册的定时器统一托管在 `agent.timer` 上；回调触发时自动进入该玩家 `keyed_queue` 并校验对象身份（防卸载重登 ABA），玩家卸载时 `Player:destroy()` 自动取消全部定时器。
+  - 模块间解耦使用 `self:on_event(event, "method_name")` 与 `self:emit(event, ...)`，存方法名以兼容热更新，卸载时自动清空。
+
+---
+
+## 七、逻辑时钟与日历跨天（`game.clock` / `game.calendar`）
+
+- **`game.clock`**：
+  - 业务代码获取当前时间一律调用 `clock.now()`（整数秒）或 `clock.now_ms()`（整数毫秒），**玩家模块严禁调用 `os.time()`**。
+  - 非 `prod` 环境支持通过 `clock.set_offset(sec)`（或服级 GM `clock_offset`）推进/回拨逻辑时间测试跨天与跨周；生产环境与未知环境强断言拒绝修改偏移。
+- **`game.calendar`**：
+  - 基于 `config.calendar`（默认 `tz_offset_sec = 8 * 3600`、`reset_offset_sec = 0`，如设为 `5 * 3600` 即每日凌晨 05:00 跨天）执行纯整数地板除，零浮点误差与系统时区依赖：
+    - `calendar.day_index(ts, cfg)`：逻辑日序号
+    - `calendar.week_index(ts, cfg)`：以周一为起点对齐的逻辑周序号
+    - `calendar.next_day_start(ts, cfg)`：下一次逻辑跨日的 Unix 秒时间戳
+- **跨天触发时机（`Player:check_rollover()`）**：
+  - 在 `login`、`reconnect`、每次客户端请求分发前、`player_cmd`、`player_gm` 与 GM `clock_offset` 触发时以 O(1) 检查。
+  - 跨天时先更新 `last_day_index` 并 `mark_meta_dirty()`，按模块序执行 `on_new_day`、触发局部事件 `"new_day"`，若玩家在线则下发 `NewDayPush { server_time, day_index }`；跨周时同步更新 `last_week_index`、调用 `on_new_week` 并触发 `"new_week"`。
+
+---
+
+## 八、标准参考模板：`demo.lua`
+
+[server/game/src/lualib/player/modules/demo.lua](../../game/src/lualib/player/modules/demo.lua) 是新增玩家模块的权威范本，单文件演示了全部规范：
+
+- 继承 `player.module`，`ctor` 中显式声明全部状态字段并补齐 Sumneko `---@class` / `---@field`。
+- `requests` / `commands` / `gm` 静态路由表声明，与方法名分离以支持热更新。
+- `on_echo` 演示入参校验返回业务错误码（`nil, game_error.DEMO_INVALID_TEXT, msg`）、即时读取 `datatable.get("demo")`（不缓存）及修改状态后调用 `self:mark_dirty()`。
+- `on_notice` + `on_deliver_notice` 演示跨玩家非阻塞 `player_call.send` 与接收侧 `self:send("NoticePush", ...)`。
+- `gm_set_count` 演示玩家级 GM 强参数校验与脏标记；`on_new_day` 演示每日计数清零；`on_inbox` 演示消费 `demo_grant` / `demo_notice` 并返回 `true`。

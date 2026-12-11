@@ -1095,4 +1095,177 @@ describe("agent service", function()
         assert.is_not_nil(kick_ev)
         assert.are.equal("KICK_ADMIN", kick_ev.args[4])
     end)
+
+    it("login/reconnect/grace_timeout 异常时 <close> 忙锁自动释放，绝不永久卡死 BUSY", function()
+        local should_throw_find = true
+        local env = setup_agent({
+            grace_period_sec = 10,
+            db_find_hook = function()
+                if should_throw_find then
+                    coroutine.yield("paused_find")
+                    error("simulated db find crash")
+                end
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. Agent:login 途中抛异常 -> <close> 自动清理 busy[pid]
+        local req = {
+            player_id = "100051",
+            account = "crash_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        }
+        local co = coroutine.create(function()
+            return pcall(env.service.login, env.service, {}, req)
+        end)
+        local ok_step1, tag = coroutine.resume(co)
+        assert.is_true(ok_step1)
+        assert.are.equal("paused_find", tag)
+        assert.are.equal("logging_in", env.service.busy["100051"])
+        assert.are.equal(game_error.BUSY, env.service:login({}, req).code)
+
+        local ok_step2, ok_login = coroutine.resume(co)
+        assert.is_true(ok_step2)
+        assert.is_false(ok_login)
+        assert.is_nil(env.service.busy["100051"])
+
+        -- 恢复后登录成功
+        should_throw_find = false
+        assert.is_true(env.service:login({}, req).ok)
+        local p = env.service.players["100051"]
+        assert.is_not_nil(p)
+
+        -- 2. Agent:reconnect 途中抛异常 -> <close> 自动清理 busy[pid]
+        local orig_can_replay = p.can_replay
+        p.can_replay = function()
+            error("simulated reconnect crash")
+        end
+        local ok_rec = pcall(env.service.reconnect, env.service, {}, {
+            player_id = "100051",
+            resume_token = p.resume_token,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 2,
+        })
+        assert.is_false(ok_rec)
+        assert.is_nil(env.service.busy["100051"])
+        p.can_replay = orig_can_replay
+
+        -- 正常重连仍可成功
+        assert.is_true(env.service:reconnect({}, {
+            player_id = "100051",
+            resume_token = p.resume_token,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 3,
+        }).ok)
+
+        -- 3. Agent:_on_grace_timeout 途中抛异常 -> <close> 自动清理 busy[pid]
+        env.service:disconnect({}, "100051", "gate", "gate", "boot-1", 2)
+        local orig_flush = p.flush_save
+        p.flush_save = function()
+            error("simulated grace flush crash")
+        end
+        local ok_grace = pcall(env.service.timer.advance, env.service.timer, 10)
+        assert.is_false(ok_grace)
+        assert.is_nil(env.service.busy["100051"])
+        assert.is_true(p.logged_out)
+        assert.are.equal(p, env.service.players["100051"])
+        p.flush_save = orig_flush
+    end)
+
+    it("宽限期存盘失败滞留内存(logged_out=true)期间拒绝重连/推送/命令，全新登录可无损恢复脏数据", function()
+        local env = setup_agent({ grace_period_sec = 5 })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        assert.is_true(env.service:login({}, {
+            player_id = "100060",
+            account = "retained_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        }).ok)
+        local p = env.service.players["100060"]
+        local tok = p.resume_token
+        p.modules.demo.echo_count = 55
+        p.modules.demo:mark_dirty()
+
+        env.service:disconnect({}, "100060", "gate", "gate", "boot-1", 1)
+        env.fail_save_pids["100060"] = true
+        env.service.timer:advance(5)
+
+        -- 存盘失败后玩家滞留内存、logged_out=true、dirty_rev > saved_rev
+        assert.are.equal(p, env.service.players["100060"])
+        assert.is_true(p.logged_out)
+        assert.are.equal("grace", p.state)
+        assert.is_true(p.module_dirty_rev.demo > p.module_saved_rev.demo)
+
+        -- logged_out 期间必须拒绝 ReconnectReq、player_cmd 并静默忽略 push
+        local rec_res = env.service:reconnect({}, {
+            player_id = "100060",
+            resume_token = tok,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 2,
+        })
+        assert.is_false(rec_res.ok)
+        assert.are.equal(game_error.SESSION_EXPIRED, rec_res.code)
+
+        local cmd_res = env.service:player_cmd({}, "100060", "demo", "deliver_notice", {
+            from = "100002",
+            message = "should-not-deliver",
+        })
+        assert.is_false(cmd_res.ok)
+        assert.are.equal(game_error.NOT_ONLINE, cmd_res.code)
+
+        local head_before = p.head_sid
+        env.service:push(
+            {},
+            "100060",
+            protocol.id_of("NoticePush"),
+            protocol.encode_payload("NoticePush", { from_player_id = "sys", message = "ignored" })
+        )
+        assert.are.equal(head_before, p.head_sid)
+
+        -- 全新登录必须清除 logged_out、复用内存实例且保留未落盘的 echo_count=55
+        assert.is_true(env.service:login({}, {
+            player_id = "100060",
+            account = "retained_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 3,
+            seq = 3,
+        }).ok)
+        assert.is_false(p.logged_out)
+        assert.are.equal("online", p.state)
+        assert.are.equal(55, p.modules.demo.echo_count)
+        assert.is_true(p.module_dirty_rev.demo > p.module_saved_rev.demo)
+
+        -- DB 恢复后落盘写入 55
+        env.fail_save_pids["100060"] = nil
+        assert.is_true(p:flush_save())
+        assert.are.equal(55, env.db_players["100060"].modules.demo.echo_count)
+    end)
 end)

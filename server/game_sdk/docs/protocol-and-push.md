@@ -1,0 +1,116 @@
+# 协议编解码、路由推送与网关接入
+
+本手册说明 `game_sdk` 的协议与路由推送能力（`game.protocol`、`game.error`、`game.route`、`game.push`、`game.player_call`），以及 `gate` 节点（`ws_gate` + `gate.session`）的连接管理、限流防护与跨节点保活机制。客户端视角的二进制线协议契约详见 [proto/README.md](../../../proto/README.md)。
+
+## 能力与源码入口
+
+| 场景 | 用什么 | 源码（以源码为准） |
+| --- | --- | --- |
+| 16B 固定二进制帧头与 Protobuf 单次编解码 | `require("game.protocol")` | [protocol.lua](../src/lualib/game/protocol.lua) |
+| Protobuf `ErrorCode` 枚举同步与致命踢出判定 | `require("game.error")` | [error.lua](../src/lualib/game/error.lua) |
+| 玩家虚拟槽位确定性路由与拓扑哈希 | `require("game.route")` | [route.lua](../src/lualib/game/route.lua) |
+| 单推、分组批推、全服广播与踢下线 | `require("game.push")` | [push.lua](../src/lualib/game/push.lua) |
+| 跨玩家同步/异步模块调用与同玩家自调用死锁守卫 | `require("game.player_call")` | [player_call.lua](../src/lualib/game/player_call.lua) |
+| 网关单连接会话状态机与单调 `session_id` | `require("gate.session")` | [session.lua](../../gate/src/lualib/gate/session.lua) |
+| WebSocket 接入、限流、真实 IP 与 `gate ↔ game` 探活 | `ws_gate` 服务 | [ws_gate/init.lua](../../gate/src/service/ws_gate/init.lua) |
+
+---
+
+## 一、16B 固定帧头、`game.protocol` 与 `game.error`
+
+- **启动加载顺序**：节点 `main.lua` 先调用 `helper.protobuf.load(config.protocol.schema_dir)` 加载 `proto/schema.proto`；随后每个使用协议的服务在 `init()` 中按序调用：
+  1. `helper.protobuf.attach()`（接入 `main` 持有的只读全局 schema）
+  2. `game.protocol.attach()`（扫描全部顶层 `.game.<MessageName>`，建立双向名称/ID 索引、校验 `*Req` 必配 `*Res`、断言 FNV-1a 哈希非 `0` 且无冲突）
+  3. `game.error.attach()`（扫描 `.game.ErrorCode`，动态缓存 `by_name`/`by_code`/`fatal_kicks`，断言 `OK == 0`）
+- **帧头格式（`>I4I4I4i4`）**：`id`（uint32）、`seq`（uint32）、`sid`（uint32）、`code`（int32），共 16 字节。
+  - `code == 0`：尾部为裸 Protobuf 字节；`code ~= 0`：尾部为裸 UTF-8 调试错误文本。
+  - 便捷编码接口：`encode_frame`、`encode_request`、`encode_response`、`encode_push`、`encode_error`。
+  - 解码接口 `decode_frame(bytes)` 面向不可信网络输入，遇非字符串或短于 16 字节时安全返回 `nil, err` 而不抛错。
+- **错误码读取（`game.error`）**：
+  - 通过元表 `__index` 访问全大写常量（如 `game_error.SESSION_EXPIRED`、`game_error.DEMO_INVALID_TEXT`），通过 `game_error.name(code)` 反查枚举名（未知码统一返回 `"UNKNOWN"`，便于 Prometheus 有限基数打标）。
+  - `game_error.is_fatal_kick(reason)` 判定是否属于致命踢出（`KICK_DUPLICATE_LOGIN`、`KICK_BANNED`、`KICK_ADMIN`、`KICK_PROTOCOL_ERROR`）。
+
+---
+
+## 二、虚拟槽位确定性路由（`game.route`）
+
+玩家无需全局中心路由表即可由任意服务确定性定位其唯一归属的 `(game_node, agent_service, agent_index)`：
+
+```lua
+local game_node, agent_service, agent_idx = route.locate(player_id, topology)
+```
+
+- **槽位映射公式**：
+  - 总槽位数 `total_slots = #topology.game_nodes * topology.agents_per_game`
+  - `slot = hash.fnv1a32(player_id) % total_slots`
+  - `node_idx = slot // topology.agents_per_game + 1`
+  - `agent_idx = slot % topology.agents_per_game + 1`
+  - 返回 `topology.game_nodes[node_idx]`、`"agent_" .. agent_idx`、`agent_idx`。
+- **拓扑一致性校验（`topology_hash`）**：
+  - `route.topology_hash(topology)` 对 `table.concat(topology.game_nodes, ",") .. "|" .. tostring(topology.agents_per_game)` 计算 FNV-1a 32 位哈希并格式化为 8 位小写十六进制字符串（`%08x`）。
+  - `ws_gate` 每次向各 `game` 节点的 `@login` 发送 `ping` 心跳时附带本地 `topology_hash`，`login` 比对不一致时返回 `topology_match = false`，`ws_gate` 立即打印告警日志，尽早暴露双边拓扑漂移。
+
+---
+
+## 三、推送通道与下行微批（`game.push`）
+
+任何业务服务（如 `login`、未来玩法/排行榜/活动服务）向玩家发推送或踢人时，统一经 `game.push` 路由到玩家所属 `agent`，**严禁**绕过 `agent` 直接向 `@gate` 发帧：
+
+- **`push.to_player(player_id, msg_name, body, opts?)`**：校验 `protocol.is_push(msg_name)`，编码一次 Protobuf `payload`，路由到目标 `.agent_N`（本节点）或 `{ node, service = "@agent_N" }`（跨节点），异步 `rpc.send(..., "push", player_id, msg_id, payload)`。
+- **`push.to_players(player_ids, msg_name, body, opts?)`**：仅编码一次 `payload`，自动对 `player_ids` 去重并按目标 `(game_node, agent_idx)` 分组，对每个目标发送一次 `push_many`。
+- **`push.broadcast(msg_name, body, opts?)`**：仅编码一次 `payload`，扇出到拓扑中所有 `game_nodes` 的全部 `agent_1..N`（命令 `broadcast`）。
+- **`push.kick(player_id, reason, fatal?, message?, opts?)`**：当 `fatal` 为 `nil` 时自动按 `game_error.is_fatal_kick(reason)` 推导，再路由发送 `kick` 至目标 `agent`。
+- **与 `agent` 微批协同**：
+  - `agent` 收到推送后在玩家串行队列内调用 `player:send_raw_push`，统一分配单调 `sid` 并写入断线重连回放环（在线或宽限期玩家均可接收并入环）。
+  - 下行帧进入按 `(gate_node, gate_service, gate_boot)` 分桶的 `outbox` 微批缓冲区：累计达 `OUTBOX_FLUSH_BYTES = 32768` 立即发送，否则在当前事件循环通过单次 `skynet.fork` 合并打包为一条 `@gate:deliver` 集群消息。
+  - `agent:send_kick` 在发出 `@gate:kick` 前先冲刷同一网关桶的 `outbox`，保证前置响应/推送不会被踢人帧超车。
+- **架构红线**：直接向 `@gate` 发送 `deliver` / `kick` 仅允许存在于 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/`；其余代码必须调用 `game.push` 或玩家模块自身的 `self:send()`。
+
+---
+
+## 四、跨玩家模块调用与自调用死锁守卫（`game.player_call`）
+
+当一个服务或玩家模块需要触发另一位在线玩家的模块逻辑时，目标模块在 `commands = { cmd_name = "method_name" }` 注册命令，调用方通过 `game.player_call` 路由到对应 `agent` 的 `player_cmd`：
+
+- **`player_call.send(player_id, module_name, cmd_name, args?, opts?)`**：非阻塞异步发送，可在任意玩家处理器内安全调用（包括发给自己），返回 `base_error`。**玩家互发消息（如 `demo.lua` 的 `on_notice`）优先使用 `send`，天然杜绝双向互调死锁。**
+- **`player_call.call(player_id, module_name, cmd_name, args?, opts?)`**：同步等待返回 `(ok_code, result_or_err)`（支持 `opts.timeout_ticks`；RPC 超时转译为 `ErrorCode.SERVER_BUSY`，目标离线返回 `ErrorCode.NOT_ONLINE`）。
+- **同玩家同步自调用死锁守卫**：
+  - `agent` 在进入玩家串行队列处理请求、定时器、`player_cmd`、`player_gm` 与登录/重连钩子时，通过 `<close>` 守卫登记 `player_call.set_current_player(pid)`（存储在弱键表 `active_players[coroutine.running()]` 中）。
+  - 若玩家协程内对**自身**发起同步 `player_call.call(pid, ...)`，因当前协程正持有该 `pid` 的 `keyed_queue` 锁，等待必定死锁；`player_call.call` 会立即 `error()` 阻断。
+  - 若需要跨玩家且离线也必须送达的可靠操作（如发奖、邮件、结算），改用 [game.inbox](datatable-and-inbox.md#inbox)。
+
+---
+
+## 五、`ws_gate` 会话生命周期、安全防护与 `gate_boot` 隔离
+
+`server/gate` 是唯一允许引用 `http.websocket` 的业务节点，核心逻辑由 [session.lua](../../gate/src/lualib/gate/session.lua) 与 [ws_gate/init.lua](../../gate/src/service/ws_gate/init.lua) 承担：
+
+### 5.1 会话状态机与单调 `session_id`
+
+- 每个连接建连时分配进程内单调递增的 `session_id`（`Session._state.next_session_id` 热修保活），**绝不直接拿操作系统会复用的 `fd` 当会话标识**，彻底消除 fd ABA 串流风险。
+- 状态转换：`connected` → `authing`（`begin_auth`）→ `online`（`bind_online`）→ `closed`（幂等 `mark_closed`）；认证失败回退到 `connected`（`cancel_auth` 保留原 `connected_at`，防止反复登录失败绕过 `login_timeout_sec`）。
+- **`can_deliver()` 覆盖 `authing | online`**：`agent` 在返回 `login`/`reconnect` RPC 结果之前就会异步发回 `LoginRes`/`ReconnectRes`，此时网关会话仍在 `authing` 态；允许 `authing` 接收下行帧可彻底消除首包竞态丢包。
+- **鉴权中段断连补偿**：当 `login`/`reconnect` RPC 返回成功，但网关发现连接在途已关闭或正在关服时，立即向目标 `agent` 发送补偿 `disconnect`，防止玩家在线态泄漏。
+
+### 5.2 FIFO 保序、限流与慢消费者保护
+
+- **严格 FIFO**：`_on_message` 直接在单连接 WebSocket 读协程中按序执行，**严禁**逐帧 `skynet.fork` 破坏客户端上行保序。
+- **全量防护配置**（默认见 [gate/etc/cfg/common.lua](../../gate/etc/cfg/common.lua)，环境变量覆盖见 [gate/etc/cfg/schema.lua](../../gate/etc/cfg/schema.lua)）：
+  - `max_connections = 4096`（含 `active_count + pending_count`，超限对未 `socket.start` 的连接调用 `socket.close_fd` 零泄漏拒绝）
+  - `max_frame_bytes = 65536`（Skynet 上限 256 KiB）
+  - `rate_capacity = 30`、`rate_per_sec = 15`（单连接 `TokenBucket`，覆盖含 `PingReq` 在内的全部请求）
+  - `max_violations = 5`（非二进制帧、超长帧、短帧、`seq <= 0`、`code ~= 0`、未知请求、非法 `PingReq`/`LoginReq`/`ReconnectReq` 均累加，达阈值触发 `KICK_PROTOCOL_ERROR` 致命踢出）
+  - `login_timeout_sec = 10`、`idle_timeout_sec = 60`（1 秒定时扫描清理，触发 `KICK_IDLE_TIMEOUT` 可重连踢出）
+  - **慢消费者保护**：收到 Skynet `websocket` 的 `warning` 写缓冲积压回调时，立即调用 `socket.shutdown(fd)` 并按 `KICK_SLOW_CONSUMER` 清理断开，且所有异步断连均附带 1 秒 `socket.shutdown` 超时兜底，避免半开连接永久阻塞 `socket.close`（参见底座 [SB-002](../../skynet_base/LESSONS.md#sb-002)）。
+- **真实客户端 IP 解析**：`gate.ws.trust_proxy` 默认 `false`（直接取对端 TCP 地址，防止客户端伪造头）；仅当位于受控反向代理后显式开启 `trust_proxy = true` 时，才按 `X-Real-IP` → `X-Forwarded-For` 首段提取客户端 IP。
+
+### 5.3 `gate_boot` 隔离与 `gate ↔ game` 双向保活
+
+- `ws_gate` 启动时用 CSPRNG 生成进程唯一 `boot_id`（`crypto.random_hex(16)`），`login` 同样生成 `game_boot`。
+- `ws_gate` 发给 `game` 的所有消息（`login`、`reconnect`、`client`、`disconnect`、`ping`）均携带 `(gate_node, gate_service, gate_boot, session_id)`；`agent` 回传的 `deliver`/`kick` 必须携带对应 `gate_boot`。
+- **重启隔离**：若 `gate` 崩溃重启，`session_id` 从 `1` 重新计数，但新实例拥有全新 `boot_id`：
+  - 旧 `agent` 在途延迟发往旧 `gate_boot` 的 `deliver`/`kick` 会被新 `ws_gate` 因 `gate_boot ~= self.boot_id` 直接静默丢弃，**绝不会串流到新玩家连接**。
+  - `ws_gate` 按 `ping_interval_sec = 5` 向各 `game` 节点的 `@login` 探活：
+    - `login` 发现同一网关的 `gate_boot` 变化或超过 `game.gate_timeout_sec`（默认 `25s`）无心跳时，执行 `nodes.reconnect` + `network_rpc.invalidate`，并向本节点全部 `agent` 发送 `gate_lost(gate_node, gate_service, old_boot)`，将受影响玩家平滑转入宽限期并清空旧 `outbox`。
+    - `ws_gate` 发现某 `game` 节点的 `game_boot` 变化或连续探活失败达 `fail_threshold = 3` 时，将该节点标记不健康、触发 `nodes.reconnect` 重连，并向绑定该节点的在线连接发送 `KickPush(KICK_SERVER_RESTARTED, fatal=false)` 通知客户端重连恢复。
+- **优雅停机**：`Gate:close()` 停止监听与定时器、释放 pending fd，向全部活跃连接发送 `KickPush(KICK_GATE_SHUTDOWN, fatal=false)` 并通知 `agent` 进入宽限期。

@@ -2,6 +2,16 @@
 
 `server/game_sdk` 叠加在跨项目通用底座 [server/skynet_base](../skynet_base/README.md) 之上，承载本游戏服多个节点共用的路径配置、配置校验入口、Protobuf 协议路由与错误码、路由/推送/玩家调用、鉴权与签名、配表热载、延迟投递箱、MongoDB 游戏库及管理 HTTP 服务。
 
+## 专题手册导航
+
+| 主题 | 涵盖内容 | 手册 |
+| --- | --- | --- |
+| 客户端协议契约 | 16B 固定帧头、FNV-1a ID、`ErrorCode` 真源、重连与上行幂等、Skynet WS 子协议约束 | [proto/README.md](../../proto/README.md) |
+| 协议、路由推送与网关接入 | `game.protocol` / `game.error` / `game.route` / `game.push` / `game.player_call` 与 `ws_gate` | [protocol-and-push.md](docs/protocol-and-push.md) |
+| 玩家体系、模块与增量存盘 | `game.config` / `auth` / `id` / `clock` / `calendar` / `bson_util`、`database.game`、`login` + `agent×N`、`player` 模块与 `<close>` 忙守卫 | [player-and-modules.md](docs/player-and-modules.md) |
+| GM、管理 HTTP、审计与指标 | `admin` HTTP、`game.signed_request`、11 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](docs/gm-admin-and-metrics.md) |
+| 配表热载与离线收件箱 | `game.datatable`（`sharetable` + `multicast` + `datacheck`）与 `game.inbox`（`pending_ops` 幂等与存盘后 `ack`） | [datatable-and-inbox.md](docs/datatable-and-inbox.md) |
+
 ## 能力与源码入口
 
 | 场景 | 用什么 | 源码 |
