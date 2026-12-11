@@ -3,7 +3,9 @@ set -eu
 
 tests_dir=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
 server_dir=$(CDPATH= cd -P "$tests_dir/.." && pwd)
+repo_dir=$(CDPATH= cd -P "$server_dir/.." && pwd)
 temp_dir=$(mktemp -d)
+data_dir="$temp_dir/data"
 game_pid=
 gate_pid=
 game_log_1="$temp_dir/game-1.log"
@@ -14,8 +16,8 @@ password_file="$temp_dir/mongo.password"
 auth_secret_file="$temp_dir/auth.secret"
 admin_secret_file="$temp_dir/admin.secret"
 state_file="$temp_dir/smoke-state.json"
-auth_secret="stage2-smoke-hmac-secret-0123456789abcdef"
-admin_secret="stage2-smoke-admin-secret-0123456789abcdef"
+auth_secret="stage3-smoke-hmac-secret-0123456789abcdef"
+admin_secret="stage3-smoke-admin-secret-0123456789abcdef"
 
 cleanup() {
     result=$?
@@ -61,6 +63,7 @@ start_nodes() {
     (
         cd "$server_dir/game"
         NODE_CONTROL_DIR="$ctrl_game" \
+        DATA_DIR="$data_dir" \
         MONGO_HOST="${MONGO_HOST:-127.0.0.1}" \
         MONGO_PORT="${MONGO_PORT:-27017}" \
         MONGO_ROOT_PASSWORD_FILE="$password_file" \
@@ -122,6 +125,8 @@ run_probe() {
         TEST_SMOKE_PHASE="$phase" \
         TEST_GATE_WS_URL="ws://127.0.0.1:19100/ws" \
         TEST_AUTH_SECRET="$auth_secret" \
+        TEST_ADMIN_SECRET="$admin_secret" \
+        TEST_DATA_DIR="$data_dir" \
         TEST_GATE_ADMIN_HOST="127.0.0.1:19201" \
         TEST_GAME_ADMIN_HOST="127.0.0.1:19202" \
         TEST_STATE_FILE="$state_file" \
@@ -136,19 +141,26 @@ run_probe() {
     }
 }
 
+reset_data_dir() {
+    rm -rf "$data_dir"
+    cp -R "$repo_dir/data" "$data_dir"
+}
+
 umask 077
 printf '%s\n' "${MONGO_ROOT_PASSWORD:?缺少 MONGO_ROOT_PASSWORD}" >"$password_file"
 printf '%s\n' "$auth_secret" >"$auth_secret_file"
 printf '%s\n' "$admin_secret" >"$admin_secret_file"
 
-# Segment 1: 实时协议、鉴权、sharetable 配表、跨玩家推送、宽限重连补帧、顶号踢出与管理端指标校验
+# Segment 1: 实时协议、鉴权、sharetable 配表、跨玩家推送、宽限重连补帧、顶号踢出、全量签名 GM、配表热重载回滚与指标校验
+reset_data_dir
 start_nodes "$temp_dir/ctrl-game-1" "$temp_dir/ctrl-gate-1" "$game_log_1" "$gate_log_1"
 run_probe 1 TWO_NODE_SMOKE_PHASE1_OK
 stop_nodes "$temp_dir/ctrl-game-1" "$temp_dir/ctrl-gate-1" "阶段 1"
 
-# Segment 2: 优雅停机落盘 + 同 MongoDB 重启加载持久化校验
+# Segment 2: 优雅停机落盘 + 同 MongoDB 重启加载持久化与离线收件箱校验
+reset_data_dir
 start_nodes "$temp_dir/ctrl-game-2" "$temp_dir/ctrl-gate-2" "$game_log_2" "$gate_log_2"
 run_probe 2 TWO_NODE_SMOKE_PHASE2_OK
 stop_nodes "$temp_dir/ctrl-game-2" "$temp_dir/ctrl-gate-2" "阶段 2"
 
-printf '%s\n' '双节点两段式集成冒烟通过（协议鉴权 + sharetable 配表 + 跨玩家推送 + 断线重连补帧 + 顶号踢出 + /healthz & /metrics + 停机落盘重启持久化）'
+printf '%s\n' '双节点两段式集成冒烟通过（协议鉴权 + sharetable 热重载回滚 + 签名 GM 全流程 + 跨玩家推送 + 断线重连补帧 + 顶号/封禁/维护 + 离线收件箱 + 跨天时钟偏移 + /healthz & /metrics + 停机落盘重启持久化）'

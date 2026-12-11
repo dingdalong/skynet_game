@@ -9,11 +9,12 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@field multicast table?
 ---@field datacenter table?
 ---@field lfs table?
----@field datacheck (fun(name: string): (fun(data: table): table?)?)?
+---@field datacheck (fun(name: string): (fun(data: table): any, any)?)?
+---@field queue (fun(): fun(fn: function, ...): ...)?
 
 ---@class game.DataTableOptions
 ---@field deps game.DataTableDeps?
----@field validators table<string, fun(data: table): table?>?
+---@field validators table<string, fun(data: table): any, any>?
 
 ---@class game.DataTableState
 ---@field cache table<string, table>
@@ -23,6 +24,7 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@field pub_channel table?
 ---@field deps game.DataTableDeps?
 ---@field table_names table<string, boolean>
+---@field reload_queue (fun(fn: function, ...): ...)?
 local state = (type(existing) == "table" and type(existing._state) == "table") and existing._state
     or {
         cache = {},
@@ -32,6 +34,7 @@ local state = (type(existing) == "table" and type(existing._state) == "table") a
         pub_channel = nil,
         deps = nil,
         table_names = {},
+        reload_queue = nil,
     }
 
 ---@class game.DataTable
@@ -63,19 +66,59 @@ local function get_dep(key, module_name, opts)
     return mod
 end
 
+---@param msg string
+local function fail(msg)
+    error(msg, 0)
+end
+
+---@param opts game.DataTableOptions?
+---@return (fun(fn: function, ...): ...)?
+---@return string? err
+local function get_reload_queue(opts)
+    local override = type(opts) == "table" and type(opts.deps) == "table" and opts.deps.queue or nil
+    if override ~= nil then
+        if type(override) ~= "function" then
+            return nil, "deps.queue 必须是工厂函数"
+        end
+        return override(), nil
+    end
+    if state.reload_queue ~= nil then
+        return state.reload_queue, nil
+    end
+    if state.deps and state.deps.queue ~= nil then
+        if type(state.deps.queue) ~= "function" then
+            return nil, "deps.queue 必须是工厂函数"
+        end
+        state.reload_queue = state.deps.queue()
+        return state.reload_queue, nil
+    end
+    if package.loaded["skynet"] ~= nil then
+        local ok, queue_factory = pcall(require, "skynet.queue")
+        if ok and type(queue_factory) == "function" then
+            state.reload_queue = queue_factory()
+            return state.reload_queue, nil
+        end
+    end
+    return nil, nil
+end
+
 ---@param name string
 ---@param opts game.DataTableOptions?
----@return (fun(data: table): table?)?
+---@return (fun(data: table): any, any)?
 local function resolve_validator(name, opts)
     if opts and opts.validators and opts.validators[name] ~= nil then
         local fn = opts.validators[name]
-        assert(type(fn) == "function", "datacheck validator 必须是函数: " .. name)
+        if type(fn) ~= "function" then
+            fail("datacheck validator 必须是函数: " .. name)
+        end
         return fn
     end
     local resolver = (opts and opts.deps and opts.deps.datacheck) or (state.deps and state.deps.datacheck)
     if resolver ~= nil then
         local fn = resolver(name)
-        assert(fn == nil or type(fn) == "function", "datacheck resolver 必须返回函数或 nil: " .. name)
+        if fn ~= nil and type(fn) ~= "function" then
+            fail("datacheck resolver 必须返回函数或 nil: " .. name)
+        end
         return fn
     end
 
@@ -99,7 +142,7 @@ local function resolve_validator(name, opts)
             return mod[name]
         end
     end
-    error("datacheck 模块必须导出函数或 check 方法: " .. check_mod_name)
+    fail("datacheck 模块必须导出函数或 check 方法: " .. check_mod_name)
 end
 
 ---@param dir string
@@ -107,10 +150,16 @@ end
 ---@return string clean_dir
 ---@return string[] names
 local function scan_lua_files(dir, lfs_mod)
-    assert(type(dir) == "string" and dir ~= "", "配表目录不能为空")
+    if type(dir) ~= "string" or dir == "" then
+        fail("配表目录不能为空")
+    end
     local clean_dir = dir:gsub("/+$", "")
-    assert(clean_dir ~= "", "配表目录路径无效")
-    assert(lfs_mod.attributes(clean_dir, "mode") == "directory", "配表目录不存在: " .. clean_dir)
+    if clean_dir == "" then
+        fail("配表目录路径无效")
+    end
+    if lfs_mod.attributes(clean_dir, "mode") ~= "directory" then
+        fail("配表目录不存在: " .. clean_dir)
+    end
 
     local names = {}
     for entry in lfs_mod.dir(clean_dir) do
@@ -135,20 +184,41 @@ local function load_and_validate(clean_dir, name, opts)
     -- 通过 io.open + load 绕过 Skynet codecache 对 loadfile 的按路径缓存，确保热重载读到最新源码，
     -- 同时保持 `"t"` 纯文本模式与 `{}` 空环境沙箱，禁止配表访问全局运行态。
     local file <close>, open_err = io.open(path, "rb")
-    assert(file, string.format("打开配表失败 path=%s: %s", path, tostring(open_err)))
+    if not file then
+        fail(string.format("打开配表失败 path=%s: %s", path, tostring(open_err)))
+    end
     local source, read_err = file:read("a")
-    assert(type(source) == "string", string.format("读取配表失败 path=%s: %s", path, tostring(read_err)))
+    if type(source) ~= "string" then
+        fail(string.format("读取配表失败 path=%s: %s", path, tostring(read_err)))
+    end
     local chunk, load_err = load(source, "@" .. path, "t", {})
-    assert(chunk, string.format("加载配表失败 path=%s: %s", path, tostring(load_err)))
+    if not chunk then
+        fail(string.format("加载配表失败 path=%s: %s", path, tostring(load_err)))
+    end
     local ok, data = pcall(chunk)
-    assert(ok, string.format("执行配表失败 path=%s: %s", path, tostring(data)))
-    assert(type(data) == "table", "配表必须返回 table: " .. path)
+    if not ok then
+        fail(string.format("执行配表失败 path=%s: %s", path, tostring(data)))
+    end
+    if type(data) ~= "table" then
+        fail("配表必须返回 table: " .. path)
+    end
 
     local validator = resolve_validator(name, opts)
     if validator then
-        local transformed = validator(data)
-        if transformed ~= nil then
-            assert(type(transformed) == "table", "datacheck 返回值必须是 table 或 nil: " .. name)
+        local ok_v, transformed, val_err = pcall(validator, data)
+        if not ok_v then
+            fail(string.format("校验配表失败 name=%s: %s", name, tostring(transformed)))
+        end
+        if transformed == false then
+            fail(string.format("校验配表失败 name=%s: %s", name, tostring(val_err or "validation failed")))
+        end
+        if transformed == nil and val_err ~= nil then
+            fail(string.format("校验配表失败 name=%s: %s", name, tostring(val_err)))
+        end
+        if transformed ~= nil and transformed ~= true then
+            if type(transformed) ~= "table" then
+                fail("datacheck 返回值必须是 table、true、false 或 nil: " .. name)
+            end
             data = transformed
         end
     end
@@ -197,13 +267,14 @@ function DataTable.load_dir(dir, opts)
     return names
 end
 
----原子重载全部或指定配表：先全量加载校验，全部通过后再写入 `sharetable` 并组播通知各服务失效本地缓存。
 ---@param dir string
 ---@param names string[]?
 ---@param opts game.DataTableOptions?
----@return string[] reloaded_names
-function DataTable.reload(dir, names, opts)
-    assert(opts == nil or type(opts) == "table", "opts 必须是 table 或 nil")
+---@return string[]
+local function reload_impl(dir, names, opts)
+    if opts ~= nil and type(opts) ~= "table" then
+        fail("opts 必须是 table 或 nil")
+    end
     local lfs_mod = get_dep("lfs", "lfs", opts)
     local sharetable = get_dep("sharetable", "skynet.sharetable", opts)
     local multicast = get_dep("multicast", "skynet.multicast", opts)
@@ -214,18 +285,36 @@ function DataTable.reload(dir, names, opts)
     if names == nil then
         clean_dir, target_names = scan_lua_files(dir, lfs_mod)
     else
-        assert(type(dir) == "string" and dir ~= "", "配表目录不能为空")
+        if type(dir) ~= "string" or dir == "" then
+            fail("配表目录不能为空")
+        end
         clean_dir = dir:gsub("/+$", "")
-        assert(lfs_mod.attributes(clean_dir, "mode") == "directory", "配表目录不存在: " .. clean_dir)
-        assert(type(names) == "table" and #names > 0, "reload names 必须是非空数组或 nil")
+        if clean_dir == "" then
+            fail("配表目录路径无效")
+        end
+        if lfs_mod.attributes(clean_dir, "mode") ~= "directory" then
+            fail("配表目录不存在: " .. clean_dir)
+        end
+        if type(names) ~= "table" or #names == 0 then
+            fail("reload names 必须是非空数组或 nil")
+        end
+        local key_count = 0
+        for key in pairs(names) do
+            key_count = key_count + 1
+            if type(key) ~= "number" or math.type(key) ~= "integer" or key < 1 or key > #names then
+                fail("reload names 必须是连续数组")
+            end
+        end
+        if key_count ~= #names then
+            fail("reload names 必须是连续数组")
+        end
         local seen = {}
         target_names = {}
         for index = 1, #names do
             local name = names[index]
-            assert(
-                type(name) == "string" and name:match("^[%a_][%w_]*$") ~= nil,
-                "非法配表名: " .. tostring(name)
-            )
+            if type(name) ~= "string" or name:match("^[%a_][%w_]*$") == nil then
+                fail("非法配表名: " .. tostring(name))
+            end
             if not seen[name] then
                 seen[name] = true
                 target_names[#target_names + 1] = name
@@ -249,7 +338,7 @@ function DataTable.reload(dir, names, opts)
     end
 
     if state.pub_channel == nil then
-        local ch_id = datacenter.get(DATACENTER_GROUP, DATACENTER_KEY)
+        local ch_id = datacenter.get(DATACENTER_GROUP, DATACENTER_KEY) or state.channel_id
         if ch_id ~= nil then
             state.pub_channel = multicast.new({ channel = ch_id })
             state.channel_id = ch_id
@@ -260,6 +349,31 @@ function DataTable.reload(dir, names, opts)
     end
 
     return target_names
+end
+
+---原子重载全部或指定配表：先全量加载校验，全部通过后再写入 `sharetable` 并组播通知各服务失效本地缓存；
+---任一配表加载或校验失败时零发布并返回 `nil, err`，不破坏在线数据。
+---@param dir string
+---@param names string[]?
+---@param opts game.DataTableOptions?
+---@return string[]? reloaded_names
+---@return string? err
+function DataTable.reload(dir, names, opts)
+    local queue, queue_err = get_reload_queue(opts)
+    if queue_err ~= nil then
+        return nil, queue_err
+    end
+    local run = function()
+        local ok, result = pcall(reload_impl, dir, names, opts)
+        if not ok then
+            return nil, tostring(result)
+        end
+        return result, nil
+    end
+    if queue ~= nil then
+        return queue(run)
+    end
+    return run()
 end
 
 ---处理配表热重载组播消息（通过模块表动态查找以兼容热更新）。
@@ -346,6 +460,7 @@ function DataTable.reset()
     state.pub_channel = nil
     state.channel_id = nil
     state.deps = nil
+    state.reload_queue = nil
     clear_table(state.table_names)
 end
 

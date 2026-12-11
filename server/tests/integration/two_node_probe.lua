@@ -5,18 +5,79 @@ local protobuf = require("helper.protobuf")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
 local auth = require("game.auth")
+local SignedRequest = require("game.signed_request")
 local support = require("testkit.support")
 local GameClient = require("game_client")
 
 local HTTP_TIMEOUT_TICKS = 500
+local gm_nonce_seq = 0
 
+---@param data_dir string
 ---@return string
-local function load_expected_demo_name()
-    local chunk = assert(loadfile("../../data/demo.lua", "t", {}))
+local function load_expected_demo_name(data_dir)
+    local path = data_dir .. "/demo.lua"
+    local source = support.read(path)
+    local chunk = assert(load(source, "@" .. path, "t", {}), "无法加载配表: " .. path)
     local demo_data = assert(chunk())
     local item = assert(demo_data[1001], "data/demo.lua 缺少条目 1001")
     assert(type(item.name) == "string" and item.name ~= "", "data/demo.lua[1001].name 必须是非空字符串")
     return item.name
+end
+
+---@return string
+local function next_nonce()
+    gm_nonce_seq = gm_nonce_seq + 1
+    return string.format("smoke-nonce-%d-%d", os.time(), gm_nonce_seq)
+end
+
+---@param payload table|string|nil
+---@return string
+local function encode_json_body(payload)
+    if payload == nil then
+        return "{}"
+    end
+    if type(payload) == "string" then
+        return payload
+    end
+    if next(payload) == nil then
+        return "{}"
+    end
+    return assert(cjson.encode(payload), "JSON 编码失败")
+end
+
+---@param game_admin_host string
+---@param admin_secret string
+---@param command string
+---@param payload table|string|nil
+---@param opts { unsigned?: boolean, headers?: table<string, string>, sign_path?: string, ts?: integer, nonce?: string }?
+---@return integer status
+---@return table? decoded
+---@return string raw_body
+---@return table<string, string> sent_headers
+local function post_gm(game_admin_host, admin_secret, command, payload, opts)
+    local path = "/gm/" .. command
+    local body_str = encode_json_body(payload)
+    ---@type table<string, string>
+    local headers = {}
+
+    if opts and opts.unsigned then
+        headers["content-type"] = "application/json"
+    elseif opts and opts.headers then
+        for k, v in pairs(opts.headers) do
+            headers[k] = v
+        end
+        headers["content-type"] = headers["content-type"] or "application/json"
+    else
+        local sign_path = (opts and opts.sign_path) or path
+        local ts = (opts and opts.ts) or os.time()
+        local nonce = (opts and opts.nonce) or next_nonce()
+        headers = SignedRequest.sign("POST", sign_path, "", body_str, admin_secret, ts, nonce)
+        headers["content-type"] = "application/json"
+    end
+
+    local status, raw_body = httpc.request("POST", game_admin_host, path, nil, headers, body_str)
+    local decoded = type(raw_body) == "string" and raw_body ~= "" and cjson.decode(raw_body) or nil
+    return status, decoded, raw_body, headers
 end
 
 ---@param host string
@@ -29,18 +90,78 @@ local function verify_healthz(host, expected_node)
     support.equal(decoded.node, expected_node, "healthz node 名称应匹配")
 end
 
+---@param body string
+---@param required_metrics string[]
+---@param label string
+local function verify_prometheus_metrics(body, required_metrics, label)
+    assert(type(body) == "string" and #body > 0, label .. " /metrics 响应不能为空")
+    local seen_help = {}
+    local seen_type = {}
+    local seen_samples = {}
+
+    for line in (body .. "\n"):gmatch("([^\n]*)\n") do
+        if line ~= "" then
+            local help_name = line:match("^# HELP ([A-Za-z_:][A-Za-z0-9_:]*)%s")
+            local type_name, type_kind = line:match("^# TYPE ([A-Za-z_:][A-Za-z0-9_:]*)%s+(%a+)$")
+            if help_name then
+                assert(
+                    not seen_help[help_name],
+                    string.format("%s /metrics 出现重复 # HELP 头: %s", label, help_name)
+                )
+                seen_help[help_name] = true
+            elseif type_name then
+                assert(
+                    not seen_type[type_name],
+                    string.format("%s /metrics 出现重复 # TYPE 头: %s", label, type_name)
+                )
+                assert(
+                    type_kind == "counter" or type_kind == "gauge",
+                    string.format("%s /metrics 非法指标类型: %s=%s", label, type_name, tostring(type_kind))
+                )
+                seen_type[type_name] = type_kind
+            elseif line:sub(1, 1) ~= "#" then
+                local sample_name = line:match("^([A-Za-z_:][A-Za-z0-9_:]*)[{ ]")
+                assert(sample_name ~= nil, string.format("%s /metrics 出现非法采样行: %s", label, line))
+                seen_samples[sample_name] = true
+            end
+        end
+    end
+
+    for i = 1, #required_metrics do
+        local name = required_metrics[i]
+        assert(seen_type[name] ~= nil, string.format("%s /metrics 缺少 # TYPE 定义: %s", label, name))
+        assert(seen_samples[name] == true, string.format("%s /metrics 缺少指标采样: %s", label, name))
+    end
+end
+
 ---@param ws_url string
 ---@param auth_secret string
+---@param admin_secret string
+---@param data_dir string
 ---@param gate_admin_host string
 ---@param game_admin_host string
 ---@param state_file string
 ---@param expected_demo_name string
-local function run_phase1(ws_url, auth_secret, gate_admin_host, game_admin_host, state_file, expected_demo_name)
+local function run_phase1(
+    ws_url,
+    auth_secret,
+    admin_secret,
+    data_dir,
+    gate_admin_host,
+    game_admin_host,
+    state_file,
+    expected_demo_name
+)
+    local demo_path = data_dir .. "/demo.lua"
+    local original_demo_source = support.read(demo_path)
+
     local client_a = GameClient:new({ url = ws_url })
     local client_b = GameClient:new({ url = ws_url })
     local client_a2 = GameClient:new({ url = ws_url })
 
     local ok, err = xpcall(function()
+        httpc.timeout = HTTP_TIMEOUT_TICKS
+
         -- 1. 未登录发送业务请求 -> ErrorCode.UNAUTHORIZED (401)
         client_a:connect()
         local unauth_frame, unauth_body = assert(client_a:request("EchoReq", { message = "before-login" }))
@@ -51,7 +172,7 @@ local function run_phase1(ws_url, auth_secret, gate_admin_host, game_admin_host,
         support.equal(unauth_body, nil, "错误响应不应解码业务消息体")
 
         -- 2. Client A 与 Client B 使用合法 HMAC 票据登录
-        local expire = os.time() + 300
+        local expire = os.time() + 600
         local token_a = auth.sign_hmac("smoke_alice", expire, auth_secret)
         local token_b = auth.sign_hmac("smoke_bob", expire, auth_secret)
 
@@ -76,7 +197,7 @@ local function run_phase1(ws_url, auth_secret, gate_admin_host, game_admin_host,
             client_info = { platform = "test", device_id = "dev-b", channel = "smoke" },
         }))
         support.equal(login_b_frame.code, game_error.OK, "Client B LoginRes code 应为 OK")
-        support.equal(login_b_frame.sid, 0, "Client B LoginRes sid 应为 0")
+        support.equal(login_b_frame.sid, 0, "LoginRes sid 应为 0")
         assert(type(login_b) == "table", "Client B LoginRes 应为 table")
         assert(type(login_b.player_id) == "string" and login_b.player_id ~= "", "Client B player_id 应非空")
         assert(type(login_b.resume_token) == "string" and login_b.resume_token ~= "", "Client B resume_token 应非空")
@@ -124,7 +245,6 @@ local function run_phase1(ws_url, auth_secret, gate_admin_host, game_admin_host,
         local prev_resume_token = client_a.resume_token
         assert(saved_last_sid > 0, "断线前 Client A last_sid 应大于 0")
         client_a:close()
-        -- 等待 gate 将 disconnect 转发至 agent 并令 A 进入 grace 宽限态。
         skynet.sleep(20)
 
         local notice2_frame, notice2 = assert(client_b:request("NoticeReq", {
@@ -133,7 +253,6 @@ local function run_phase1(ws_url, auth_secret, gate_admin_host, game_admin_host,
         }))
         support.equal(notice2_frame.code, game_error.OK, "离线期间 NoticeRes code 应为 OK")
         support.equal(notice2.delivered, true)
-        -- 等待异步 player_call.send 完成并在 A 的回放环记录该 NoticePush。
         skynet.sleep(15)
 
         client_a:connect()
@@ -175,26 +294,346 @@ local function run_phase1(ws_url, auth_secret, gate_admin_host, game_admin_host,
         support.equal(kick_push.body.fatal, true, "顶号踢出 fatal 应为 true")
         assert(client_a:wait_close(500), "旧连接 A 收到 KickPush 后应自动断开")
 
-        -- 8. 校验 gate/game 的 /healthz 与 /metrics（A2 与 B 均在线）
-        httpc.timeout = HTTP_TIMEOUT_TICKS
+        -- 8. GM 接口安全校验：未签名 401、路径篡改 401、Nonce 重放 401；合法签名 /gm/online 返回 online == 2
+        local unauth_gm_status, unauth_gm_body = post_gm(game_admin_host, admin_secret, "broadcast", {
+            title = "x",
+            content = "unsigned",
+        }, { unsigned = true })
+        support.equal(unauth_gm_status, 401, "未签名 POST /gm/broadcast 应返回 401")
+        support.equal(unauth_gm_body and unauth_gm_body.ok, false)
+
+        local tamper_status, tamper_body = post_gm(game_admin_host, admin_secret, "kick_all", {}, {
+            sign_path = "/gm/online",
+        })
+        support.equal(tamper_status, 401, "为 /gm/online 签名却重放至 /gm/kick_all 应返回 401")
+        support.equal(tamper_body and tamper_body.ok, false)
+
+        local online_status, online_body, _, online_headers = post_gm(game_admin_host, admin_secret, "online", {}, {
+            nonce = "smoke-fixed-replay-nonce",
+        })
+        support.equal(online_status, 200, "签名 POST /gm/online 应返回 200")
+        assert(type(online_body) == "table" and online_body.ok == true, "POST /gm/online 应返回 ok=true")
+        assert(type(online_body.result) == "table", "POST /gm/online 应返回 result 对象")
+        support.equal(online_body.result.online, 2, "A2 与 B 同时在线时 online 应为 2")
+        assert(online_body.result.loaded >= 2, "loaded 应 >= 2")
+
+        local replay_status, replay_body = post_gm(game_admin_host, admin_secret, "online", {}, {
+            headers = online_headers,
+        })
+        support.equal(replay_status, 401, "重放同一 Nonce 应返回 401")
+        support.equal(replay_body and replay_body.ok, false)
+        support.equal(replay_body and replay_body.error, "replay_nonce")
+
+        -- 9. 签名 POST /gm/broadcast -> A2 与 B 双方均收到 SystemNoticePush
+        local bc_status, bc_body = post_gm(game_admin_host, admin_secret, "broadcast", {
+            title = "Stage3Notice",
+            content = "hello-all-online",
+        })
+        support.equal(bc_status, 200, "签名 POST /gm/broadcast 应返回 200")
+        support.equal(bc_body and bc_body.ok, true)
+
+        local sys_a = assert(client_a2:wait_push("SystemNoticePush", 500), "A2 应收到 SystemNoticePush")
+        support.equal(sys_a.body.title, "Stage3Notice")
+        support.equal(sys_a.body.content, "hello-all-online")
+
+        local sys_b = assert(client_b:wait_push("SystemNoticePush", 500), "B 应收到 SystemNoticePush")
+        support.equal(sys_b.body.title, "Stage3Notice")
+        support.equal(sys_b.body.content, "hello-all-online")
+
+        -- 10. 签名 POST /gm/ban 封禁 B -> B 立即收到致命 KICK_BANNED 并断开 -> 重登返回 BANNED -> 解封后重登成功
+        local ban_until = os.time() + 3600
+        local ban_status, ban_body = post_gm(game_admin_host, admin_secret, "ban", {
+            player_id = login_b.player_id,
+            ban_until = ban_until,
+            message = "smoke-ban",
+        })
+        support.equal(ban_status, 200, "签名 POST /gm/ban 应返回 200")
+        support.equal(ban_body and ban_body.ok, true)
+        support.equal(ban_body.result.account, "smoke_bob")
+        support.equal(ban_body.result.player_id, login_b.player_id)
+        support.equal(ban_body.result.ban_until, ban_until)
+
+        local ban_kick = assert(client_b:wait_push("KickPush", 500), "封禁后 B 应立即收到 KickPush")
+        support.equal(ban_kick.body.reason, game_error.KICK_BANNED, "封禁踢出原因应为 KICK_BANNED")
+        support.equal(ban_kick.body.fatal, true, "封禁踢出 fatal 应为 true")
+        assert(client_b:wait_close(500), "封禁后 B 连接应自动关闭")
+
+        client_b:connect()
+        local banned_login_frame, banned_login_body = assert(client_b:login(token_b, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "dev-b-banned", channel = "smoke" },
+        }))
+        support.equal(banned_login_frame.code, game_error.BANNED, "被封禁账号重登应返回 ErrorCode.BANNED")
+        support.equal(banned_login_body, nil)
+
+        local unban_status, unban_body = post_gm(game_admin_host, admin_secret, "ban", {
+            account = "smoke_bob",
+            ban_until = 0,
+        })
+        support.equal(unban_status, 200, "解封 POST /gm/ban 应返回 200")
+        support.equal(unban_body and unban_body.ok, true)
+        support.equal(unban_body.result.ban_until, 0)
+
+        local unban_login_frame, unban_login_res = assert(client_b:login(token_b, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "dev-b-unban", channel = "smoke" },
+        }))
+        support.equal(unban_login_frame.code, game_error.OK, "解封后 B 登录应成功")
+        support.equal(unban_login_res.player_id, login_b.player_id)
+
+        -- 11. 签名 POST /gm/maintenance（启用 + 白名单 A）：B 登录被拒(MAINTENANCE)，A 白名单放行 -> 关闭维护
+        client_b:close()
+        client_a2:close()
+        skynet.sleep(15)
+
+        local maint_on_status, maint_on_body = post_gm(game_admin_host, admin_secret, "maintenance", {
+            enabled = true,
+            maintain_at = os.time() + 600,
+            whitelist = { "smoke_alice" },
+        })
+        support.equal(maint_on_status, 200, "开启维护 POST /gm/maintenance 应返回 200")
+        support.equal(maint_on_body and maint_on_body.ok, true)
+        support.equal(maint_on_body.result.enabled, true)
+
+        client_b:connect()
+        local maint_b_frame, maint_b_body = assert(client_b:login(token_b, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "dev-b-maint", channel = "smoke" },
+        }))
+        support.equal(maint_b_frame.code, game_error.MAINTENANCE, "维护期间非白名单 B 登录应返回 MAINTENANCE")
+        support.equal(maint_b_body, nil)
+        client_b:close()
+
+        client_a2:connect()
+        local maint_a_frame, maint_a_res = assert(client_a2:login(token_a, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "dev-a-maint", channel = "smoke" },
+        }))
+        support.equal(maint_a_frame.code, game_error.OK, "维护期间白名单 A 登录应成功")
+        support.equal(maint_a_res.player_id, login_a.player_id)
+
+        local maint_off_status, maint_off_body = post_gm(game_admin_host, admin_secret, "maintenance", {
+            enabled = false,
+            maintain_at = 0,
+            whitelist = {},
+        })
+        support.equal(maint_off_status, 200, "关闭维护 POST /gm/maintenance 应返回 200")
+        support.equal(maint_off_body and maint_off_body.ok, true)
+        support.equal(maint_off_body.result.enabled, false)
+
+        -- 12. 签名 POST /gm/inbox_enqueue 投递离线 B（demo_grant count=5）-> 关闭维护后 B 登录并 EchoReq 计数 >= 6
+        local inbox_status, inbox_body = post_gm(game_admin_host, admin_secret, "inbox_enqueue", {
+            player_id = login_b.player_id,
+            id = "smoke-inbox-grant-phase1",
+            kind = "demo_grant",
+            payload = { count = 5 },
+        })
+        support.equal(inbox_status, 200, "签名 POST /gm/inbox_enqueue 应返回 200")
+        support.equal(inbox_body and inbox_body.ok, true)
+        support.equal(inbox_body.result.created, true)
+        support.equal(inbox_body.result.player_id, login_b.player_id)
+
+        client_b:connect()
+        local login_b_after_maint, login_b_after_res = assert(client_b:login(token_b, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "dev-b-inbox", channel = "smoke" },
+        }))
+        support.equal(login_b_after_maint.code, game_error.OK, "关闭维护后 B 登录应成功")
+        support.equal(login_b_after_res.player_id, login_b.player_id)
+
+        local echo_b_frame, echo_b = assert(client_b:request("EchoReq", { message = "after-inbox-phase1" }))
+        support.equal(echo_b_frame.code, game_error.OK, "B EchoRes code 应为 OK")
+        support.equal(echo_b.count, 6, "B 收到 demo_grant(5) 后首次 Echo 计数应为 6")
+
+        -- 13. 签名 POST /gm/reload_data（针对临时 DATA_DIR）：合法热重载生效 + 非法配置 400 原子回滚
+        support.write(
+            demo_path,
+            [[return {
+    [1001] = {
+        id = 1001,
+        code = "demo_alpha",
+        name = "Demo Beta",
+        level = 1,
+        value = 100,
+    },
+    [1002] = {
+        id = 1002,
+        code = "demo_beta",
+        name = "Demo Beta",
+        level = 2,
+        value = 250,
+    },
+    [1003] = {
+        id = 1003,
+        code = "demo_gamma",
+        name = "Demo Gamma",
+        level = 3,
+        value = 500,
+    },
+}
+]]
+        )
+        local rel_ok_status, rel_ok_body = post_gm(game_admin_host, admin_secret, "reload_data", {
+            names = { "demo" },
+        })
+        support.equal(rel_ok_status, 200, "合法修改后 POST /gm/reload_data 应返回 200")
+        support.equal(rel_ok_body and rel_ok_body.ok, true)
+        support.equal(rel_ok_body.result.reloaded[1], "demo")
+        skynet.sleep(5)
+
+        local echo_rel_ok_frame, echo_rel_ok = assert(client_a2:request("EchoReq", { message = "after-reload-ok" }))
+        support.equal(echo_rel_ok_frame.code, game_error.OK)
+        support.equal(echo_rel_ok.demo_item_name, "Demo Beta", "热重载后 EchoReq 应立即返回新配表名 Demo Beta")
+        support.equal(echo_rel_ok.count, 3)
+
+        -- 写入重复 code 且缺少 name 的非法配表 -> reload_data 必须返回 400 且线上 sharetable 仍为 Demo Beta
+        support.write(
+            demo_path,
+            [[return {
+    [1001] = {
+        id = 1001,
+        code = "dup_code",
+        level = 1,
+        value = 100,
+    },
+    [1002] = {
+        id = 1002,
+        code = "dup_code",
+        name = "Broken",
+        level = 2,
+        value = 250,
+    },
+}
+]]
+        )
+        local rel_bad_status, rel_bad_body = post_gm(game_admin_host, admin_secret, "reload_data", {
+            names = { "demo" },
+        })
+        support.equal(rel_bad_status, 400, "非法配表 POST /gm/reload_data 应返回 400")
+        support.equal(rel_bad_body and rel_bad_body.ok, false)
+        support.equal(rel_bad_body and rel_bad_body.code, game_error.BAD_REQUEST)
+
+        local echo_rel_bad_frame, echo_rel_bad = assert(client_a2:request("EchoReq", { message = "after-reload-bad" }))
+        support.equal(echo_rel_bad_frame.code, game_error.OK)
+        support.equal(
+            echo_rel_bad.demo_item_name,
+            "Demo Beta",
+            "非法重载失败后现网 sharetable 不得被破坏，应仍返回 Demo Beta"
+        )
+        support.equal(echo_rel_bad.count, 4)
+
+        -- 恢复临时目录中的合法 demo.lua 内容
+        support.write(demo_path, original_demo_source)
+
+        -- 14. 签名 POST /gm/player_cmd (set_count) + 客户端 GmReq 门控拒绝 FORBIDDEN (403)
+        local pcmd_status, pcmd_body = post_gm(game_admin_host, admin_secret, "player_cmd", {
+            player_id = login_a.player_id,
+            command = "set_count",
+            args = { count = 42 },
+        })
+        support.equal(pcmd_status, 200, "签名 POST /gm/player_cmd (set_count) 应返回 200")
+        support.equal(pcmd_body and pcmd_body.ok, true)
+        support.equal(pcmd_body.result.echo_count, 42)
+
+        local echo_pcmd_frame, echo_pcmd = assert(client_a2:request("EchoReq", { message = "after-player-cmd" }))
+        support.equal(echo_pcmd_frame.code, game_error.OK)
+        support.equal(echo_pcmd.count, 43, "player_cmd set_count=42 后下一次 EchoReq 应递增至 43")
+
+        local pcmd_srv_status, pcmd_srv_body = post_gm(game_admin_host, admin_secret, "player_cmd", {
+            player_id = login_a.player_id,
+            command = "kick_all",
+            args = {},
+        })
+        support.equal(pcmd_srv_status, 404, "player_cmd 禁止执行未注册的服级命令")
+        support.equal(pcmd_srv_body and pcmd_srv_body.ok, false)
+        support.equal(pcmd_srv_body and pcmd_srv_body.code, game_error.NOT_FOUND)
+
+        local gm_req_frame, gm_req_body = assert(client_a2:request("GmReq", {
+            command = "set_count",
+            args_json = '{"count":999}',
+        }))
+        support.equal(gm_req_frame.code, game_error.FORBIDDEN, "关闭 client_enabled 且非 GM 时客户端 GmReq 应返回 403 FORBIDDEN")
+        support.equal(gm_req_body, nil)
+
+        -- 15. 签名 POST /gm/log_level (debug -> info)
+        local log_dbg_status, log_dbg_body = post_gm(game_admin_host, admin_secret, "log_level", {
+            level = "debug",
+        })
+        support.equal(log_dbg_status, 200, "POST /gm/log_level debug 应返回 200")
+        support.equal(log_dbg_body and log_dbg_body.ok, true)
+        support.equal(log_dbg_body.result.level, "debug")
+
+        local log_info_status, log_info_body = post_gm(game_admin_host, admin_secret, "log_level", {
+            level = "info",
+        })
+        support.equal(log_info_status, 200, "POST /gm/log_level info 应返回 200")
+        support.equal(log_info_body and log_info_body.ok, true)
+        support.equal(log_info_body.result.level, "info")
+
+        -- 16. 签名 POST /gm/clock_offset (+86400) -> 在线客户端立即收到 NewDayPush
+        local clk_status, clk_body = post_gm(game_admin_host, admin_secret, "clock_offset", {
+            offset_sec = 86400,
+        })
+        support.equal(clk_status, 200, "签名 POST /gm/clock_offset 应返回 200")
+        support.equal(clk_body and clk_body.ok, true)
+        support.equal(clk_body.result.offset_sec, 86400)
+        assert(clk_body.result.rolled_day >= 2, "两名在线玩家均应触发跨天 rollover")
+
+        local new_day_a = assert(client_a2:wait_push("NewDayPush", 500), "A2 应立即收到 NewDayPush")
+        assert(type(new_day_a.body) == "table" and new_day_a.body.server_time > 0, "A2 NewDayPush server_time 应大于 0")
+        assert(type(new_day_a.body.day_index) == "number", "A2 NewDayPush day_index 应为整数")
+
+        local new_day_b = assert(client_b:wait_push("NewDayPush", 500), "B 应立即收到 NewDayPush")
+        assert(type(new_day_b.body) == "table" and new_day_b.body.server_time > 0, "B NewDayPush server_time 应大于 0")
+        support.equal(new_day_b.body.day_index, new_day_a.body.day_index, "A2 与 B 的 NewDayPush day_index 应一致")
+
+        local clk_reset_status, clk_reset_body = post_gm(game_admin_host, admin_secret, "clock_offset", {
+            offset_sec = 0,
+            trigger_rollover = false,
+        })
+        support.equal(clk_reset_status, 200, "复位 clock_offset 应返回 200")
+        support.equal(clk_reset_body and clk_reset_body.ok, true)
+
+        -- 17. 校验 gate/game 的 /healthz 与单头 Prometheus /metrics（A2 与 B 均在线）
         verify_healthz(gate_admin_host, "gate")
         verify_healthz(game_admin_host, "game")
 
-        local game_metrics_status, game_metrics_body = httpc.get(game_admin_host, "/metrics")
-        support.equal(game_metrics_status, 200, "game /metrics 应返回 200")
-        support.contains(game_metrics_body, "skynet_service_up")
-        support.contains(game_metrics_body, "agent_players_online")
-
         local gate_metrics_status, gate_metrics_body = httpc.get(gate_admin_host, "/metrics")
         support.equal(gate_metrics_status, 200, "gate /metrics 应返回 200")
-        support.contains(gate_metrics_body, "skynet_service_up")
-        support.contains(gate_metrics_body, "gate_connections_active")
+        verify_prometheus_metrics(gate_metrics_body, {
+            "skynet_service_up",
+            "gate_connections_active",
+            "gate_frames_in_total",
+            "gate_frames_out_total",
+            "gate_kicks_total",
+            "gate_errors_total",
+        }, "gate")
+        support.contains(gate_metrics_body, 'reason="KICK_DUPLICATE_LOGIN"')
+        support.contains(gate_metrics_body, 'reason="KICK_BANNED"')
+
+        local game_metrics_status, game_metrics_body = httpc.get(game_admin_host, "/metrics")
+        support.equal(game_metrics_status, 200, "game /metrics 应返回 200")
+        verify_prometheus_metrics(game_metrics_body, {
+            "skynet_service_up",
+            "agent_players_online",
+            "agent_players_loaded",
+            "agent_requests_total",
+            "agent_request_errors_total",
+            "agent_request_duration_seconds_sum",
+            "agent_pushes_total",
+            "agent_saves_total",
+        }, "game")
+        support.contains(game_metrics_body, 'code="FORBIDDEN"')
 
         support.write(state_file, assert(cjson.encode({
             player_a_id = login_a.player_id,
+            player_a_count = 43,
+            player_b_id = login_b.player_id,
+            player_b_count = 6,
         })))
     end, debug.traceback)
 
+    pcall(support.write, demo_path, original_demo_source)
     client_a2:close()
     client_b:close()
     client_a:close()
@@ -205,31 +644,76 @@ end
 
 ---@param ws_url string
 ---@param auth_secret string
+---@param admin_secret string
+---@param game_admin_host string
 ---@param state_file string
 ---@param expected_demo_name string
-local function run_phase2(ws_url, auth_secret, state_file, expected_demo_name)
+local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, state_file, expected_demo_name)
     local saved_state = assert(cjson.decode(support.read(state_file)), "无法读取阶段 1 状态文件")
-    local expected_pid = assert(saved_state.player_a_id, "阶段 1 状态文件缺少 player_a_id")
+    local expected_a_pid = assert(saved_state.player_a_id, "阶段 1 状态文件缺少 player_a_id")
+    local expected_a_count = assert(saved_state.player_a_count, "阶段 1 状态文件缺少 player_a_count")
+    local expected_b_pid = assert(saved_state.player_b_id, "阶段 1 状态文件缺少 player_b_id")
+    local expected_b_count = assert(saved_state.player_b_count, "阶段 1 状态文件缺少 player_b_count")
 
     local client_a = GameClient:new({ url = ws_url })
+    local client_b = GameClient:new({ url = ws_url })
     local ok, err = xpcall(function()
+        httpc.timeout = HTTP_TIMEOUT_TICKS
+
+        -- 重启后零玩家在内存：先验证对真正未加载的离线玩家 B 投递 pending_ops
+        local online_status, online_body = post_gm(game_admin_host, admin_secret, "online", {})
+        support.equal(online_status, 200, "重启后 POST /gm/online 应返回 200")
+        support.equal(online_body.result.online, 0)
+        support.equal(online_body.result.loaded, 0)
+
+        local inbox2_status, inbox2_body = post_gm(game_admin_host, admin_secret, "inbox_enqueue", {
+            player_id = expected_b_pid,
+            id = "smoke-inbox-grant-phase2",
+            kind = "demo_grant",
+            payload = { count = 5 },
+        })
+        support.equal(inbox2_status, 200, "重启后离线投递 POST /gm/inbox_enqueue 应返回 200")
+        support.equal(inbox2_body and inbox2_body.ok, true)
+        support.equal(inbox2_body.result.created, true)
+
+        -- 验证 A 停机存盘 + 重启加载持久化（延续 set_count=42 + EchoReq=43 -> 44）
         client_a:connect()
         local token_a = auth.sign_hmac("smoke_alice", os.time() + 300, auth_secret)
-        local login_frame, login_res = assert(client_a:login(token_a, {
+        local login_a_frame, login_a_res = assert(client_a:login(token_a, {
             client_version = "1.0.0",
             client_info = { platform = "test", device_id = "dev-a-restart", channel = "smoke" },
         }))
-        support.equal(login_frame.code, game_error.OK, "重启后 Client A 登录应成功")
-        support.equal(login_res.player_id, expected_pid, "重启后应保持同一 player_id")
+        support.equal(login_a_frame.code, game_error.OK, "重启后 Client A 登录应成功")
+        support.equal(login_a_res.player_id, expected_a_pid, "重启后应保持同一 player_id")
 
-        local echo3_frame, echo3 = assert(client_a:request("EchoReq", { message = "after-restart" }))
-        support.equal(echo3_frame.code, game_error.OK, "重启后 EchoRes code 应为 OK")
-        support.equal(echo3.player_id, expected_pid)
-        support.equal(echo3.message, "after-restart")
-        support.equal(echo3.count, 3, "停机存盘并重启后 Echo 计数应续接至 3")
-        support.equal(echo3.demo_item_name, expected_demo_name)
+        local echo_a_frame, echo_a = assert(client_a:request("EchoReq", { message = "after-restart-a" }))
+        support.equal(echo_a_frame.code, game_error.OK, "重启后 A EchoRes code 应为 OK")
+        support.equal(echo_a.player_id, expected_a_pid)
+        support.equal(echo_a.message, "after-restart-a")
+        support.equal(echo_a.count, expected_a_count + 1, "停机存盘并重启后 A Echo 计数应续接")
+        support.equal(echo_a.demo_item_name, expected_demo_name)
+
+        -- 验证 B：阶段 1 的 pending_ops 已在落盘后 ack 删除（不会重复发放），且阶段 2 离线投递的 +5 在登录时被拉取生效
+        client_b:connect()
+        local token_b = auth.sign_hmac("smoke_bob", os.time() + 300, auth_secret)
+        local login_b_frame, login_b_res = assert(client_b:login(token_b, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "dev-b-restart", channel = "smoke" },
+        }))
+        support.equal(login_b_frame.code, game_error.OK, "重启后 Client B 登录应成功")
+        support.equal(login_b_res.player_id, expected_b_pid)
+
+        local echo_b_frame, echo_b = assert(client_b:request("EchoReq", { message = "after-restart-b" }))
+        support.equal(echo_b_frame.code, game_error.OK, "重启后 B EchoRes code 应为 OK")
+        support.equal(
+            echo_b.count,
+            expected_b_count + 5 + 1,
+            "重启后 B 计数应精确等于阶段 1 持久值 + 阶段 2 离线 demo_grant(5) + 本次 Echo(1)"
+        )
+        support.equal(echo_b.demo_item_name, expected_demo_name)
     end, debug.traceback)
 
+    client_b:close()
     client_a:close()
     assert(ok, err)
     io.stderr:write("TWO_NODE_SMOKE_PHASE2_OK\n")
@@ -241,6 +725,8 @@ skynet.start(function()
         local phase = os.getenv("TEST_SMOKE_PHASE") or "1"
         local ws_url = assert(os.getenv("TEST_GATE_WS_URL"), "缺少 TEST_GATE_WS_URL")
         local auth_secret = assert(os.getenv("TEST_AUTH_SECRET"), "缺少 TEST_AUTH_SECRET")
+        local admin_secret = assert(os.getenv("TEST_ADMIN_SECRET"), "缺少 TEST_ADMIN_SECRET")
+        local data_dir = os.getenv("TEST_DATA_DIR") or "../../data"
         local gate_admin_host = os.getenv("TEST_GATE_ADMIN_HOST") or "127.0.0.1:19201"
         local game_admin_host = os.getenv("TEST_GAME_ADMIN_HOST") or "127.0.0.1:19202"
         local state_file = assert(os.getenv("TEST_STATE_FILE"), "缺少 TEST_STATE_FILE")
@@ -249,11 +735,20 @@ skynet.start(function()
         protocol.attach()
         game_error.attach()
 
-        local expected_demo_name = load_expected_demo_name()
+        local expected_demo_name = load_expected_demo_name(data_dir)
         if phase == "1" then
-            run_phase1(ws_url, auth_secret, gate_admin_host, game_admin_host, state_file, expected_demo_name)
+            run_phase1(
+                ws_url,
+                auth_secret,
+                admin_secret,
+                data_dir,
+                gate_admin_host,
+                game_admin_host,
+                state_file,
+                expected_demo_name
+            )
         elseif phase == "2" then
-            run_phase2(ws_url, auth_secret, state_file, expected_demo_name)
+            run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, state_file, expected_demo_name)
         else
             error("未知 TEST_SMOKE_PHASE: " .. tostring(phase))
         end

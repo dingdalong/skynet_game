@@ -66,6 +66,20 @@ function DemoModule:dump()
     }
 end
 
+---@param code string
+---@return table?
+function DemoModule:find_item_by_code(code)
+    if type(code) ~= "string" or code == "" then
+        return nil
+    end
+    local demo_table = datatable.get("demo")
+    local by_code = demo_table and demo_table.by_code
+    if type(by_code) ~= "table" then
+        return nil
+    end
+    return by_code[code]
+end
+
 ---@param req { message: string? }
 ---@return table? res
 ---@return integer? err_code

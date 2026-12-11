@@ -170,6 +170,11 @@ function GameConfig.game_env()
         env.node = { name = node_name }
     end
 
+    local data_dir = Loader.env("DATA_DIR")
+    if data_dir ~= nil then
+        env.data = { dir = data_dir }
+    end
+
     local auth_mode = Loader.env("AUTH_MODE")
     local auth_secret = Loader.secret_file("AUTH_SECRET_FILE", { field = "auth.secret" })
     if auth_mode ~= nil or auth_secret ~= nil then
@@ -317,7 +322,8 @@ function GameConfig.validate_game(config)
     end
     if config.data ~= nil then
         local data = Loader.table_field(config.data, "data")
-        Loader.string_field(data.dir, "data.dir")
+        data.dir = Loader.string_field(data.dir, "data.dir"):gsub("/+$", "")
+        assert(data.dir ~= "", "服务器配置 data.dir 路径无效")
     end
     if config.topology ~= nil then
         validate_topology(Loader.table_field(config.topology, "topology"))

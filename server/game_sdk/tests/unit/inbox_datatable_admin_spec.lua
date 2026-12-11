@@ -187,23 +187,24 @@ describe("game.inbox, game.datatable & service.admin", function()
         -- 命中缓存返回同一引用
         assert.are.equal(alpha_v1, dt.get("alpha"))
 
-        -- 2. 破坏 beta 尝试同时重载 alpha+beta -> 校验失败，alpha 也不得被发布
+        -- 2. 破坏 beta 尝试同时重载 alpha+beta -> 校验失败返回 nil, err，alpha 也不得被发布
         write_tmp("alpha.lua", "return { [1] = { id = 1, name = 'v2' } }\n")
         write_tmp("beta.lua", "return os.time()\n") -- 沙箱无 os 全局，执行必失败
-        assert.has_error(function()
-            dt.reload(tmp_dir, { "alpha", "beta" })
-        end)
+        local failed, fail_err = dt.reload(tmp_dir, { "alpha", "beta" })
+        assert.is_nil(failed)
+        assert.is_string(fail_err)
         assert.are.equal("v1", store.alpha.by_id[1].name)
         assert.are.equal(0, #reloaded_events)
 
         -- 3. 修复后单独重载 alpha -> beta 缓存保持，alpha 缓存失效并触发 on_reload
-        local reloaded = dt.reload(tmp_dir, { "alpha" }, {
+        local reloaded, reload_err = dt.reload(tmp_dir, { "alpha" }, {
             validators = {
                 alpha = function(raw)
                     return { by_id = raw, count = 2 }
                 end,
             },
         })
+        assert.is_nil(reload_err)
         assert.are.same({ "alpha" }, reloaded)
         assert.are.equal(1, #reloaded_events)
         assert.are.same({ "alpha" }, reloaded_events[1])
@@ -213,6 +214,215 @@ describe("game.inbox, game.datatable & service.admin", function()
         -- 4. detach 退订组播并清空缓存
         dt.detach()
         assert.is_true(unsubscribed)
+    end)
+
+    it("game.datatable 支持跨服务 reload（发现组播通道、datacheck 转换与校验失败原子回滚）", function()
+        local tmp_dir = string.format("/tmp/skynet_game_dt_xsvc_%d_%d", os.time(), math.random(100000, 999999))
+        assert(lfs.mkdir(tmp_dir))
+        local function write_tmp(name, content)
+            local f = assert(io.open(tmp_dir .. "/" .. name, "wb"))
+            assert(f:write(content))
+            f:close()
+        end
+        finally(function()
+            os.remove(tmp_dir .. "/demo.lua")
+            os.remove(tmp_dir .. "/extra.lua")
+            lfs.rmdir(tmp_dir)
+        end)
+
+        write_tmp("demo.lua", "return { [1001] = { id = 1001, code = 'alpha', name = 'Demo Alpha' } }\n")
+        write_tmp("extra.lua", "return { version = 1 }\n")
+
+        local store = {}
+        local loadtable_calls = 0
+        local dc_data = {}
+        local subscribers = {}
+        local publisher_confs = {}
+        local publish_calls = 0
+        local next_channel = 200
+
+        local deps = {
+            sharetable = {
+                loadtable = function(name, tbl)
+                    loadtable_calls = loadtable_calls + 1
+                    store[name] = table.deep_copy(tbl)
+                end,
+                query = function(name)
+                    return store[name] and table.deep_copy(store[name]) or nil
+                end,
+            },
+            datacenter = {
+                set = function(g, k, v)
+                    dc_data[g .. "." .. k] = v
+                end,
+                get = function(g, k)
+                    return dc_data[g .. "." .. k]
+                end,
+            },
+            multicast = {
+                new = function(conf)
+                    local ch_id = conf and conf.channel or nil
+                    if ch_id == nil then
+                        next_channel = next_channel + 1
+                        ch_id = next_channel
+                    elseif conf and conf.dispatch == nil then
+                        publisher_confs[#publisher_confs + 1] = conf
+                    end
+                    local ch = {
+                        channel = ch_id,
+                        dispatch = conf and conf.dispatch or nil,
+                    }
+                    function ch:subscribe()
+                        subscribers[ch_id] = subscribers[ch_id] or {}
+                        subscribers[ch_id][#subscribers[ch_id] + 1] = ch
+                    end
+
+                    function ch:unsubscribe()
+                        local list = subscribers[ch_id]
+                        if not list then
+                            return
+                        end
+                        for i = #list, 1, -1 do
+                            if list[i] == ch then
+                                table.remove(list, i)
+                            end
+                        end
+                    end
+
+                    function ch:publish(msg)
+                        publish_calls = publish_calls + 1
+                        for _, sub in ipairs(subscribers[ch_id] or {}) do
+                            if sub.dispatch then
+                                sub.dispatch(sub, 0, msg)
+                            end
+                        end
+                    end
+
+                    return ch
+                end,
+            },
+        }
+
+        local scope = Scope.new({
+            log = { failure = function() end },
+            ["game.datatable"] = false,
+            ["datacheck.demo"] = function(raw)
+                local out = { by_code = {} }
+                for id, row in pairs(raw) do
+                    if type(row) ~= "table" or type(row.name) ~= "string" or row.name == "" then
+                        return false, "missing_name:" .. tostring(id)
+                    end
+                    if out.by_code[row.code] ~= nil then
+                        return nil, "duplicate_code:" .. tostring(row.code)
+                    end
+                    out[id] = row
+                    out.by_code[row.code] = row
+                end
+                return out
+            end,
+            ["datacheck.extra"] = {
+                check = function(raw)
+                    assert(type(raw.version) == "number" and raw.version >= 1, "invalid_extra_version")
+                    return raw
+                end,
+            },
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        -- 模拟三个独立服务 VM：main（仅 load_dir）、agent（attach + on_reload）、login（attach + reload）
+        local function spawn_service_vm()
+            package.loaded["game.datatable"] = nil
+            local vm = require("game.datatable")
+            vm.set_deps(deps)
+            return vm
+        end
+
+        local main_dt = spawn_service_vm()
+        local agent_dt = spawn_service_vm()
+        local login_dt = spawn_service_vm()
+
+        local loaded = main_dt.load_dir(tmp_dir)
+        assert.are.same({ "demo", "extra" }, loaded)
+        assert.are.equal(201, dc_data["game.datatable_channel"])
+        assert.are.equal(2, loadtable_calls)
+
+        local agent_reloaded = {}
+        agent_dt.attach(function(names)
+            agent_reloaded[#agent_reloaded + 1] = names
+        end)
+        login_dt.attach()
+        assert.is_nil(login_dt._state.pub_channel)
+
+        local agent_demo_v1 = agent_dt.get("demo")
+        local login_demo_v1 = login_dt.get("demo")
+        assert.are.equal("Demo Alpha", agent_demo_v1[1001].name)
+        assert.are.equal(1001, agent_demo_v1.by_code.alpha.id)
+        assert.are.equal("Demo Alpha", login_demo_v1[1001].name)
+
+        -- 1. 跨服务（.login）合法重载：从 datacenter 发现通道并创建发布者，所有订阅服务缓存失效
+        write_tmp("demo.lua", "return { [1001] = { id = 1001, code = 'alpha', name = 'Demo Beta' } }\n")
+        write_tmp("extra.lua", "return { version = 2 }\n")
+        local reloaded, reload_err = login_dt.reload(tmp_dir)
+        assert.is_nil(reload_err)
+        assert.are.same({ "demo", "extra" }, reloaded)
+        assert.are.equal(1, #publisher_confs)
+        assert.are.equal(201, publisher_confs[1].channel)
+        assert.are.equal(1, publish_calls)
+        assert.are.equal(4, loadtable_calls)
+        assert.are.equal(1, #agent_reloaded)
+        assert.are.same({ "demo", "extra" }, agent_reloaded[1])
+        assert.are.equal("Demo Beta", agent_dt.get("demo")[1001].name)
+        assert.are.equal("Demo Beta", agent_dt.get("demo").by_code.alpha.name)
+        assert.are.equal("Demo Beta", login_dt.get("demo")[1001].name)
+        assert.are.equal(2, agent_dt.get("extra").version)
+
+        -- 2. 第 2 张表（extra）校验失败：零 sharetable 写入、零组播，demo 保持 v2 不被污染
+        local cached_demo_v2 = agent_dt.get("demo")
+        write_tmp("demo.lua", "return { [1001] = { id = 1001, code = 'alpha', name = 'Demo Gamma' } }\n")
+        write_tmp("extra.lua", "return { version = 0 }\n")
+        local r_fail1, err1 = login_dt.reload(tmp_dir)
+        assert.is_nil(r_fail1)
+        assert.is_truthy(err1 and err1:find("invalid_extra_version", 1, true))
+        assert.are.equal(4, loadtable_calls)
+        assert.are.equal(1, publish_calls)
+        assert.are.equal("Demo Beta", store.demo[1001].name)
+        assert.are.equal(cached_demo_v2, agent_dt.get("demo"))
+
+        -- 3. datacheck 返回 false, err 与 nil, err 均被拒绝且零发布
+        write_tmp("demo.lua", "return { [1001] = { id = 1001, code = 'alpha', name = '' } }\n")
+        local r_fail2, err2 = login_dt.reload(tmp_dir, { "demo" })
+        assert.is_nil(r_fail2)
+        assert.is_truthy(err2 and err2:find("missing_name:1001", 1, true))
+        assert.are.equal(4, loadtable_calls)
+        assert.are.equal(1, publish_calls)
+
+        write_tmp(
+            "demo.lua",
+            "return { [1001] = { id = 1001, code = 'dup', name = 'A' }, [1002] = { id = 1002, code = 'dup', name = 'B' } }\n"
+        )
+        local r_fail3, err3 = login_dt.reload(tmp_dir, { "demo" })
+        assert.is_nil(r_fail3)
+        assert.is_truthy(err3 and err3:find("duplicate_code:dup", 1, true))
+        assert.are.equal(4, loadtable_calls)
+        assert.are.equal(1, publish_calls)
+        assert.are.equal("Demo Beta", agent_dt.get("demo")[1001].name)
+
+        -- 4. 非法 names 参数返回 nil, err
+        local r_bad_empty, err_empty = login_dt.reload(tmp_dir, {})
+        assert.is_nil(r_bad_empty)
+        assert.is_string(err_empty)
+        local r_bad_name, err_name = login_dt.reload(tmp_dir, { "../secret" })
+        assert.is_nil(r_bad_name)
+        assert.is_string(err_name)
+        local r_bad_hash, err_hash = login_dt.reload(tmp_dir, { "demo", extra = true })
+        assert.is_nil(r_bad_hash)
+        assert.is_string(err_hash)
+
+        agent_dt.reset()
+        login_dt.reset()
+        main_dt.reset()
     end)
 
     it("service.admin 提供 /healthz、1s TTL 单飞 /metrics 与签名校验 POST /gm/:command", function()
@@ -433,5 +643,260 @@ describe("game.inbox, game.datatable & service.admin", function()
 
         assert.is_true(svc:close())
         assert.is_true(closed)
+    end)
+
+    it("service.admin 完整覆盖 GM 全状态码路径（401/400/403/404/409/500/502/504/200）与 /metrics 失败恢复", function()
+        local now_mono = 20.0
+        local now_unix = 1700002000
+        local secret = "admin-status-secret"
+        local metrics_mode = "timeout"
+        local metrics_calls = 0
+        local metrics_pause_co = nil
+
+        local fake_skynet = {
+            now = function()
+                return math.floor(now_mono * 100)
+            end,
+            wait = function()
+                coroutine.yield("metrics_wait")
+            end,
+            wakeup = function(co)
+                local ok, err = coroutine.resume(co)
+                assert(ok, err)
+            end,
+        }
+        local fake_rpc = {
+            call_timeout = function(_target, ticks, method)
+                assert.are.equal(500, ticks)
+                assert.are.equal("metrics", method)
+                metrics_calls = metrics_calls + 1
+                if metrics_mode == "timeout" then
+                    metrics_pause_co = coroutine.running()
+                    coroutine.yield("rpc_wait")
+                    return base_error.timeout
+                end
+                local reg = Metrics:new({ service = ".main" })
+                reg:define("skynet_service_up", "gauge", "Service up")
+                reg:set("skynet_service_up", { service = ".login" }, 1)
+                return base_error.succ, reg:export()
+            end,
+            call = function(_target, _method, command, args)
+                if command == "ok_envelope" then
+                    return base_error.succ, { ok = true, result = { online = 2, args = args } }
+                end
+                if command == "ok_plain" then
+                    return base_error.succ, { online = 3 }
+                end
+                if command == "bad_args" then
+                    return base_error.succ, { ok = false, code = 400, error = "missing content" }
+                end
+                if command == "forbidden" then
+                    return base_error.succ, { ok = false, code = 403, error = "forbidden in prod" }
+                end
+                if command == "not_found_code" then
+                    return base_error.succ, { ok = false, code = 404, error = "command not registered" }
+                end
+                if command == "not_found_status" then
+                    return base_error.succ, { ok = false, status = 404, error = "explicit 404" }
+                end
+                if command == "not_online" then
+                    return base_error.succ, { ok = false, code = 1005, error = "player not online" }
+                end
+                if command == "internal_err" then
+                    return base_error.succ, { ok = false, code = 500, error = "db failure" }
+                end
+                if command == "rpc_fail" then
+                    return base_error.call_fail
+                end
+                if command == "rpc_timeout" then
+                    return base_error.timeout
+                end
+                return base_error.succ, { ok = false, error = "unknown_command" }
+            end,
+        }
+
+        local FakeHttpServer = {}
+        FakeHttpServer.__index = FakeHttpServer
+        function FakeHttpServer:new(opts)
+            return setmetatable({ opts = opts }, FakeHttpServer)
+        end
+
+        function FakeHttpServer:start()
+            return 1, self.opts.host, self.opts.port
+        end
+
+        function FakeHttpServer:close() end
+
+        local scope = Scope.new({
+            log = { info = function() end, failure = function() end },
+            ["helper.http_server"] = false,
+            ["admin"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Admin = require("admin")
+        local svc = Admin:new()
+        svc:init({
+            gm_service = ".login",
+            deps = {
+                skynet = fake_skynet,
+                rpc = fake_rpc,
+                http_server_class = FakeHttpServer,
+                now_fn = function()
+                    return now_mono
+                end,
+                sign_now_fn = function()
+                    return now_unix
+                end,
+                cfg = {
+                    node = { name = "game" },
+                    admin = {
+                        enabled = true,
+                        host = "127.0.0.1",
+                        port = 19202,
+                        secret = secret,
+                        metrics_cache_sec = 1,
+                        metrics_timeout_ticks = 500,
+                        signature_window_sec = 60,
+                    },
+                },
+            },
+        })
+        local router = assert(svc.router)
+
+        local function call_gm(command, opts)
+            opts = opts or {}
+            local method = opts.method or "POST"
+            local path = opts.path or ("/gm/" .. command)
+            local body = opts.body or ""
+            local headers = opts.headers
+            if headers == nil then
+                headers = SignedRequest.sign(
+                    opts.sign_method or method,
+                    opts.sign_path or path,
+                    opts.sign_query or "",
+                    opts.sign_body or body,
+                    opts.sign_secret or secret,
+                    opts.ts or now_unix,
+                    opts.nonce or ("nonce-" .. command .. "-" .. tostring(math.random(100000, 999999)))
+                )
+            end
+            local fn, params = router:match("POST", path)
+            return assert(fn)({
+                method = method,
+                raw_url = path,
+                path = path,
+                raw_query = "",
+                query = {},
+                headers = headers,
+                body = body,
+                params = assert(params),
+            })
+        end
+
+        -- 1. 401 全路径：缺签名、错签名、过期时间戳、路径篡改、方法篡改、重放 Nonce、缺 secret
+        assert.are.equal(401, call_gm("ok_envelope", { headers = {} }).status)
+        assert.are.equal(401, call_gm("ok_envelope", { sign_secret = "wrong-secret" }).status)
+        assert.are.equal(401, call_gm("ok_envelope", { ts = now_unix - 120 }).status)
+        assert.are.equal(401, call_gm("kick_all", { sign_path = "/gm/online" }).status)
+        assert.are.equal(401, call_gm("ok_envelope", { sign_method = "GET" }).status)
+
+        local replay_headers = SignedRequest.sign("POST", "/gm/ok_envelope", "", "{}", secret, now_unix, "fixed-nonce")
+        assert.are.equal(200, call_gm("ok_envelope", { body = "{}", headers = replay_headers }).status)
+        local replay_res = call_gm("ok_envelope", { body = "{}", headers = replay_headers })
+        assert.are.equal(401, replay_res.status)
+        assert.are.equal("replay_nonce", cjson.decode(replay_res.body).error)
+
+        local no_secret_svc = Admin:new()
+        no_secret_svc:init({
+            gm_service = ".login",
+            deps = {
+                skynet = fake_skynet,
+                rpc = fake_rpc,
+                http_server_class = FakeHttpServer,
+                sign_now_fn = function()
+                    return now_unix
+                end,
+                cfg = {
+                    node = { name = "game" },
+                    admin = { enabled = true, host = "127.0.0.1", port = 19203, secret = nil },
+                },
+            },
+        })
+        local ns_fn, ns_params = no_secret_svc.router:match("POST", "/gm/online")
+        local ns_headers = SignedRequest.sign("POST", "/gm/online", "", "", "any", now_unix, "ns-1")
+        local ns_res = assert(ns_fn)({
+            method = "POST",
+            raw_url = "/gm/online",
+            path = "/gm/online",
+            raw_query = "",
+            query = {},
+            headers = ns_headers,
+            body = "",
+            params = assert(ns_params),
+        })
+        assert.are.equal(401, ns_res.status)
+        assert.are.equal("missing_secret", cjson.decode(ns_res.body).error)
+
+        -- 2. 400 非法 JSON 与非对象 JSON（数组/标量）及 GM BAD_REQUEST
+        assert.are.equal(400, call_gm("ok_envelope", { body = "{bad" }).status)
+        assert.are.equal(400, call_gm("ok_envelope", { body = "[1,2,3]" }).status)
+        assert.are.equal(400, call_gm("ok_envelope", { body = '"hello"' }).status)
+        local res_400 = call_gm("bad_args", { body = "{}" })
+        assert.are.equal(400, res_400.status)
+        assert.are.same({ ok = false, code = 400, error = "missing content" }, cjson.decode(res_400.body))
+
+        -- 3. 403 / 404 / 409 / 500 / 502 / 504
+        local res_403 = call_gm("forbidden")
+        assert.are.equal(403, res_403.status)
+        assert.are.equal(403, cjson.decode(res_403.body).code)
+
+        assert.are.equal(404, call_gm("not_found_code").status)
+        assert.are.equal(404, call_gm("not_found_status").status)
+        assert.are.equal(404, call_gm("unregistered_cmd").status)
+
+        local res_409 = call_gm("not_online")
+        assert.are.equal(409, res_409.status)
+        assert.are.same({ ok = false, code = 1005, error = "player not online" }, cjson.decode(res_409.body))
+
+        assert.are.equal(500, call_gm("internal_err").status)
+        assert.are.equal(502, call_gm("rpc_fail").status)
+        assert.are.equal(504, call_gm("rpc_timeout").status)
+
+        -- 4. 200（保留已有 ok=true 封装，非封装结果自动包一层 { ok = true, result = ... }）
+        local res_env = call_gm("ok_envelope", { body = '{"k":1}' })
+        assert.are.equal(200, res_env.status)
+        assert.are.same({ ok = true, result = { online = 2, args = { k = 1 } } }, cjson.decode(res_env.body))
+
+        local res_plain = call_gm("ok_plain")
+        assert.are.equal(200, res_plain.status)
+        assert.are.same({ ok = true, result = { online = 3 } }, cjson.decode(res_plain.body))
+
+        -- 5. GET /metrics 单飞超时双方都收到 503，不缓存失败并在恢复后返回合法 Prometheus 文本
+        local m_fn = assert(router:match("GET", "/metrics"))
+        local r1, r2
+        local co1 = coroutine.create(function()
+            r1 = m_fn({ method = "GET", path = "/metrics", headers = {}, body = "", params = {} })
+        end)
+        local co2 = coroutine.create(function()
+            r2 = m_fn({ method = "GET", path = "/metrics", headers = {}, body = "", params = {} })
+        end)
+        assert.are.equal("rpc_wait", select(2, coroutine.resume(co1)))
+        assert.are.equal("metrics_wait", select(2, coroutine.resume(co2)))
+        assert.is_true(coroutine.resume(assert(metrics_pause_co)))
+        assert.are.equal(1, metrics_calls)
+        assert.are.equal(503, r1.status)
+        assert.are.equal(503, r2.status)
+        assert.are.equal("metrics_timeout", cjson.decode(r1.body).error)
+
+        metrics_mode = "ok"
+        local r3 = m_fn({ method = "GET", path = "/metrics", headers = {}, body = "", params = {} })
+        assert.are.equal(2, metrics_calls)
+        assert.are.equal(200, r3.status)
+        assert.are.equal("text/plain; version=0.0.4; charset=utf-8", r3.headers["Content-Type"])
+        assert.is_truthy(r3.body:find("# TYPE skynet_service_up gauge", 1, true))
+        assert.is_truthy(r3.body:find('skynet_service_up{service=".login"} 1', 1, true))
     end)
 end)

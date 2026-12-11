@@ -60,7 +60,8 @@ local AUTH_TIMEOUT_GRACE_SEC = 5
 ---@field rr_cursor integer 登录选节点轮询游标
 ---@field frames_in_total integer 累计收帧计数（O(1)）
 ---@field frames_out_total integer 累计发帧计数（O(1)）
----@field kicks_total table<string, integer> 按 reason 名称分桶的累计踢人计数（O(1)）
+---@field kicks_total table<string, integer> 按 ErrorCode 名称分桶的累计踢人计数（O(1)）
+---@field errors_total table<string, integer> 按 ErrorCode 名称分桶的累计错误响应计数（O(1)）
 ---@field now_fn (fun(): number)? 可选单调秒级时钟函数（便于单测注入）
 local Gate = class()
 
@@ -157,6 +158,21 @@ local function resolve_client_ip(peer_addr, headers, trust_proxy)
     return peer_ip
 end
 
+---@param reason integer|string|nil
+---@return string
+local function normalize_kick_reason(reason)
+    if type(reason) == "number" then
+        return game_error.name(reason)
+    end
+    if type(reason) == "string" and reason ~= "" then
+        local code = game_error[reason]
+        if type(code) == "number" then
+            return game_error.name(code)
+        end
+    end
+    return "UNKNOWN"
+end
+
 function Gate:ctor()
     self.config = nil
     self.node_name = "gate"
@@ -190,6 +206,7 @@ function Gate:ctor()
     self.frames_in_total = 0
     self.frames_out_total = 0
     self.kicks_total = {}
+    self.errors_total = {}
     self.now_fn = nil
 end
 
@@ -210,10 +227,29 @@ function Gate:_close_unstarted_fd(fd)
     end
 end
 
----@param reason_name string
-function Gate:_record_kick(reason_name)
-    local label = (type(reason_name) == "string" and reason_name ~= "") and reason_name or "UNKNOWN"
+---@param reason integer|string|nil
+---@return string
+function Gate:_record_kick(reason)
+    local label = normalize_kick_reason(reason)
     self.kicks_total[label] = (self.kicks_total[label] or 0) + 1
+    return label
+end
+
+---@param code integer
+function Gate:_record_error(code)
+    local label = game_error.name(code)
+    self.errors_total[label] = (self.errors_total[label] or 0) + 1
+end
+
+---@param fd integer
+---@param code integer
+---@param seq integer
+---@param sid integer
+---@param message string?
+---@return boolean
+function Gate:_send_error(fd, code, seq, sid, message)
+    self:_record_error(code)
+    return self:_send_frame(fd, protocol.encode_error(code, seq, sid, message))
 end
 
 ---@param fd integer
@@ -320,8 +356,7 @@ function Gate:_kick_local(session, reason_code, fatal, message, notify_agent, fo
         return
     end
     local fd = session.fd
-    local reason_name = game_error.name(reason_code)
-    self:_record_kick(reason_name)
+    local reason_name = self:_record_kick(reason_code)
     if not force_shutdown then
         local frame = protocol.encode_push("KickPush", {
             reason = reason_code,
@@ -381,7 +416,7 @@ end
 function Gate:_handle_ping(session, seq, payload)
     local ok_body, body = pcall(protocol.decode_payload, "PingReq", payload)
     if not ok_body or type(body) ~= "table" then
-        self:_send_frame(session.fd, protocol.encode_error(game_error.BAD_REQUEST, seq, 0, "invalid PingReq"))
+        self:_send_error(session.fd, game_error.BAD_REQUEST, seq, 0, "invalid PingReq")
         self:_handle_violation(session, "invalid PingReq")
         return
     end
@@ -407,10 +442,7 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res)
         network_rpc.invalidate(game_node)
         pcall(nodes.reconnect, game_node)
         if session:cancel_auth(self:_now()) then
-            self:_send_frame(
-                session.fd,
-                protocol.encode_error(game_error.SERVER_BUSY, seq, 0, "login service unavailable")
-            )
+            self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "login service unavailable")
         end
         return
     end
@@ -421,7 +453,7 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res)
         local err_msg = (type(res) == "table" and type(res.error) == "string" and res.error ~= "") and res.error
             or "authentication failed"
         if session:cancel_auth(self:_now()) then
-            self:_send_frame(session.fd, protocol.encode_error(err_code, seq, 0, err_msg))
+            self:_send_error(session.fd, err_code, seq, 0, err_msg)
         end
         return
     end
@@ -432,10 +464,7 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res)
     if type(player_id) ~= "string" or player_id == "" or type(agent_service) ~= "string" or agent_service == "" then
         log.failure("ws_gate", "auth", "login 返回缺少 player_id 或 agent_service")
         if session:cancel_auth(self:_now()) then
-            self:_send_frame(
-                session.fd,
-                protocol.encode_error(game_error.INTERNAL_ERROR, seq, 0, "invalid login response")
-            )
+            self:_send_error(session.fd, game_error.INTERNAL_ERROR, seq, 0, "invalid login response")
         end
         return
     end
@@ -471,19 +500,19 @@ end
 function Gate:_handle_login(session, seq, payload, now)
     local ok_body, body = pcall(protocol.decode_payload, "LoginReq", payload)
     if not ok_body or type(body) ~= "table" then
-        self:_send_frame(session.fd, protocol.encode_error(game_error.BAD_REQUEST, seq, 0, "invalid LoginReq"))
+        self:_send_error(session.fd, game_error.BAD_REQUEST, seq, 0, "invalid LoginReq")
         self:_handle_violation(session, "invalid LoginReq")
         return
     end
 
     local game_node = self:_pick_game_node()
     if not game_node then
-        self:_send_frame(session.fd, protocol.encode_error(game_error.SERVER_BUSY, seq, 0, "no healthy game node"))
+        self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "no healthy game node")
         return
     end
 
     if not session:begin_auth(now) then
-        self:_send_frame(session.fd, protocol.encode_error(game_error.BUSY, seq, 0, "authentication in progress"))
+        self:_send_error(session.fd, game_error.BUSY, seq, 0, "authentication in progress")
         return
     end
 
@@ -509,14 +538,14 @@ end
 function Gate:_handle_reconnect(session, seq, payload, now)
     local ok_body, body = pcall(protocol.decode_payload, "ReconnectReq", payload)
     if not ok_body or type(body) ~= "table" then
-        self:_send_frame(session.fd, protocol.encode_error(game_error.BAD_REQUEST, seq, 0, "invalid ReconnectReq"))
+        self:_send_error(session.fd, game_error.BAD_REQUEST, seq, 0, "invalid ReconnectReq")
         self:_handle_violation(session, "invalid ReconnectReq")
         return
     end
 
     local player_id = body.player_id
     if type(player_id) ~= "string" or player_id == "" then
-        self:_send_frame(session.fd, protocol.encode_error(game_error.BAD_REQUEST, seq, 0, "player_id required"))
+        self:_send_error(session.fd, game_error.BAD_REQUEST, seq, 0, "player_id required")
         self:_handle_violation(session, "missing player_id")
         return
     end
@@ -524,12 +553,12 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     local game_node = route.locate(player_id, self.topology)
     local liveness = self.game_liveness[game_node]
     if liveness and not liveness.healthy then
-        self:_send_frame(session.fd, protocol.encode_error(game_error.SERVER_BUSY, seq, 0, "game node unavailable"))
+        self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "game node unavailable")
         return
     end
 
     if not session:begin_auth(now) then
-        self:_send_frame(session.fd, protocol.encode_error(game_error.BUSY, seq, 0, "authentication in progress"))
+        self:_send_error(session.fd, game_error.BUSY, seq, 0, "authentication in progress")
         return
     end
 
@@ -565,33 +594,33 @@ function Gate:_on_message(fd, msg, msgtype)
     local now = self:_now()
 
     if msgtype ~= "binary" then
-        self:_send_frame(fd, protocol.encode_error(game_error.BAD_REQUEST, 0, 0, "binary frame required"))
+        self:_send_error(fd, game_error.BAD_REQUEST, 0, 0, "binary frame required")
         self:_handle_violation(session, "non-binary websocket frame")
         return
     end
 
     if type(msg) ~= "string" or #msg > self.max_frame_bytes then
-        self:_send_frame(fd, protocol.encode_error(game_error.PAYLOAD_TOO_LARGE, 0, 0, "payload too large"))
+        self:_send_error(fd, game_error.PAYLOAD_TOO_LARGE, 0, 0, "payload too large")
         self:_handle_violation(session, "payload too large")
         return
     end
 
     local frame, dec_err = protocol.decode_frame(msg)
     if not frame then
-        self:_send_frame(fd, protocol.encode_error(game_error.BAD_REQUEST, 0, 0, dec_err or "invalid frame"))
+        self:_send_error(fd, game_error.BAD_REQUEST, 0, 0, dec_err or "invalid frame")
         self:_handle_violation(session, dec_err or "invalid frame")
         return
     end
 
     local seq = frame.seq
     if type(seq) ~= "number" or seq <= 0 or seq % 1 ~= 0 then
-        self:_send_frame(fd, protocol.encode_error(game_error.BAD_REQUEST, 0, 0, "invalid seq"))
+        self:_send_error(fd, game_error.BAD_REQUEST, 0, 0, "invalid seq")
         self:_handle_violation(session, "invalid seq")
         return
     end
 
     if frame.code ~= 0 then
-        self:_send_frame(fd, protocol.encode_error(game_error.BAD_REQUEST, seq, 0, "invalid request code"))
+        self:_send_error(fd, game_error.BAD_REQUEST, seq, 0, "invalid request code")
         self:_handle_violation(session, "invalid request code")
         return
     end
@@ -599,21 +628,21 @@ function Gate:_on_message(fd, msg, msgtype)
     local msg_id = frame.id
     local msg_name = type(msg_id) == "number" and protocol.name_of(msg_id) or nil
     if not msg_name or not protocol.is_request(msg_name) then
-        self:_send_frame(fd, protocol.encode_error(game_error.BAD_REQUEST, seq, 0, "unknown request"))
+        self:_send_error(fd, game_error.BAD_REQUEST, seq, 0, "unknown request")
         self:_handle_violation(session, "unknown request")
         return
     end
 
     -- 包括 PingReq 在内的全部请求均受单连接令牌桶限流保护。
     if not session:allow_packet(now) then
-        self:_send_frame(fd, protocol.encode_error(game_error.RATE_LIMITED, seq, 0, "rate limited"))
+        self:_send_error(fd, game_error.RATE_LIMITED, seq, 0, "rate limited")
         return
     end
 
     session:touch(now)
 
     if session.state == "authing" then
-        self:_send_frame(fd, protocol.encode_error(game_error.BUSY, seq, 0, "authentication in progress"))
+        self:_send_error(fd, game_error.BUSY, seq, 0, "authentication in progress")
         return
     end
 
@@ -631,13 +660,13 @@ function Gate:_on_message(fd, msg, msgtype)
             self:_handle_reconnect(session, seq, frame.payload or "", now)
             return
         end
-        self:_send_frame(fd, protocol.encode_error(game_error.UNAUTHORIZED, seq, 0, "unauthorized"))
+        self:_send_error(fd, game_error.UNAUTHORIZED, seq, 0, "unauthorized")
         return
     end
 
     if session.state == "online" then
         if msg_name == "LoginReq" or msg_name == "ReconnectReq" then
-            self:_send_frame(fd, protocol.encode_error(game_error.BAD_REQUEST, seq, 0, "already authenticated"))
+            self:_send_error(fd, game_error.BAD_REQUEST, seq, 0, "already authenticated")
             return
         end
         network_rpc.send(
@@ -943,15 +972,7 @@ function Gate:kick(_, gate_boot, session_id, frame, reason_name)
     if not session or session.closed then
         return false
     end
-    local label
-    if type(reason_name) == "string" and reason_name ~= "" then
-        label = reason_name
-    elseif type(reason_name) == "number" then
-        label = game_error.name(reason_name)
-    else
-        label = "REMOTE_KICK"
-    end
-    self:_record_kick(label)
+    local label = self:_record_kick(reason_name)
     local fd = session.fd
     if type(frame) == "string" and #frame > 0 then
         self:_send_frame(fd, frame)
@@ -970,12 +991,16 @@ function Gate:metrics(service_label)
     reg:define("gate_frames_in_total", "counter", "Total inbound WebSocket frames received by gate")
     reg:define("gate_frames_out_total", "counter", "Total outbound WebSocket frames sent by gate")
     reg:define("gate_kicks_total", "counter", "Total WebSocket connections kicked by gate")
+    reg:define("gate_errors_total", "counter", "Total protocol and auth error frames sent by gate")
 
     reg:set("gate_connections_active", nil, self.active_count)
     reg:inc("gate_frames_in_total", nil, self.frames_in_total)
     reg:inc("gate_frames_out_total", nil, self.frames_out_total)
     for reason_name, count in pairs(self.kicks_total) do
         reg:inc("gate_kicks_total", { reason = reason_name }, count)
+    end
+    for code_name, count in pairs(self.errors_total) do
+        reg:inc("gate_errors_total", { code = code_name }, count)
     end
     return reg:export()
 end

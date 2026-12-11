@@ -19,9 +19,18 @@ local route = require("game.route")
 local clock = require("game.clock")
 local push = require("game.push")
 local audit = require("game.audit")
+local Gm = require("game.gm")
+local inbox = require("game.inbox")
 
 local GATE_CHECK_INTERVAL_SEC = 5
 local ONLINE_QUERY_TIMEOUT_TICKS = 150
+local GM_FANOUT_TIMEOUT_TICKS = 300
+local VALID_LOG_LEVELS = {
+    debug = true,
+    info = true,
+    warn = true,
+    error = true,
+}
 
 ---@class game.GateLivenessEntry
 ---@field gate_node string
@@ -46,6 +55,7 @@ local ONLINE_QUERY_TIMEOUT_TICKS = 150
 ---@field in_flight_accounts table<string, boolean>
 ---@field gate_check_timer_id integer?
 ---@field topology_hash string?
+---@field gm game.Gm?
 ---@field login_ok_total integer
 ---@field login_fail_total integer
 local Login = class()
@@ -123,6 +133,21 @@ local function gate_key(gate_node, gate_service)
     return gate_node .. "\0" .. gate_service
 end
 
+---@param value any
+---@return integer?
+local function to_exact_integer(value)
+    if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+        return nil
+    end
+    return math.tointeger(value)
+end
+
+---@param name any
+---@return boolean
+local function is_valid_table_name(name)
+    return type(name) == "string" and name:match("^[%a_][%w_]*$") ~= nil
+end
+
 ---@param list table?
 ---@return table<string, boolean>
 local function normalize_whitelist(list)
@@ -155,6 +180,7 @@ function Login:ctor()
     self.in_flight_accounts = {}
     self.gate_check_timer_id = nil
     self.topology_hash = nil
+    self.gm = nil
     self.login_ok_total = 0
     self.login_fail_total = 0
 end
@@ -172,6 +198,8 @@ function Login:init()
     self.login_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
     self.timer = Timer:new({ log_tag = "login" })
     self.topology_hash = route.topology_hash(self.config.topology)
+    self.gm = Gm:new()
+    self:_register_gm_commands()
     self.gate_check_timer_id = self.timer:every(GATE_CHECK_INTERVAL_SEC, self, "_check_stale_gates")
 
     ---@diagnostic disable-next-line: missing-parameter
@@ -210,14 +238,25 @@ function Login:_agent_target(game_node, agent_service)
     return network_rpc.remote(game_node, "@" .. agent_service)
 end
 
+---@return table<string, network.RpcAddress>
+function Login:_all_agent_targets()
+    local targets = {}
+    local topology = self.config.topology
+    local multi_node = #topology.game_nodes > 1
+    for n = 1, #topology.game_nodes do
+        local node_name = topology.game_nodes[n]
+        for i = 1, topology.agents_per_game do
+            local svc_name = "agent_" .. i
+            local key = multi_node and (node_name .. "." .. svc_name) or svc_name
+            targets[key] = self:_agent_target(node_name, svc_name)
+        end
+    end
+    return targets
+end
+
 ---@return { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }
 function Login:_query_online_stats()
-    local targets = {}
-    local count = self.config.topology.agents_per_game
-    for i = 1, count do
-        local name = "agent_" .. i
-        targets[name] = "." .. name
-    end
+    local targets = self:_all_agent_targets()
     local results = network_rpc.select_call(targets, ONLINE_QUERY_TIMEOUT_TICKS, "online")
     local total_online = 0
     local total_loaded = 0
@@ -540,34 +579,13 @@ function Login:maintenance(_, enabled, opts)
     return table.deep_copy(self.maintenance_state)
 end
 
----@param _ base.CommandContext?
----@param account_or_player_id string
----@param ban_until integer
----@return table
-function Login:set_ban(_, account_or_player_id, ban_until)
-    if type(account_or_player_id) ~= "string" or account_or_player_id == "" then
-        return { ok = false, error = "account_or_player_id required" }
-    end
-    local until_ts = tonumber(ban_until)
-    if type(until_ts) ~= "number" or until_ts % 1 ~= 0 or until_ts < 0 then
-        return { ok = false, error = "ban_until must be non-negative integer" }
-    end
-    until_ts = math.tointeger(until_ts) or 0
-
-    local code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account_or_player_id })
-    if code ~= base_error.succ then
-        return { ok = false, error = "account query failed" }
-    end
-    if not acc then
-        code, acc = network_rpc.call(".database", "find_one", "accounts", { player_id = account_or_player_id })
-        if code ~= base_error.succ then
-            return { ok = false, error = "account query failed" }
-        end
-    end
-    if not acc then
-        return { ok = false, error = "account not found" }
-    end
-
+---@param acc table
+---@param until_ts integer
+---@param message string?
+---@return boolean ok
+---@return integer? err_code
+---@return string? err_msg
+function Login:_commit_ban(acc, until_ts, message)
     local upd_code, matched = network_rpc.call_no_timeout(
         ".database",
         "update_fields",
@@ -577,11 +595,11 @@ function Login:set_ban(_, account_or_player_id, ban_until)
         { upsert = false }
     )
     if upd_code ~= base_error.succ or matched ~= 1 then
-        return { ok = false, error = "update ban_until failed" }
+        return false, game_error.INTERNAL_ERROR, "update ban_until failed"
     end
 
     if until_ts > clock.now() and type(acc.player_id) == "string" and acc.player_id ~= "" then
-        push.kick(acc.player_id, game_error.KICK_BANNED, true, "account banned")
+        push.kick(acc.player_id, game_error.KICK_BANNED, true, message or "account banned")
     end
 
     audit.emit("ban", {
@@ -589,6 +607,44 @@ function Login:set_ban(_, account_or_player_id, ban_until)
         player_id = acc.player_id,
         ban_until = until_ts,
     })
+    return true
+end
+
+---@param _ base.CommandContext?
+---@param account_or_player_id string
+---@param ban_until integer
+---@param message string?
+---@return table
+function Login:set_ban(_, account_or_player_id, ban_until, message)
+    if type(account_or_player_id) ~= "string" or account_or_player_id == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "account_or_player_id required" }
+    end
+    local until_ts = to_exact_integer(ban_until)
+    if until_ts == nil or until_ts < 0 then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "ban_until must be non-negative integer" }
+    end
+    if message ~= nil and type(message) ~= "string" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "message must be a string" }
+    end
+
+    local code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account_or_player_id })
+    if code ~= base_error.succ then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "account query failed" }
+    end
+    if not acc then
+        code, acc = network_rpc.call(".database", "find_one", "accounts", { player_id = account_or_player_id })
+        if code ~= base_error.succ then
+            return { ok = false, code = game_error.INTERNAL_ERROR, error = "account query failed" }
+        end
+    end
+    if not acc then
+        return { ok = false, code = game_error.NOT_FOUND, error = "account not found" }
+    end
+
+    local ok, err_code, err_msg = self:_commit_ban(acc, until_ts, message)
+    if not ok then
+        return { ok = false, code = err_code, error = err_msg }
+    end
 
     return {
         ok = true,
@@ -604,72 +660,472 @@ function Login:online_count(_)
     return self:_query_online_stats()
 end
 
----@param _ base.CommandContext
+function Login:_register_gm_commands()
+    local gm = assert(self.gm)
+    local specs = {
+        { name = "online",        method = "_gm_online",        desc = "Query online and loaded player counts across all agents" },
+        { name = "kick",          method = "_gm_kick",          desc = "Kick a specific player by player_id" },
+        { name = "kick_all",      method = "_gm_kick_all",      desc = "Kick all online players across all agents" },
+        { name = "broadcast",     method = "_gm_broadcast",     desc = "Broadcast SystemNoticePush to all players" },
+        { name = "ban",           method = "_gm_ban",           desc = "Ban or unban an account by account or player_id" },
+        { name = "maintenance",   method = "_gm_maintenance",   desc = "Toggle maintenance mode and whitelist" },
+        { name = "reload_data",   method = "_gm_reload_data",   desc = "Atomically validate and reload data tables" },
+        { name = "log_level",     method = "_gm_log_level",     desc = "Change log level across all services on this node" },
+        { name = "clock_offset",  method = "_gm_clock_offset",  desc = "Adjust logical clock offset (non-prod only)" },
+        { name = "player_cmd",    method = "_gm_player_cmd",    desc = "Invoke a registered module.gm command on a player" },
+        { name = "inbox_enqueue", method = "_gm_inbox_enqueue", desc = "Enqueue an idempotent pending_ops item" },
+    }
+    for i = 1, #specs do
+        local spec = specs[i]
+        local method_name = spec.method
+        gm:register_server(spec.name, {
+            desc = spec.desc,
+            -- 通过方法名动态分派以兼容热修替换 Login 方法。
+            handler = function(args, ctx)
+                return self[method_name](self, args, ctx)
+            end,
+        })
+    end
+end
+
+---@param _args table
+---@return table
+function Login:_gm_online(_args)
+    return { ok = true, result = self:_query_online_stats() }
+end
+
+---@param args table
+---@return table
+function Login:_gm_kick(args)
+    local pid = args.player_id
+    if type(pid) ~= "string" or pid == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "player_id required" }
+    end
+    local reason = game_error.KICK_ADMIN
+    if args.reason ~= nil then
+        local parsed_reason = to_exact_integer(args.reason)
+        if parsed_reason == nil then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "reason must be an integer" }
+        end
+        reason = parsed_reason
+    end
+    if args.fatal ~= nil and type(args.fatal) ~= "boolean" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "fatal must be a boolean" }
+    end
+    local fatal = args.fatal ~= false
+    if args.message ~= nil and type(args.message) ~= "string" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "message must be a string" }
+    end
+    local message = args.message or "kicked by admin"
+
+    local game_node, agent_service = route.locate(pid, self.config.topology)
+    local target = self:_agent_target(game_node, agent_service)
+    local rpc_code, kicked = network_rpc.call(target, "kick", pid, reason, fatal, message)
+    if rpc_code ~= base_error.succ then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "kick rpc failed" }
+    end
+    return {
+        ok = true,
+        result = {
+            player_id = pid,
+            kicked = kicked == true,
+        },
+    }
+end
+
+---@param args table
+---@return table
+function Login:_gm_kick_all(args)
+    local reason = game_error.KICK_ADMIN
+    if args.reason ~= nil then
+        local parsed_reason = to_exact_integer(args.reason)
+        if parsed_reason == nil then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "reason must be an integer" }
+        end
+        reason = parsed_reason
+    end
+    if args.fatal ~= nil and type(args.fatal) ~= "boolean" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "fatal must be a boolean" }
+    end
+    local fatal = args.fatal ~= false
+    if args.message ~= nil and type(args.message) ~= "string" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "message must be a string" }
+    end
+    local message = args.message or "kicked by admin"
+
+    local targets = self:_all_agent_targets()
+    local results = network_rpc.select_call(targets, GM_FANOUT_TIMEOUT_TICKS, "kick_all", reason, fatal, message)
+    local total_kicked = 0
+    local succeeded = 0
+    local failed = 0
+    for name, item in pairs(results) do
+        if item.code == base_error.succ and type(item.value) == "table" then
+            succeeded = succeeded + 1
+            total_kicked = total_kicked + (item.value.kicked or 0)
+        else
+            failed = failed + 1
+            log.warn("login", "gm_kick_all", "踢出所有玩家失败 agent=%s code=%s", name, tostring(item.code))
+        end
+    end
+    if failed > 0 and succeeded == 0 then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "kick_all rpc failed" }
+    end
+    return {
+        ok = true,
+        result = {
+            kicked = total_kicked,
+        },
+    }
+end
+
+---@param args table
+---@return table
+function Login:_gm_broadcast(args)
+    if args.title ~= nil and type(args.title) ~= "string" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "title must be a string" }
+    end
+    if type(args.content) ~= "string" or args.content == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "content required" }
+    end
+    local code = push.broadcast("SystemNoticePush", {
+        title = args.title or "",
+        content = args.content,
+    })
+    if code ~= nil and code ~= base_error.succ then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "broadcast failed" }
+    end
+    return { ok = true, result = { broadcast = true } }
+end
+
+---@param args table
+---@return table
+function Login:_gm_ban(args)
+    local has_account = args.account ~= nil
+    local has_player_id = args.player_id ~= nil
+    if not has_account and not has_player_id then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "account or player_id required" }
+    end
+    if has_account and (type(args.account) ~= "string" or args.account == "") then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "account must be a non-empty string" }
+    end
+    if has_player_id and (type(args.player_id) ~= "string" or args.player_id == "") then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "player_id must be a non-empty string" }
+    end
+
+    local until_ts = to_exact_integer(args.ban_until)
+    if until_ts == nil or until_ts < 0 then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "ban_until must be a non-negative integer" }
+    end
+    if args.message ~= nil and type(args.message) ~= "string" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "message must be a string" }
+    end
+
+    local code, acc
+    if has_account then
+        code, acc = network_rpc.call(".database", "find_one", "accounts", { account = args.account })
+    else
+        code, acc = network_rpc.call(".database", "find_one", "accounts", { player_id = args.player_id })
+    end
+    if code ~= base_error.succ then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "account query failed" }
+    end
+    if not acc then
+        return { ok = false, code = game_error.NOT_FOUND, error = "account not found" }
+    end
+    if has_account and has_player_id and acc.player_id ~= args.player_id then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "account and player_id mismatch" }
+    end
+
+    local ok, err_code, err_msg = self:_commit_ban(acc, until_ts, args.message)
+    if not ok then
+        return { ok = false, code = err_code, error = err_msg }
+    end
+    return {
+        ok = true,
+        result = {
+            account = acc.account,
+            player_id = acc.player_id,
+            ban_until = until_ts,
+        },
+    }
+end
+
+---@param args table
+---@return table
+function Login:_gm_maintenance(args)
+    if type(args.enabled) ~= "boolean" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "enabled must be a boolean" }
+    end
+    local maintain_at
+    if args.maintain_at ~= nil then
+        maintain_at = to_exact_integer(args.maintain_at)
+        if maintain_at == nil or maintain_at < 0 then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "maintain_at must be a non-negative integer" }
+        end
+    end
+    if args.whitelist ~= nil then
+        if type(args.whitelist) ~= "table" then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "whitelist must be a table" }
+        end
+        for k, v in pairs(args.whitelist) do
+            local valid_array = type(k) == "number" and math.type(k) == "integer" and type(v) == "string" and v ~= ""
+            local valid_set = type(k) == "string" and k ~= "" and type(v) == "boolean"
+            if not (valid_array or valid_set) then
+                return { ok = false, code = game_error.BAD_REQUEST, error = "whitelist contains invalid entry" }
+            end
+        end
+    end
+    if args.notify ~= nil and type(args.notify) ~= "boolean" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "notify must be a boolean" }
+    end
+    if args.title ~= nil and type(args.title) ~= "string" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "title must be a string" }
+    end
+    if args.content ~= nil and type(args.content) ~= "string" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "content must be a string" }
+    end
+
+    local state = self:maintenance(nil, args.enabled, {
+        maintain_at = maintain_at,
+        whitelist = args.whitelist,
+    })
+
+    if args.notify == true and type(args.content) == "string" and args.content ~= "" then
+        push.broadcast("SystemNoticePush", {
+            title = args.title or "",
+            content = args.content,
+        })
+    end
+
+    return { ok = true, result = state }
+end
+
+---@param args table
+---@return table
+function Login:_gm_reload_data(args)
+    local names = args.names
+    if names ~= nil then
+        if type(names) ~= "table" or #names == 0 then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "names must be a non-empty array" }
+        end
+        local total_keys = 0
+        for k, v in pairs(names) do
+            total_keys = total_keys + 1
+            if
+                type(k) ~= "number"
+                or math.type(k) ~= "integer"
+                or k < 1
+                or k > #names
+                or not is_valid_table_name(v)
+            then
+                return { ok = false, code = game_error.BAD_REQUEST, error = "names must contain valid table names" }
+            end
+        end
+        if total_keys ~= #names then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "names must be a dense array" }
+        end
+    end
+
+    local data_dir = self.config and self.config.data and self.config.data.dir
+    if type(data_dir) ~= "string" or data_dir == "" then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "data.dir not configured" }
+    end
+
+    local ok_reload, reloaded_or_err, extra_err = pcall(datatable.reload, data_dir, names)
+    if not ok_reload then
+        return { ok = false, code = game_error.BAD_REQUEST, error = tostring(reloaded_or_err) }
+    end
+    if reloaded_or_err == nil or reloaded_or_err == false then
+        return { ok = false, code = game_error.BAD_REQUEST, error = tostring(extra_err or "reload_data failed") }
+    end
+    return {
+        ok = true,
+        result = {
+            reloaded = reloaded_or_err,
+        },
+    }
+end
+
+---@param args table
+---@return table
+function Login:_gm_log_level(args)
+    local level = args.level
+    if type(level) ~= "string" or not VALID_LOG_LEVELS[level] then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "level must be debug, info, warn, or error" }
+    end
+    local rpc_code, res = network_rpc.call(".main", "set_log_level", level)
+    if rpc_code ~= base_error.succ then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "set_log_level rpc failed" }
+    end
+    return {
+        ok = true,
+        result = type(res) == "table" and res or { level = level },
+    }
+end
+
+---@param args table
+---@return table
+function Login:_gm_clock_offset(args)
+    local env_name = self.config and self.config.runtime and self.config.runtime.env
+    if env_name == "prod" or type(env_name) ~= "string" or env_name == "" then
+        return { ok = false, code = game_error.FORBIDDEN, error = "clock_offset forbidden in prod" }
+    end
+
+    local offset_sec = to_exact_integer(args.offset_sec)
+    if offset_sec == nil then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "offset_sec must be an integer" }
+    end
+    if args.trigger_rollover ~= nil and type(args.trigger_rollover) ~= "boolean" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "trigger_rollover must be a boolean" }
+    end
+    local trigger_rollover = args.trigger_rollover ~= false
+
+    clock.set_offset(offset_sec, env_name)
+
+    local targets = self:_all_agent_targets()
+    local results = network_rpc.select_call(
+        targets,
+        GM_FANOUT_TIMEOUT_TICKS,
+        "set_clock_offset",
+        offset_sec,
+        trigger_rollover
+    )
+    local updated = 0
+    local failed = 0
+    local rolled_day = 0
+    local rolled_week = 0
+    for name, item in pairs(results) do
+        if item.code == base_error.succ and type(item.value) == "table" and item.value.ok == true then
+            updated = updated + 1
+            rolled_day = rolled_day + (item.value.rolled_day or 0)
+            rolled_week = rolled_week + (item.value.rolled_week or 0)
+        else
+            failed = failed + 1
+            log.warn("login", "gm_clock_offset", "同步时钟偏移失败 agent=%s code=%s", name, tostring(item.code))
+        end
+    end
+    if failed > 0 and updated == 0 then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "set_clock_offset rpc failed" }
+    end
+    return {
+        ok = true,
+        result = {
+            offset_sec = clock.get_offset(),
+            now = clock.now(),
+            agents_updated = updated,
+            rolled_day = rolled_day,
+            rolled_week = rolled_week,
+        },
+    }
+end
+
+---@param args table
+---@return table
+function Login:_gm_player_cmd(args)
+    local pid = args.player_id
+    if type(pid) ~= "string" or pid == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "player_id required" }
+    end
+    local sub_cmd = args.command
+    if type(sub_cmd) ~= "string" or sub_cmd == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "command required" }
+    end
+    if args.args ~= nil and type(args.args) ~= "table" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "args must be a table" }
+    end
+
+    local game_node, agent_service = route.locate(pid, self.config.topology)
+    local target = self:_agent_target(game_node, agent_service)
+    local rpc_code, res = network_rpc.call(target, "player_gm", pid, sub_cmd, args.args or {})
+    if rpc_code ~= base_error.succ then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "player_gm rpc failed" }
+    end
+    if type(res) ~= "table" then
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "invalid player_gm response" }
+    end
+    return res
+end
+
+---@param args table
+---@return table
+function Login:_gm_inbox_enqueue(args)
+    local pid = args.player_id
+    if type(pid) ~= "string" or pid == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "player_id required" }
+    end
+    local kind = args.kind
+    if type(kind) ~= "string" or kind == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "kind required" }
+    end
+    local op_id = args.id
+    if op_id ~= nil then
+        if type(op_id) ~= "string" or op_id == "" then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "id must be a non-empty string" }
+        end
+    else
+        op_id = "gm-" .. crypto.random_hex(16)
+    end
+    if args.payload ~= nil and type(args.payload) ~= "table" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "payload must be a table" }
+    end
+    local ttl_sec
+    if args.ttl_sec ~= nil then
+        ttl_sec = to_exact_integer(args.ttl_sec)
+        if ttl_sec == nil or ttl_sec < 1 then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "ttl_sec must be a positive integer" }
+        end
+    end
+
+    local ok_enq, doc_or_err, created = pcall(inbox.enqueue, pid, {
+        id = op_id,
+        kind = kind,
+        payload = args.payload or {},
+        ttl_sec = ttl_sec,
+    })
+    if not ok_enq then
+        log.failure(
+            "login",
+            "gm_inbox_enqueue",
+            string.format("player_id=%s kind=%s err=%s", pid, kind, tostring(doc_or_err))
+        )
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = tostring(doc_or_err) }
+    end
+    return {
+        ok = true,
+        result = {
+            id = op_id,
+            player_id = pid,
+            kind = kind,
+            created = created == true,
+        },
+    }
+end
+
+---@param ctx base.CommandContext?
 ---@param command string
 ---@param args table?
 ---@return table
-function Login:gm_execute(_, command, args)
+function Login:gm_execute(ctx, command, args)
     if type(command) ~= "string" or command == "" then
-        return { ok = false, error = "gm command required" }
+        return { ok = false, code = game_error.BAD_REQUEST, error = "gm command required" }
     end
-    local params = type(args) == "table" and args or {}
-    audit.emit("gm", {
-        command = command,
-        args = params,
+    if args ~= nil and type(args) ~= "table" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "gm args must be a table" }
+    end
+    local ok, res = assert(self.gm):execute_server(command, args or {}, {
+        source = type(ctx) == "table" and ctx.source or nil,
     })
-
-    if command == "online" then
-        return { ok = true, result = self:_query_online_stats() }
-    end
-
-    if command == "kick" then
-        local pid = params.player_id
-        if type(pid) ~= "string" or pid == "" then
-            return { ok = false, error = "player_id required" }
+    if not ok then
+        if res == "unknown_command" then
+            return { ok = false, code = game_error.NOT_FOUND, error = "unknown_command" }
         end
-        local reason = tonumber(params.reason) or game_error.KICK_ADMIN
-        local fatal = params.fatal ~= false
-        local message = type(params.message) == "string" and params.message or "kicked by admin"
-        push.kick(pid, math.tointeger(reason) or game_error.KICK_ADMIN, fatal, message)
-        return { ok = true, result = { player_id = pid, kicked = true } }
+        log.failure("login", "gm_execute", string.format("command=%s err=%s", command, tostring(res)))
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = tostring(res) }
     end
-
-    if command == "broadcast" then
-        local title = type(params.title) == "string" and params.title or ""
-        local content = type(params.content) == "string" and params.content or ""
-        if content == "" then
-            return { ok = false, error = "content required" }
-        end
-        push.broadcast("SystemNoticePush", {
-            title = title,
-            content = content,
-        })
-        return { ok = true, result = { broadcast = true } }
-    end
-
-    if command == "maintenance" then
-        local state = self:maintenance(nil, params.enabled == true, {
-            maintain_at = params.maintain_at,
-            whitelist = params.whitelist,
-        })
-        return { ok = true, result = state }
-    end
-
-    if command == "ban" then
-        return self:set_ban(nil, params.account or params.player_id, params.ban_until or 0)
-    end
-
-    if type(params.player_id) == "string" and params.player_id ~= "" then
-        local game_node, agent_service = route.locate(params.player_id, self.config.topology)
-        local target = self:_agent_target(game_node, agent_service)
-        local rpc_code, res = network_rpc.call(target, "player_gm", params.player_id, command, params)
-        if rpc_code ~= base_error.succ then
-            return { ok = false, error = "player_gm rpc failed" }
-        end
+    if type(res) == "table" and type(res.ok) == "boolean" then
         return res
     end
-
-    return { ok = false, error = "unknown_command" }
+    return { ok = true, result = res }
 end
 
 ---@param service_label string

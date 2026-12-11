@@ -1,6 +1,8 @@
 local class = require("class")
+local cjson = require("cjson.safe")
 local base_error = require("base_error")
 local protobuf = require("helper.protobuf")
+local Metrics = require("helper.metrics")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
 local clock = require("game.clock")
@@ -98,9 +100,13 @@ local function setup_agent(opts)
     opts = opts or {}
     -- 2024-01-07 12:00:00 +08:00
     local now_sec = opts.now_sec or 1704600000
+    local hpc_ns = opts.hpc_ns or 1000000000
+    local hpc_step_ns = opts.hpc_step_ns or 0
     local db_players = opts.db_players or {}
     local pending_ops = opts.pending_ops or {}
     local gate_events = {}
+    local rpc_calls = {}
+    local audits = {}
     local forked_tasks = {}
     local defer_fork = opts.defer_fork == true
     local fail_save_pids = opts.fail_save_pids or {}
@@ -108,7 +114,7 @@ local function setup_agent(opts)
     local db_update_calls = 0
 
     local cfg = {
-        runtime = { env = "dev" },
+        runtime = { env = opts.env or "dev" },
         node = { name = "game" },
         topology = { game_nodes = { "game" }, agents_per_game = 2 },
         calendar = { tz_offset_sec = 8 * 3600, reset_offset_sec = 0 },
@@ -132,6 +138,7 @@ local function setup_agent(opts)
 
     -- 准备真实 data/demo.lua 供 DemoModule 读取
     local shared_tables = {}
+    local multicast_subs = {}
     datatable.set_deps({
         sharetable = {
             loadtable = function(name, data)
@@ -143,12 +150,29 @@ local function setup_agent(opts)
         },
         multicast = {
             new = function(o)
-                return {
-                    channel = (o and o.channel) or 1,
-                    subscribe = function() end,
-                    unsubscribe = function() end,
-                    publish = function() end,
+                local ch_id = (o and o.channel) or 1
+                local ch = {
+                    channel = ch_id,
+                    dispatch = o and o.dispatch or nil,
                 }
+                function ch:subscribe()
+                    multicast_subs[ch_id] = multicast_subs[ch_id] or {}
+                    multicast_subs[ch_id][#multicast_subs[ch_id] + 1] = ch
+                end
+
+                function ch:unsubscribe()
+                    multicast_subs[ch_id] = nil
+                end
+
+                function ch:publish(msg)
+                    for _, sub in ipairs(multicast_subs[ch_id] or {}) do
+                        if sub.dispatch then
+                            sub.dispatch(sub, 0, msg)
+                        end
+                    end
+                end
+
+                return ch
             end,
         },
         datacenter = {
@@ -172,6 +196,11 @@ local function setup_agent(opts)
             now = function()
                 return now_sec * 100
             end,
+            hpc = function()
+                local cur = hpc_ns
+                hpc_ns = hpc_ns + hpc_step_ns
+                return cur
+            end,
             fork = function(fn)
                 if defer_fork then
                     forked_tasks[#forked_tasks + 1] = fn
@@ -193,6 +222,11 @@ local function setup_agent(opts)
         end,
         log = { info = function() end, warn = function() end, failure = function() end },
         ["etc.cfg"] = cfg,
+        ["game.audit"] = {
+            emit = function(event, fields)
+                audits[#audits + 1] = { event = event, fields = fields }
+            end,
+        },
         ["helper.protobuf"] = {
             load = protobuf.load,
             encode = protobuf.encode,
@@ -207,6 +241,7 @@ local function setup_agent(opts)
         ["helper.timer"] = FakeTimer,
         ["network.rpc"] = {
             call = function(target, cmd, col, filter)
+                rpc_calls[#rpc_calls + 1] = { target = target, cmd = cmd, arg1 = col, arg2 = filter }
                 if target == ".database" and cmd == "find_one" and col == "players" then
                     if db_find_hook then
                         db_find_hook(filter.player_id)
@@ -307,8 +342,19 @@ local function setup_agent(opts)
         db_players = db_players,
         pending_ops = pending_ops,
         gate_events = gate_events,
+        rpc_calls = rpc_calls,
+        audits = audits,
         fail_save_pids = fail_save_pids,
         collect_delivered_frames = collect_delivered_frames,
+        publish_datatable_reload = function(names)
+            for _, list in pairs(multicast_subs) do
+                for i = 1, #list do
+                    if list[i].dispatch then
+                        list[i].dispatch(list[i], 0, { names = names })
+                    end
+                end
+            end
+        end,
         clear_events = function()
             for i = #gate_events, 1, -1 do
                 gate_events[i] = nil
@@ -774,5 +820,279 @@ describe("agent service", function()
         assert.is_false(close_ok)
         assert.are.equal(22, env.db_players["100002"].modules.demo.echo_count)
         assert.are.equal(0, env.service:online({}).loaded)
+    end)
+
+    it("客户端 GmReq 权限门控（默认 403、is_gm/client_enabled 放行、严禁服级 GM 转发）与审计", function()
+        local env = setup_agent({ gm_client_enabled = false })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 两个玩家登录：100001 普通玩家，100002 普通玩家
+        assert.is_true(env.service:login({}, {
+            player_id = "100001",
+            account = "alice",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+            is_gm = false,
+        }).ok)
+        assert.is_true(env.service:login({}, {
+            player_id = "100002",
+            account = "bob",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 1,
+            is_gm = false,
+        }).ok)
+
+        local function send_gm(pid, session_id, seq, command, args_json)
+            env.clear_events()
+            env.service:client(
+                {},
+                pid,
+                "gate",
+                "gate",
+                "boot-1",
+                session_id,
+                protocol.id_of("GmReq"),
+                seq,
+                protocol.encode_payload("GmReq", {
+                    command = command,
+                    args_json = args_json or "",
+                })
+            )
+            return env.collect_delivered_frames()
+        end
+
+        -- 1. 默认关闭且无 GM 权限 -> 403 FORBIDDEN
+        local f_forbid = send_gm("100001", 1, 10, "set_count", '{"count":9}')
+        assert.are.equal(1, #f_forbid)
+        assert.are.equal(game_error.FORBIDDEN, f_forbid[1].frame.code)
+        assert.are.equal("GmRes", f_forbid[1].name)
+        assert.are.equal(0, env.service.players["100001"].modules.demo.echo_count)
+
+        -- 2. 赋予 player.flags.is_gm = true -> 即使 client_enabled=false 也放行自身 module.gm
+        env.service.players["100001"].flags.is_gm = true
+        local f_ok = send_gm("100001", 1, 11, "set_count", '{"count":42,"player_id":"100002"}')
+        assert.are.equal(1, #f_ok)
+        assert.are.equal(0, f_ok[1].frame.code)
+        assert.are.equal("GmRes", f_ok[1].name)
+        local gm_body = protocol.decode_payload("GmRes", f_ok[1].frame.payload)
+        assert.are.same({ echo_count = 42 }, cjson.decode(gm_body.result_json))
+        -- 仅修改发起者自身，绝不影响 100002
+        assert.are.equal(42, env.service.players["100001"].modules.demo.echo_count)
+        assert.are.equal(0, env.service.players["100002"].modules.demo.echo_count)
+
+        -- 3. 尝试经客户端 GmReq 调用服级命令（kick_all / ban / reload_data / maintenance）-> 404 且绝不转发 .login
+        local rpc_count_before = #env.rpc_calls
+        for _, forbidden_cmd in ipairs({ "kick_all", "ban", "maintenance", "reload_data", "clock_offset" }) do
+            local f_srv = send_gm("100001", 1, 12, forbidden_cmd, "{}")
+            assert.are.equal(1, #f_srv)
+            assert.are.equal(game_error.NOT_FOUND, f_srv[1].frame.code)
+        end
+        assert.are.equal(rpc_count_before, #env.rpc_calls)
+
+        -- 4. 非法 args_json -> 400 BAD_REQUEST
+        local f_bad_json = send_gm("100001", 1, 13, "set_count", "{not-json")
+        assert.are.equal(1, #f_bad_json)
+        assert.are.equal(game_error.BAD_REQUEST, f_bad_json[1].frame.code)
+
+        -- 5. 开启 client_enabled=true 时普通玩家也可调用自身 module.gm（空 args_json 按 {} 处理）
+        env.cfg.gm.client_enabled = true
+        local f_dev_ok = send_gm("100002", 2, 14, "demo.set_count", '{"count":7}')
+        assert.are.equal(1, #f_dev_ok)
+        assert.are.equal(0, f_dev_ok[1].frame.code)
+        assert.are.equal(7, env.service.players["100002"].modules.demo.echo_count)
+
+        -- 审计事件记录完整
+        local gm_client_audits = 0
+        for i = 1, #env.audits do
+            if env.audits[i].event == "gm_client" then
+                gm_client_audits = gm_client_audits + 1
+            end
+        end
+        assert.is_true(gm_client_audits >= 8)
+    end)
+
+    it("kick_all、set_clock_offset 跨天推送、datatable 重载回调与 O(1) 有界基数指标导出", function()
+        local env = setup_agent({
+            hpc_ns = 1000000000,
+            hpc_step_ns = 5000000, -- 每次调用递增 5ms
+            gm_client_enabled = false,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 登录玩家 100001（在线）与 100002（在线后断线进入 grace）
+        assert.is_true(env.service:login({}, {
+            player_id = "100001",
+            account = "alice",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        }).ok)
+        assert.is_true(env.service:login({}, {
+            player_id = "100002",
+            account = "bob",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 1,
+        }).ok)
+
+        -- 触发配表重载组播回调
+        env.publish_datatable_reload({ "demo" })
+        assert.are.equal(1, env.service.datatable_reloads)
+
+        -- 客户端成功 EchoReq + 业务失败 EchoReq + 未知 msg_id（多随机 ID 归并到 __unknown__）+ 禁止 GmReq
+        env.service:client(
+            {},
+            "100001",
+            "gate",
+            "gate",
+            "boot-1",
+            1,
+            protocol.id_of("EchoReq"),
+            2,
+            protocol.encode_payload("EchoReq", { message = "hi" })
+        )
+        env.service:client(
+            {},
+            "100001",
+            "gate",
+            "gate",
+            "boot-1",
+            1,
+            protocol.id_of("EchoReq"),
+            3,
+            protocol.encode_payload("EchoReq", { message = "" })
+        )
+        env.service:client({}, "100001", "gate", "gate", "boot-1", 1, 0x11111111, 4, "")
+        env.service:client({}, "100001", "gate", "gate", "boot-1", 1, 0x22222222, 5, "")
+        env.service:client(
+            {},
+            "100001",
+            "gate",
+            "gate",
+            "boot-1",
+            1,
+            protocol.id_of("GmReq"),
+            6,
+            protocol.encode_payload("GmReq", { command = "set_count", args_json = "{}" })
+        )
+
+        -- 触发 100002 进入 grace，然后验证 set_clock_offset 立即向在线的 100001 推送 NewDayPush
+        env.service:disconnect({}, "100002", "gate", "gate", "boot-1", 2)
+        env.clear_events()
+
+        -- prod 拒绝 set_clock_offset
+        env.cfg.runtime.env = "prod"
+        local r_prod = env.service:set_clock_offset({}, 86400, true)
+        assert.is_false(r_prod.ok)
+        assert.are.equal(game_error.FORBIDDEN, r_prod.code)
+        assert.are.equal(0, clock.get_offset())
+        env.cfg.runtime.env = "dev"
+
+        -- dev 推进 +86400s -> 100001 立刻收到 NewDayPush，daily_echo_count 归零
+        assert.are.equal(1, env.service.players["100001"].modules.demo.daily_echo_count)
+        local r_clk = env.service:set_clock_offset({}, 86400, true)
+        assert.is_true(r_clk.ok)
+        assert.are.equal(86400, clock.get_offset())
+        assert.are.equal(1, r_clk.rolled_day)
+        assert.are.equal(0, env.service.players["100001"].modules.demo.daily_echo_count)
+        local day_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #day_frames)
+        assert.are.equal("NewDayPush", day_frames[1].name)
+
+        -- 触发一次成功存盘与一次失败存盘
+        assert.is_true(env.service.players["100001"]:flush_save())
+        env.service.players["100001"].modules.demo:mark_dirty()
+        env.fail_save_pids["100001"] = true
+        assert.is_false(env.service.players["100001"]:flush_save())
+        env.fail_save_pids["100001"] = nil
+
+        -- 检查完整 7 组 O(1) 有界基数指标与 Prometheus 文本渲染
+        local families = env.service:metrics(".agent_1")
+        local by_name = {}
+        for i = 1, #families do
+            by_name[families[i].name] = families[i]
+        end
+
+        assert.is_not_nil(by_name.agent_players_online)
+        assert.is_not_nil(by_name.agent_players_loaded)
+        assert.is_not_nil(by_name.agent_requests_total)
+        assert.is_not_nil(by_name.agent_request_errors_total)
+        assert.is_not_nil(by_name.agent_request_duration_seconds_sum)
+        assert.is_not_nil(by_name.agent_pushes_total)
+        assert.is_not_nil(by_name.agent_saves_total)
+
+        assert.are.equal(1, by_name.agent_players_online.samples[1].value)
+        assert.are.equal(2, by_name.agent_players_loaded.samples[1].value)
+        assert.is_true(by_name.agent_pushes_total.samples[1].value >= 1)
+
+        -- 校验 agent_requests_total 仅含有限标签：EchoReq(2), GmReq(1), __unknown__(2)
+        local req_counts = {}
+        for _, s in ipairs(by_name.agent_requests_total.samples) do
+            req_counts[s.labels.msg] = s.value
+        end
+        assert.are.same({ EchoReq = 2, GmReq = 1, __unknown__ = 2 }, req_counts)
+
+        -- 校验 agent_request_errors_total 标签使用 ErrorCode 枚举名
+        local err_counts = {}
+        for _, s in ipairs(by_name.agent_request_errors_total.samples) do
+            err_counts[s.labels.msg .. ":" .. s.labels.code] = s.value
+        end
+        assert.are.same({
+            ["EchoReq:DEMO_INVALID_TEXT"] = 1,
+            ["GmReq:FORBIDDEN"] = 1,
+            ["__unknown__:NOT_FOUND"] = 2,
+        }, err_counts)
+
+        -- 校验 agent_request_duration_seconds_sum 非零累加
+        local dur_by_msg = {}
+        for _, s in ipairs(by_name.agent_request_duration_seconds_sum.samples) do
+            dur_by_msg[s.labels.msg] = s.value
+        end
+        assert.is_true(dur_by_msg.EchoReq > 0)
+        assert.is_true(dur_by_msg.__unknown__ > 0)
+
+        -- 校验 Prometheus 文本渲染有效且无未知 msg_id 泄漏
+        local rendered = Metrics.render(families)
+        assert.is_truthy(rendered:find("agent_players_online", 1, true))
+        assert.is_truthy(rendered:find('agent_requests_total{msg="EchoReq"', 1, true))
+        assert.is_truthy(rendered:find('agent_request_errors_total{code="DEMO_INVALID_TEXT",msg="EchoReq"', 1, true))
+        assert.is_truthy(rendered:find("agent_request_duration_seconds_sum", 1, true))
+        assert.is_truthy(rendered:find("agent_pushes_total", 1, true))
+        assert.is_truthy(rendered:find('agent_saves_total{service=".agent_1",status="ok"} 1', 1, true))
+        assert.is_truthy(rendered:find('agent_saves_total{service=".agent_1",status="fail"} 1', 1, true))
+        assert.is_nil(rendered:find("0x11111111", 1, true))
+
+        -- kick_all 踢出所有在线玩家并清空 fatal resume_token
+        env.clear_events()
+        local ka = env.service:kick_all({}, game_error.KICK_ADMIN, true, "server maint")
+        assert.are.same({ kicked = 1 }, ka)
+        assert.are.equal("grace", env.service.players["100001"].state)
+        assert.is_nil(env.service.players["100001"].resume_token)
+        assert.is_nil(env.service.players["100002"].resume_token)
+        assert.are.equal(0, env.service:online({}).online)
+        local kick_ev
+        for i = 1, #env.gate_events do
+            if env.gate_events[i].cmd == "kick" then
+                kick_ev = env.gate_events[i]
+            end
+        end
+        assert.is_not_nil(kick_ev)
+        assert.are.equal("KICK_ADMIN", kick_ev.args[4])
     end)
 end)

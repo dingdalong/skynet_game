@@ -125,6 +125,9 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         gm:register_server("boom", function()
             error("simulated failure")
         end)
+        gm:register_server("soft_fail", function()
+            return { ok = false, code = 400, error = "bad_param" }
+        end)
         gm:register_player("set_count", { module = "demo", method = "gm_set_count", desc = "set echo count" })
 
         assert.is_true(gm:has_server("reload_data"))
@@ -144,23 +147,32 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         assert.is_false(ok_err)
         assert.is_truthy(err_msg:find("simulated failure", 1, true))
 
+        local ok_soft, soft_res = gm:execute_server("soft_fail", { x = 1 }, { actor = "ops" })
+        assert.is_true(ok_soft)
+        assert.are.same({ ok = false, code = 400, error = "bad_param" }, soft_res)
+
         local ok_unk, err_unk = gm:execute_server("nope", {}, { actor = "ops" })
         assert.is_false(ok_unk)
         assert.are.equal("unknown_command", err_unk)
 
-        -- 三次调用全部产生合法 JSON 审计日志
-        assert.are.equal(3, #logged)
-        for index = 1, 3 do
+        -- 四次调用全部产生合法 JSON 审计日志，软失败准确标记 ok=false/code/error
+        assert.are.equal(4, #logged)
+        for index = 1, 4 do
             assert.are.equal("audit", logged[index].tag)
             local decoded = assert(cjson.decode(logged[index].msg))
             assert.are.equal("gm", decoded.event)
             assert.is_number(decoded.ts)
         end
+        local soft_audit = assert(cjson.decode(logged[3].msg))
+        assert.is_false(soft_audit.fields.ok)
+        assert.are.equal(400, soft_audit.fields.code)
+        assert.are.equal("bad_param", soft_audit.fields.error)
 
         local summary = gm:list()
-        assert.are.equal(2, #summary.server)
+        assert.are.equal(3, #summary.server)
         assert.are.equal("boom", summary.server[1].name)
         assert.are.equal("reload_data", summary.server[2].name)
+        assert.are.equal("soft_fail", summary.server[3].name)
         assert.are.equal(1, #summary.player)
         assert.are.equal("set_count", summary.player[1].name)
     end)

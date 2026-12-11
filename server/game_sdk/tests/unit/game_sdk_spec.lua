@@ -120,6 +120,40 @@ describe("game_sdk", function()
                 admin = { enabled = true, port = nil },
             })
         end, "admin.port")
+
+        -- DATA_DIR 环境变量覆盖 data.dir 并规范化尾斜杠，拒绝无效根路径
+        local Loader = require("config.loader")
+        local orig_env = Loader.env
+        local orig_secret_file = Loader.secret_file
+        finally(function()
+            Loader.env = orig_env
+            Loader.secret_file = orig_secret_file
+        end)
+        local fake_env = {
+            DATA_DIR = "/tmp/skynet_game_data///",
+            NODE_NAME = "game",
+        }
+        Loader.env = function(key)
+            return fake_env[key]
+        end
+        Loader.secret_file = function()
+            return nil
+        end
+        local parsed_game_env = game_config.game_env()
+        assert.are.same({ dir = "/tmp/skynet_game_data///" }, parsed_game_env.data)
+        local overridden_data = game_config.build(defaults, {
+            auth = { required = false },
+            admin = { port = 19202 },
+        }, nil, parsed_game_env)
+        assert.are.equal("/tmp/skynet_game_data", overridden_data.data.dir)
+
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                data = { dir = "///" },
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "data.dir")
     end)
 
     it("database.game 预建 4 个集合与有序索引，并在 dev 环境拦截未登记集合写入", function()

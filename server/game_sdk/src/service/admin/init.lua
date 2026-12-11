@@ -5,11 +5,70 @@ local HttpRouter = require("helper.http_router")
 local HttpServer = require("helper.http_server")
 local Metrics = require("helper.metrics")
 local SignedRequest = require("game.signed_request")
+local game_error = require("game.error")
 
 local PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 local DEFAULT_METRICS_CACHE_SEC = 1
 local DEFAULT_METRICS_TIMEOUT_TICKS = 500
 local DEFAULT_SIGNATURE_WINDOW_SEC = 60
+
+local ERROR_NAME_TO_HTTP_STATUS = {
+    BAD_REQUEST = 400,
+    UNAUTHORIZED = 401,
+    FORBIDDEN = 403,
+    NOT_FOUND = 404,
+    SESSION_EXPIRED = 410,
+    PAYLOAD_TOO_LARGE = 413,
+    RATE_LIMITED = 429,
+    INTERNAL_ERROR = 500,
+    SERVER_BUSY = 503,
+    BUSY = 409,
+    BANNED = 403,
+    MAINTENANCE = 503,
+    NOT_ONLINE = 409,
+}
+
+local EXTRA_CODE_TO_HTTP_STATUS = {
+    [1001] = 409, -- BUSY
+    [1003] = 403, -- BANNED
+    [1004] = 503, -- MAINTENANCE
+    [1005] = 409, -- NOT_ONLINE
+}
+
+---@param res table
+---@return integer
+local function resolve_gm_error_status(res)
+    local explicit = type(res.status) == "number" and math.tointeger(res.status) or nil
+    if explicit ~= nil and explicit >= 100 and explicit <= 599 then
+        return explicit
+    end
+    local code = type(res.code) == "number" and math.tointeger(res.code) or nil
+    if code ~= nil then
+        if game_error._state.attached then
+            local mapped = ERROR_NAME_TO_HTTP_STATUS[game_error.name(code)]
+            if mapped ~= nil then
+                return mapped
+            end
+        end
+        if code >= 400 and code <= 599 then
+            return code
+        end
+        local extra = EXTRA_CODE_TO_HTTP_STATUS[code]
+        if extra ~= nil then
+            return extra
+        end
+    end
+    if res.error == "unknown_command" then
+        return 404
+    end
+    return 400
+end
+
+---@class game_sdk.MetricsFlight
+---@field waiters thread[]
+---@field ok boolean
+---@field body string?
+---@field err string?
 
 ---@class game_sdk.AdminDeps: helper.HttpServerDeps
 ---@field rpc table?
@@ -34,11 +93,7 @@ local DEFAULT_SIGNATURE_WINDOW_SEC = 60
 ---@field metrics_timeout_ticks integer
 ---@field metrics_cache_body string?
 ---@field metrics_cache_expire number
----@field metrics_inflight boolean
----@field metrics_waiters thread[]?
----@field metrics_last_ok boolean
----@field metrics_last_body string?
----@field metrics_last_err string?
+---@field metrics_flight game_sdk.MetricsFlight?
 ---@field _deps game_sdk.AdminDeps?
 local Admin = class()
 
@@ -54,11 +109,7 @@ function Admin:ctor()
     self.metrics_timeout_ticks = DEFAULT_METRICS_TIMEOUT_TICKS
     self.metrics_cache_body = nil
     self.metrics_cache_expire = 0
-    self.metrics_inflight = false
-    self.metrics_waiters = nil
-    self.metrics_last_ok = false
-    self.metrics_last_body = nil
-    self.metrics_last_err = nil
+    self.metrics_flight = nil
     self._deps = nil
 end
 
@@ -96,21 +147,28 @@ function Admin:_handle_metrics()
     end
 
     local skynet = self:_skynet()
-    if self.metrics_inflight then
+    local inflight = self.metrics_flight
+    if inflight ~= nil then
         local co = coroutine.running()
-        self.metrics_waiters[#self.metrics_waiters + 1] = co
+        inflight.waiters[#inflight.waiters + 1] = co
         skynet.wait(co)
-        if self.metrics_last_ok and self.metrics_last_body ~= nil then
-            return HttpServer.text_response(200, self.metrics_last_body, PROMETHEUS_CONTENT_TYPE)
+        if inflight.ok and inflight.body ~= nil then
+            return HttpServer.text_response(200, inflight.body, PROMETHEUS_CONTENT_TYPE)
         end
         return HttpServer.json_response(503, {
             ok = false,
-            error = self.metrics_last_err or "metrics_unavailable",
+            error = inflight.err or "metrics_unavailable",
         })
     end
 
-    self.metrics_inflight = true
-    self.metrics_waiters = {}
+    ---@type game_sdk.MetricsFlight
+    local flight = {
+        waiters = {},
+        ok = false,
+        body = nil,
+        err = nil,
+    }
+    self.metrics_flight = flight
 
     local rpc = self:_rpc()
     local ok, err_or_reason, rendered = xpcall(function()
@@ -125,35 +183,31 @@ function Admin:_handle_metrics()
     end, debug.traceback)
 
     if ok and err_or_reason == nil and type(rendered) == "string" then
-        self.metrics_last_ok = true
-        self.metrics_last_body = rendered
-        self.metrics_last_err = nil
+        flight.ok = true
+        flight.body = rendered
+        flight.err = nil
         self.metrics_cache_body = rendered
         self.metrics_cache_expire = self:_monotonic_sec() + self.metrics_cache_sec
     else
         if not ok then
             log.failure("admin", "metrics", err_or_reason)
         end
-        self.metrics_last_ok = false
-        self.metrics_last_body = nil
-        self.metrics_last_err = ok and tostring(err_or_reason) or "metrics_error"
+        flight.ok = false
+        flight.body = nil
+        flight.err = ok and tostring(err_or_reason) or "metrics_error"
     end
 
-    self.metrics_inflight = false
-    local waiters = self.metrics_waiters
-    self.metrics_waiters = nil
-    if waiters then
-        for index = 1, #waiters do
-            skynet.wakeup(waiters[index])
-        end
+    self.metrics_flight = nil
+    for index = 1, #flight.waiters do
+        skynet.wakeup(flight.waiters[index])
     end
 
-    if self.metrics_last_ok and self.metrics_last_body ~= nil then
-        return HttpServer.text_response(200, self.metrics_last_body, PROMETHEUS_CONTENT_TYPE)
+    if flight.ok and flight.body ~= nil then
+        return HttpServer.text_response(200, flight.body, PROMETHEUS_CONTENT_TYPE)
     end
     return HttpServer.json_response(503, {
         ok = false,
-        error = self.metrics_last_err or "metrics_unavailable",
+        error = flight.err or "metrics_unavailable",
     })
 end
 
@@ -171,7 +225,8 @@ function Admin:_handle_gm(req)
     local args = {}
     if type(req.body) == "string" and req.body ~= "" then
         local decoded, decode_err = HttpServer.decode_json(req.body)
-        if decode_err ~= nil or type(decoded) ~= "table" then
+        local first_char = req.body:match("^%s*(.)")
+        if decode_err ~= nil or type(decoded) ~= "table" or first_char ~= "{" then
             return HttpServer.json_response(400, {
                 ok = false,
                 error = decode_err or "invalid_json_object",
@@ -198,11 +253,15 @@ function Admin:_handle_gm(req)
 
     if type(res) == "table" then
         if res.ok == false then
-            local status = type(res.status) == "number" and res.status
-                or (res.error == "unknown_command" and 404 or 400)
-            return HttpServer.json_response(status, res)
+            return HttpServer.json_response(resolve_gm_error_status(res), res)
         end
-        return HttpServer.json_response(200, res)
+        if res.ok == true then
+            return HttpServer.json_response(200, res)
+        end
+        return HttpServer.json_response(200, {
+            ok = true,
+            result = res,
+        })
     end
     return HttpServer.json_response(200, {
         ok = true,

@@ -144,14 +144,25 @@ function Gm:execute_server(name, args, ctx)
 
     local call_args = args == nil and {} or args
     local ok, result = xpcall(spec.handler, debug.traceback, call_args, call_ctx)
+    local audit_ok = ok
+    local audit_err = not ok and tostring(result) or nil
+    local audit_code = nil
+    if ok and type(result) == "table" then
+        audit_code = result.code
+        if result.ok == false then
+            audit_ok = false
+            audit_err = result.error ~= nil and tostring(result.error) or "failed"
+        end
+    end
     audit.emit("gm", {
         scope = "server",
         command = name,
-        ok = ok,
+        ok = audit_ok,
+        code = audit_code,
         args = call_args,
         actor = call_ctx.actor,
         source = call_ctx.source,
-        error = not ok and tostring(result) or nil,
+        error = audit_err,
     })
     if not ok then
         return false, tostring(result)

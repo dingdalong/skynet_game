@@ -201,6 +201,11 @@ function Player:ctor(opts)
 end
 
 ---@return boolean
+function Player:has_gm_privilege()
+    return self.is_gm == true or (type(self.flags) == "table" and self.flags.is_gm == true)
+end
+
+---@return boolean
 function Player:_save_check_enabled()
     return self.config.game ~= nil and self.config.game.save_data_check == true
 end
@@ -947,6 +952,9 @@ function Player:send_push(push_name, body)
     local frame = protocol.encode_push(push_name, body, sid)
     self:_record_replay_frame(sid, frame)
     self:_deliver_if_online(frame)
+    if self.agent and self.agent._record_push then
+        self.agent:_record_push()
+    end
     return frame
 end
 
@@ -964,6 +972,9 @@ function Player:send_raw_push(msg_id, payload)
     })
     self:_record_replay_frame(sid, frame)
     self:_deliver_if_online(frame)
+    if self.agent and self.agent._record_push then
+        self.agent:_record_push()
+    end
     return frame
 end
 

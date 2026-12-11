@@ -15,6 +15,7 @@ local protocol = require("game.protocol")
 local game_error = require("game.error")
 local datatable = require("game.datatable")
 local clock = require("game.clock")
+local audit = require("game.audit")
 local player_call = require("game.player_call")
 local Player = require("player.player")
 local Registry = require("player.registry")
@@ -37,6 +38,10 @@ local GRACE_SAVE_RETRY_SEC = 5
 ---@field bytes integer
 ---@field flush_scheduled boolean
 
+---@class game.AgentRequestMetric
+---@field count integer
+---@field duration_seconds number
+
 ---@class game.AgentService
 ---@field new fun(self: game.AgentService): game.AgentService
 ---@field index integer
@@ -48,13 +53,18 @@ local GRACE_SAVE_RETRY_SEC = 5
 ---@field busy table<string, "logging_in"|"reconnecting"|"unloading">
 ---@field timer helper.Timer?
 ---@field registry game.PlayerRegistry?
+---@field gm_req_id integer?
 ---@field outbox table<string, game.OutboxBucket>
 ---@field closing boolean
 ---@field online_count integer
 ---@field loaded_count integer
 ---@field requests_total integer
+---@field request_metrics table<string, game.AgentRequestMetric>
+---@field request_error_counts table<string, table<string, integer>>
+---@field pushes_total integer
 ---@field saves_ok integer
 ---@field saves_fail integer
+---@field datatable_reloads integer
 local Agent = class()
 
 Agent.commands = {
@@ -66,6 +76,8 @@ Agent.commands = {
     push_many = true,
     broadcast = true,
     kick = true,
+    kick_all = true,
+    set_clock_offset = true,
     player_cmd = true,
     player_gm = true,
     wake_inbox = true,
@@ -87,6 +99,46 @@ local PLAYER_CALL_GUARD_MT = {
     end,
 }
 
+---@param value any
+---@return integer?
+local function to_exact_integer(value)
+    if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+        return nil
+    end
+    return math.tointeger(value)
+end
+
+---@return integer
+---@return number
+local function clock_start()
+    if type(skynet.hpc) == "function" then
+        return skynet.hpc(), 1e9
+    end
+    if type(skynet.now) == "function" then
+        return skynet.now(), 100
+    end
+    return 0, 1
+end
+
+---@param started integer
+---@param scale number
+---@return number
+local function clock_elapsed(started, scale)
+    local now
+    if scale == 1e9 and type(skynet.hpc) == "function" then
+        now = skynet.hpc()
+    elseif scale == 100 and type(skynet.now) == "function" then
+        now = skynet.now()
+    else
+        return 0
+    end
+    local delta = now - started
+    if delta <= 0 then
+        return 0
+    end
+    return delta / scale
+end
+
 ---@param gate_node string
 ---@param gate_service string
 ---@param gate_boot string
@@ -105,13 +157,18 @@ function Agent:ctor()
     self.busy = {}
     self.timer = nil
     self.registry = nil
+    self.gm_req_id = nil
     self.outbox = {}
     self.closing = false
     self.online_count = 0
     self.loaded_count = 0
     self.requests_total = 0
+    self.request_metrics = {}
+    self.request_error_counts = {}
+    self.pushes_total = 0
     self.saves_ok = 0
     self.saves_fail = 0
+    self.datatable_reloads = 0
 end
 
 ---@param params { index: integer }?
@@ -129,7 +186,9 @@ function Agent:init(params)
     protobuf.attach()
     protocol.attach()
     game_error.attach()
-    datatable.attach()
+    datatable.attach(function(names)
+        self:_on_datatable_reload(names)
+    end)
 
     local ok_ver, ver = pcall(node_version.read)
     if ok_ver and type(ver) == "string" and ver ~= "" then
@@ -139,10 +198,46 @@ function Agent:init(params)
     self.queue = KeyedQueue:new()
     self.timer = Timer:new({ log_tag = self.service_name })
     self.registry = Registry.build(Modules)
+    self.gm_req_id = protocol.id_of("GmReq")
 
     ---@diagnostic disable-next-line: missing-parameter
     cluster.register(self.service_name)
     log.info(self.service_name, "init", "代理服务已就绪 index=%d version=%s", self.index, self.server_version)
+end
+
+---@param names string[]
+function Agent:_on_datatable_reload(names)
+    self.datatable_reloads = self.datatable_reloads + 1
+    local joined = type(names) == "table" and table.concat(names, ",") or ""
+    log.info(self.service_name, "datatable_reload", "配表已热重载 tables=%s", joined)
+end
+
+function Agent:_record_push()
+    self.pushes_total = self.pushes_total + 1
+end
+
+---@param msg_label string
+---@param elapsed_seconds number
+---@param err_code integer?
+function Agent:_record_request(msg_label, elapsed_seconds, err_code)
+    self.requests_total = self.requests_total + 1
+    local stat = self.request_metrics[msg_label]
+    if not stat then
+        stat = { count = 0, duration_seconds = 0 }
+        self.request_metrics[msg_label] = stat
+    end
+    stat.count = stat.count + 1
+    stat.duration_seconds = stat.duration_seconds + elapsed_seconds
+
+    if err_code ~= nil then
+        local code_name = game_error.name(err_code)
+        local by_code = self.request_error_counts[msg_label]
+        if not by_code then
+            by_code = {}
+            self.request_error_counts[msg_label] = by_code
+        end
+        by_code[code_name] = (by_code[code_name] or 0) + 1
+    end
 end
 
 ---@param ok boolean
@@ -678,55 +773,214 @@ end
 ---@param player game.Player
 ---@param seq integer
 ---@param payload string
+---@return integer? err_code
 function Agent:_handle_client_gm(player, seq, payload)
-    if not (self.config.gm and self.config.gm.client_enabled == true and player.is_gm == true) then
+    local client_enabled = self.config ~= nil and self.config.gm ~= nil and self.config.gm.client_enabled == true
+    if not (client_enabled or player:has_gm_privilege()) then
+        audit.emit("gm_client", {
+            player_id = player.player_id,
+            ok = false,
+            code = game_error.FORBIDDEN,
+            error = "gm forbidden",
+        })
         player:send_error(game_error.FORBIDDEN, seq, "gm forbidden", "GmRes")
-        return
+        return game_error.FORBIDDEN
     end
+
     local ok_dec, req = pcall(protocol.decode_payload, "GmReq", payload or "")
     if not ok_dec or type(req) ~= "table" or type(req.command) ~= "string" or req.command == "" then
+        audit.emit("gm_client", {
+            player_id = player.player_id,
+            ok = false,
+            code = game_error.BAD_REQUEST,
+            error = "invalid GmReq",
+        })
         player:send_error(game_error.BAD_REQUEST, seq, "invalid GmReq", "GmRes")
-        return
+        return game_error.BAD_REQUEST
     end
 
     local args = {}
     if type(req.args_json) == "string" and req.args_json ~= "" then
         local decoded, dec_err = cjson.decode(req.args_json)
         if dec_err ~= nil or type(decoded) ~= "table" then
+            audit.emit("gm_client", {
+                player_id = player.player_id,
+                command = req.command,
+                ok = false,
+                code = game_error.BAD_REQUEST,
+                error = "invalid args_json",
+            })
             player:send_error(game_error.BAD_REQUEST, seq, "invalid args_json", "GmRes")
-            return
+            return game_error.BAD_REQUEST
         end
         args = decoded
     end
 
+    -- 客户端 GmReq 严格限定为当前玩家自身已注册的 module.gm 命令，绝不转发服级 GM。
     local gm_route = self.registry:get_gm(req.command)
-    if gm_route then
-        local mod = player.modules[gm_route.module_name]
-        local fn = mod and mod[gm_route.method]
-        local ok_call, res, err_code, err_msg = xpcall(fn, debug.traceback, mod, args)
-        if not ok_call then
-            log.failure(self.service_name, "client_gm", res)
-            player:send_error(game_error.INTERNAL_ERROR, seq, "gm execution error", "GmRes")
-            return
-        end
-        if res == nil and err_code ~= nil then
-            player:send_error(err_code, seq, err_msg or "", "GmRes")
-            return
-        end
-        player:send_response("GmRes", {
-            result_json = cjson.encode(res or { ok = true }) or "{}",
-        }, seq)
-        return
+    if not gm_route then
+        audit.emit("gm_client", {
+            player_id = player.player_id,
+            command = req.command,
+            ok = false,
+            code = game_error.NOT_FOUND,
+            error = "unknown_command",
+        })
+        player:send_error(game_error.NOT_FOUND, seq, "unknown gm command", "GmRes")
+        return game_error.NOT_FOUND
     end
 
-    local rpc_code, res = network_rpc.call(".login", "gm_execute", req.command, args)
-    if rpc_code ~= base_error.succ then
-        player:send_error(game_error.INTERNAL_ERROR, seq, "gm forward failed", "GmRes")
-        return
+    local mod = player.modules[gm_route.module_name]
+    local fn = mod and mod[gm_route.method]
+    if type(fn) ~= "function" then
+        audit.emit("gm_client", {
+            player_id = player.player_id,
+            command = req.command,
+            ok = false,
+            code = game_error.INTERNAL_ERROR,
+            error = "gm handler missing",
+        })
+        player:send_error(game_error.INTERNAL_ERROR, seq, "gm handler missing", "GmRes")
+        return game_error.INTERNAL_ERROR
     end
+
+    local ok_call, res, err_code, err_msg = xpcall(fn, debug.traceback, mod, args)
+    if not ok_call then
+        log.failure(self.service_name, "client_gm", res)
+        audit.emit("gm_client", {
+            player_id = player.player_id,
+            command = req.command,
+            ok = false,
+            code = game_error.INTERNAL_ERROR,
+            error = "gm execution error",
+        })
+        player:send_error(game_error.INTERNAL_ERROR, seq, "gm execution error", "GmRes")
+        return game_error.INTERNAL_ERROR
+    end
+    if res == nil and err_code ~= nil then
+        audit.emit("gm_client", {
+            player_id = player.player_id,
+            command = req.command,
+            ok = false,
+            code = err_code,
+            error = err_msg or "",
+        })
+        player:send_error(err_code, seq, err_msg or "", "GmRes")
+        return err_code
+    end
+
+    local encoded_res, enc_err = cjson.encode(res ~= nil and res or { ok = true })
+    if type(encoded_res) ~= "string" then
+        log.failure(self.service_name, "client_gm", enc_err)
+        audit.emit("gm_client", {
+            player_id = player.player_id,
+            command = req.command,
+            ok = false,
+            code = game_error.INTERNAL_ERROR,
+            error = "encode gm result failed",
+        })
+        player:send_error(game_error.INTERNAL_ERROR, seq, "encode gm result failed", "GmRes")
+        return game_error.INTERNAL_ERROR
+    end
+
+    audit.emit("gm_client", {
+        player_id = player.player_id,
+        command = req.command,
+        ok = true,
+    })
     player:send_response("GmRes", {
-        result_json = cjson.encode(res or {}) or "{}",
+        result_json = encoded_res,
     }, seq)
+    return nil
+end
+
+---@param pid string
+---@param gate_node string
+---@param gate_service string
+---@param gate_boot string
+---@param session_id integer
+---@param msg_id integer
+---@param seq integer
+---@param payload string
+---@return string msg_label
+---@return integer? err_code
+function Agent:_dispatch_client_request(pid, gate_node, gate_service, gate_boot, session_id, msg_id, seq, payload)
+    local is_gm_req = self.gm_req_id ~= nil and msg_id == self.gm_req_id
+    local route_entry = not is_gm_req and self.registry:get_request(msg_id) or nil
+    local msg_label = is_gm_req and "GmReq" or (route_entry and route_entry.req_name or "__unknown__")
+
+    local player = self.players[pid]
+    if
+        not player
+        or player.state ~= "online"
+        or not player:matches_session(gate_node, gate_service, gate_boot, session_id)
+    then
+        local frame = protocol.encode_error(game_error.SESSION_EXPIRED, seq, 0, "session expired")
+        self:enqueue_frame(gate_node, gate_service, gate_boot, session_id, frame)
+        return msg_label, game_error.SESSION_EXPIRED
+    end
+
+    local prev = player_call.set_current_player(pid)
+    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+    local _ = _pc_guard
+
+    player:check_rollover()
+
+    if is_gm_req then
+        return msg_label, self:_handle_client_gm(player, seq, payload)
+    end
+
+    if not route_entry then
+        player:send_error(game_error.NOT_FOUND, seq, "unknown message id")
+        return msg_label, game_error.NOT_FOUND
+    end
+
+    local ok_dec, body = pcall(protocol.decode_payload, route_entry.req_name, payload)
+    if not ok_dec then
+        player:send_error(game_error.BAD_REQUEST, seq, "invalid request payload", route_entry.res_name)
+        return msg_label, game_error.BAD_REQUEST
+    end
+
+    local mod = player.modules[route_entry.module_name]
+    local fn = mod and mod[route_entry.method]
+    if type(fn) ~= "function" then
+        log.failure(
+            self.service_name,
+            route_entry.req_name,
+            string.format("处理器不存在 module=%s method=%s", route_entry.module_name, route_entry.method)
+        )
+        player:send_error(game_error.INTERNAL_ERROR, seq, "handler missing", route_entry.res_name)
+        return msg_label, game_error.INTERNAL_ERROR
+    end
+
+    local ok_call, res_body, err_code, err_msg = xpcall(fn, debug.traceback, mod, body)
+    if not ok_call then
+        log.failure(
+            self.service_name,
+            route_entry.req_name,
+            string.format("player_id=%s err=%s", pid, tostring(res_body))
+        )
+        player:send_error(game_error.INTERNAL_ERROR, seq, "internal error", route_entry.res_name)
+        return msg_label, game_error.INTERNAL_ERROR
+    end
+
+    if res_body == nil then
+        local resolved_code = err_code or game_error.INTERNAL_ERROR
+        player:send_error(resolved_code, seq, err_msg or "", route_entry.res_name)
+        return msg_label, resolved_code
+    end
+
+    local ok_send, send_err = pcall(player.send_response, player, route_entry.res_name, res_body, seq)
+    if not ok_send then
+        log.failure(
+            self.service_name,
+            route_entry.res_name,
+            string.format("编码响应失败 player_id=%s err=%s", pid, tostring(send_err))
+        )
+        player:send_error(game_error.INTERNAL_ERROR, seq, "encode response failed", route_entry.res_name)
+        return msg_label, game_error.INTERNAL_ERROR
+    end
+    return msg_label, nil
 end
 
 ---@param _ base.CommandContext
@@ -741,84 +995,18 @@ end
 function Agent:client(_, pid, gate_node, gate_service, gate_boot, session_id, msg_id, seq, payload)
     -- 严禁在进入 keyed_queue 前产生任何让出，保证单玩家客户端消息严格保序。
     self.queue:run(pid, function()
-        self.requests_total = self.requests_total + 1
-
-        local player = self.players[pid]
-        if
-            not player
-            or player.state ~= "online"
-            or not player:matches_session(gate_node, gate_service, gate_boot, session_id)
-        then
-            local frame = protocol.encode_error(game_error.SESSION_EXPIRED, seq or 0, 0, "session expired")
-            self:enqueue_frame(gate_node, gate_service, gate_boot, session_id, frame)
-            return
-        end
-
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
-
-        player:check_rollover()
-
-        if msg_id == protocol.id_of("GmReq") then
-            self:_handle_client_gm(player, seq or 0, payload or "")
-            return
-        end
-
-        local route_entry = self.registry:get_request(msg_id)
-        if not route_entry then
-            player:send_error(game_error.NOT_FOUND, seq or 0, "unknown message id")
-            return
-        end
-
-        local ok_dec, body = pcall(protocol.decode_payload, route_entry.req_name, payload or "")
-        if not ok_dec then
-            player:send_error(game_error.BAD_REQUEST, seq or 0, "invalid request payload", route_entry.res_name)
-            return
-        end
-
-        local mod = player.modules[route_entry.module_name]
-        local fn = mod and mod[route_entry.method]
-        if type(fn) ~= "function" then
-            log.failure(
-                self.service_name,
-                route_entry.req_name,
-                string.format("处理器不存在 module=%s method=%s", route_entry.module_name, route_entry.method)
-            )
-            player:send_error(game_error.INTERNAL_ERROR, seq or 0, "handler missing", route_entry.res_name)
-            return
-        end
-
-        local ok_call, res_body, err_code, err_msg = xpcall(fn, debug.traceback, mod, body)
-        if not ok_call then
-            log.failure(
-                self.service_name,
-                route_entry.req_name,
-                string.format("player_id=%s err=%s", pid, tostring(res_body))
-            )
-            player:send_error(game_error.INTERNAL_ERROR, seq or 0, "internal error", route_entry.res_name)
-            return
-        end
-
-        if res_body == nil then
-            player:send_error(
-                err_code or game_error.INTERNAL_ERROR,
-                seq or 0,
-                err_msg or "",
-                route_entry.res_name
-            )
-            return
-        end
-
-        local ok_send, send_err = pcall(player.send_response, player, route_entry.res_name, res_body, seq or 0)
-        if not ok_send then
-            log.failure(
-                self.service_name,
-                route_entry.res_name,
-                string.format("编码响应失败 player_id=%s err=%s", pid, tostring(send_err))
-            )
-            player:send_error(game_error.INTERNAL_ERROR, seq or 0, "encode response failed", route_entry.res_name)
-        end
+        local started, scale = clock_start()
+        local msg_label, err_code = self:_dispatch_client_request(
+            pid,
+            gate_node,
+            gate_service,
+            gate_boot,
+            session_id,
+            msg_id,
+            seq or 0,
+            payload or ""
+        )
+        self:_record_request(msg_label, clock_elapsed(started, scale), err_code)
     end)
 end
 
@@ -926,6 +1114,99 @@ function Agent:kick(_, pid, reason, fatal, message)
 end
 
 ---@param _ base.CommandContext
+---@param reason integer?
+---@param fatal boolean?
+---@param message string?
+---@return { kicked: integer }
+function Agent:kick_all(_, reason, fatal, message)
+    local kick_reason = to_exact_integer(reason) or game_error.KICK_ADMIN
+    local is_fatal = fatal ~= false
+    local kick_msg = type(message) == "string" and message or "kicked by admin"
+
+    local pids = {}
+    for pid in pairs(self.players) do
+        pids[#pids + 1] = pid
+    end
+
+    local kicked = 0
+    for i = 1, #pids do
+        local pid = pids[i]
+        self.queue:run(pid, function()
+            local player = self.players[pid]
+            if not player or player.state == "unloaded" then
+                return
+            end
+            if is_fatal then
+                player.resume_token = nil
+            end
+            if player:has_session() then
+                player:send_kick(kick_reason, is_fatal, kick_msg)
+                kicked = kicked + 1
+            end
+            if player.state == "online" then
+                self:_enter_grace(player)
+            end
+        end)
+    end
+    return { kicked = kicked }
+end
+
+---@param _ base.CommandContext
+---@param offset_sec integer
+---@param trigger_rollover boolean?
+---@return table
+function Agent:set_clock_offset(_, offset_sec, trigger_rollover)
+    local env_name = self.config and self.config.runtime and self.config.runtime.env
+    if env_name == "prod" or type(env_name) ~= "string" or env_name == "" then
+        return { ok = false, code = game_error.FORBIDDEN, error = "clock_offset forbidden in prod" }
+    end
+    local parsed_offset = to_exact_integer(offset_sec)
+    if parsed_offset == nil then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "offset_sec must be an integer" }
+    end
+
+    clock.set_offset(parsed_offset, env_name)
+
+    local rolled_day_count = 0
+    local rolled_week_count = 0
+    if trigger_rollover ~= false then
+        local pids = {}
+        for pid, player in pairs(self.players) do
+            if player.state == "online" and not player.logged_out then
+                pids[#pids + 1] = pid
+            end
+        end
+        for i = 1, #pids do
+            local pid = pids[i]
+            self.queue:run(pid, function()
+                local player = self.players[pid]
+                if player and player.state == "online" and not player.logged_out then
+                    local prev = player_call.set_current_player(pid)
+                    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+                    local _ = _pc_guard
+                    local rolled_day, rolled_week = player:check_rollover()
+                    if rolled_day then
+                        rolled_day_count = rolled_day_count + 1
+                    end
+                    if rolled_week then
+                        rolled_week_count = rolled_week_count + 1
+                    end
+                end
+            end)
+        end
+        self:_flush_all_outboxes()
+    end
+
+    return {
+        ok = true,
+        offset_sec = clock.get_offset(),
+        now = clock.now(),
+        rolled_day = rolled_day_count,
+        rolled_week = rolled_week_count,
+    }
+end
+
+---@param _ base.CommandContext
 ---@param pid string
 ---@param module_name string
 ---@param cmd_name string
@@ -996,6 +1277,8 @@ function Agent:player_gm(_, pid, command, args)
         local prev = player_call.set_current_player(pid)
         local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
         local _ = _pc_guard
+
+        player:check_rollover()
 
         local mod = player.modules[gm_route.module_name]
         local fn = mod and mod[gm_route.method]
@@ -1199,12 +1482,29 @@ function Agent:metrics(service_label)
     local reg = Metrics:new({ service = service_label })
     reg:define("agent_players_online", "gauge", "Number of currently connected online players on this agent")
     reg:define("agent_players_loaded", "gauge", "Number of players currently loaded in memory on this agent")
-    reg:define("agent_requests_total", "counter", "Total number of client requests processed by this agent")
+    reg:define("agent_requests_total", "counter", "Total number of client requests processed by message name")
+    reg:define("agent_request_errors_total", "counter",
+        "Total number of failed client requests by message and error code")
+    reg:define(
+        "agent_request_duration_seconds_sum",
+        "counter",
+        "Total time spent handling client requests in seconds by message name"
+    )
+    reg:define("agent_pushes_total", "counter", "Total number of push messages sent by this agent")
     reg:define("agent_saves_total", "counter", "Total number of player save attempts by status")
 
     reg:set("agent_players_online", nil, self.online_count)
     reg:set("agent_players_loaded", nil, self.loaded_count)
-    reg:inc("agent_requests_total", nil, self.requests_total)
+    for msg_label, stat in pairs(self.request_metrics) do
+        reg:inc("agent_requests_total", { msg = msg_label }, stat.count)
+        reg:inc("agent_request_duration_seconds_sum", { msg = msg_label }, stat.duration_seconds)
+    end
+    for msg_label, by_code in pairs(self.request_error_counts) do
+        for code_name, count in pairs(by_code) do
+            reg:inc("agent_request_errors_total", { msg = msg_label, code = code_name }, count)
+        end
+    end
+    reg:inc("agent_pushes_total", nil, self.pushes_total)
     reg:inc("agent_saves_total", { status = "ok" }, self.saves_ok)
     reg:inc("agent_saves_total", { status = "fail" }, self.saves_fail)
     return reg:export()

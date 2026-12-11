@@ -88,7 +88,11 @@ describe("player.modules.demo", function()
         mod:load(nil)
         assert.are.equal(0, mod.echo_count)
 
-        -- EchoReq 正常路径
+        -- EchoReq 正常路径（同时验证 datacheck.demo 构建的 by_code 二级索引）
+        assert.are.equal("Demo Alpha", assert(mod:find_item_by_code("demo_alpha")).name)
+        assert.are.equal(1002, assert(mod:find_item_by_code("demo_beta")).id)
+        assert.is_nil(mod:find_item_by_code("nonexistent"))
+
         local res1 = mod:on_echo({ message = "hello" })
         assert.are.same({
             message = "hello",

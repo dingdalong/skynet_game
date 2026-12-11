@@ -105,12 +105,20 @@ local function setup_login(opts)
     local invalidated_nodes = {}
     local kicks = {}
     local broadcasts = {}
+    local select_calls = {}
+    local main_calls = {}
+    local inbox_enqueues = {}
+    local reload_calls = {}
     local db_find_hook = opts.db_find_hook
     local agent_login_hook = opts.agent_login_hook
+    local reload_hook = opts.reload_hook
+    local inbox_hook = opts.inbox_hook
+    local player_gm_hook = opts.player_gm_hook
 
     local cfg = {
-        runtime = { env = "dev" },
+        runtime = { env = opts.env or "dev" },
         node = { name = "game" },
+        data = { dir = opts.data_dir or "../../data" },
         topology = { game_nodes = { "game" }, agents_per_game = 2 },
         auth = { mode = "hmac", secret = AUTH_SECRET, token_ttl_sec = 300 },
         game = {
@@ -153,6 +161,22 @@ local function setup_login(opts)
         ["game.datatable"] = {
             attach = function() end,
             detach = function() end,
+            reload = function(dir, names)
+                reload_calls[#reload_calls + 1] = { dir = dir, names = names }
+                if reload_hook then
+                    return reload_hook(dir, names)
+                end
+                return names or { "demo" }
+            end,
+        },
+        ["game.inbox"] = {
+            enqueue = function(pid, op)
+                inbox_enqueues[#inbox_enqueues + 1] = { player_id = pid, op = op }
+                if inbox_hook then
+                    return inbox_hook(pid, op)
+                end
+                return { _id = op.id, player_id = pid, kind = op.kind, payload = op.payload }, true
+            end,
         },
         ["game.audit"] = {
             emit = function(event, fields)
@@ -180,23 +204,51 @@ local function setup_login(opts)
             invalidate = function(node_name)
                 invalidated_nodes[#invalidated_nodes + 1] = node_name
             end,
-            select_call = function(targets, _timeout, cmd)
-                assert.are.equal("online", cmd)
+            select_call = function(targets, _timeout, cmd, ...)
+                select_calls[#select_calls + 1] = { targets = targets, cmd = cmd, args = table.pack(...) }
                 local res = {}
                 local first = true
                 for key in pairs(targets) do
-                    res[key] = {
-                        code = base_error.succ,
-                        value = {
-                            online = first and online_total or 0,
-                            loaded = first and online_total or 0,
-                        },
-                    }
+                    if cmd == "online" then
+                        res[key] = {
+                            code = base_error.succ,
+                            value = {
+                                online = first and online_total or 0,
+                                loaded = first and online_total or 0,
+                            },
+                        }
+                    elseif cmd == "kick_all" then
+                        res[key] = {
+                            code = base_error.succ,
+                            value = { kicked = first and 2 or 1 },
+                        }
+                    elseif cmd == "set_clock_offset" then
+                        local offset_sec, trigger = ...
+                        res[key] = {
+                            code = base_error.succ,
+                            value = {
+                                ok = true,
+                                offset_sec = offset_sec,
+                                rolled_day = (trigger ~= false and first) and 2 or 0,
+                                rolled_week = 0,
+                            },
+                        }
+                    else
+                        res[key] = { code = base_error.succ, value = true }
+                    end
                     first = false
                 end
                 return res
             end,
             call = function(target, cmd, ...)
+                if target == ".main" then
+                    main_calls[#main_calls + 1] = { target = target, cmd = cmd, args = table.pack(...) }
+                    if cmd == "set_log_level" then
+                        local level = ...
+                        return base_error.succ, { level = level, updated = 4, failed = 0 }
+                    end
+                    return base_error.succ, true
+                end
                 if target == ".database" and cmd == "find_one" then
                     local col, filter = ...
                     assert.are.equal("accounts", col)
@@ -221,7 +273,13 @@ local function setup_login(opts)
                     local req = ...
                     return base_error.succ, { ok = true, player_id = req.player_id }
                 end
+                if cmd == "kick" then
+                    return base_error.succ, true
+                end
                 if cmd == "player_gm" then
+                    if player_gm_hook then
+                        return player_gm_hook(target, ...)
+                    end
                     local pid, gm_cmd, args = ...
                     return base_error.succ, { ok = true, result = { pid = pid, cmd = gm_cmd, args = args } }
                 end
@@ -276,6 +334,10 @@ local function setup_login(opts)
         invalidated_nodes = invalidated_nodes,
         kicks = kicks,
         broadcasts = broadcasts,
+        select_calls = select_calls,
+        main_calls = main_calls,
+        inbox_enqueues = inbox_enqueues,
+        reload_calls = reload_calls,
         set_now = function(ts)
             now_sec = ts
         end,
@@ -510,19 +572,246 @@ describe("login service", function()
         assert.are.equal(1, #env.kicks)
         assert.are.equal(game_error.KICK_BANNED, env.kicks[1].reason)
 
-        -- gm_execute 内置命令 + 玩家 GM 转发 + 未知命令
+        -- gm_execute 内置命令 + player_cmd 转发 + 未知命令
         assert.is_true(env.service:gm_execute({}, "online", {}).ok)
         assert.is_true(env.service:gm_execute({}, "kick", { player_id = "100001" }).ok)
         assert.is_true(env.service:gm_execute({}, "broadcast", { title = "t", content = "hello" }).ok)
         assert.are.equal(1, #env.broadcasts)
-        local p_gm = env.service:gm_execute({}, "set_count", { player_id = "100001", count = 5 })
+        local p_gm = env.service:gm_execute({}, "player_cmd", {
+            player_id = "100001",
+            command = "set_count",
+            args = { count = 5 },
+        })
         assert.is_true(p_gm.ok)
-        local unk = env.service:gm_execute({}, "nope", {})
+        assert.are.equal("set_count", p_gm.result.cmd)
+        local unk = env.service:gm_execute({}, "nope", { player_id = "100001" })
         assert.is_false(unk.ok)
+        assert.are.equal(game_error.NOT_FOUND, unk.code)
         assert.are.equal("unknown_command", unk.error)
 
         local families = env.service:metrics(".login")
         assert.is_table(families)
         assert.is_true(#families >= 2)
+    end)
+
+    it("全量 11 条服级 GM 命令：参数校验、封禁/解封、维护通知、重载回滚、时钟偏移 prod 拦截、玩家命令白名单与收件箱", function()
+        local reload_mode = "ok"
+        local env = setup_login({
+            online_total = 3,
+            accounts = {
+                alice = { account = "alice", player_id = "100001", ban_until = 0, is_gm = false },
+                bob = { account = "bob", player_id = "100002", ban_until = 0, is_gm = false },
+            },
+            reload_hook = function(_dir, names)
+                if reload_mode == "throw" then
+                    error("datacheck failed: duplicate code")
+                end
+                if reload_mode == "nil_err" then
+                    return nil, "invalid demo.lua"
+                end
+                return names or { "demo" }
+            end,
+            player_gm_hook = function(_target, pid, cmd, args)
+                if cmd == "kick_all" then
+                    return base_error.succ, { ok = false, code = game_error.NOT_FOUND, error = "unknown_command" }
+                end
+                return base_error.succ, { ok = true, result = { player_id = pid, command = cmd, args = args } }
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. online
+        local r_online = env.service:gm_execute({}, "online", {})
+        assert.is_true(r_online.ok)
+        assert.are.equal(3, r_online.result.online)
+        assert.are.equal(3, r_online.result.loaded)
+        assert.is_table(r_online.result.agents)
+
+        -- 2. kick（合法与非法参数）
+        local r_kick_bad = env.service:gm_execute({}, "kick", {})
+        assert.is_false(r_kick_bad.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_kick_bad.code)
+        local r_kick = env.service:gm_execute({}, "kick", { player_id = "100001", message = "bye" })
+        assert.is_true(r_kick.ok)
+        assert.are.same({ player_id = "100001", kicked = true }, r_kick.result)
+        local last_agent = env.agent_calls[#env.agent_calls]
+        assert.are.equal("kick", last_agent.cmd)
+        assert.are.equal("100001", last_agent.args[1])
+        assert.are.equal(game_error.KICK_ADMIN, last_agent.args[2])
+        assert.is_true(last_agent.args[3])
+        assert.are.equal("bye", last_agent.args[4])
+
+        -- 3. kick_all
+        local r_kick_all = env.service:gm_execute({}, "kick_all", { message = "maint" })
+        assert.is_true(r_kick_all.ok)
+        assert.are.equal(3, r_kick_all.result.kicked)
+        local last_sel = env.select_calls[#env.select_calls]
+        assert.are.equal("kick_all", last_sel.cmd)
+        assert.are.equal(game_error.KICK_ADMIN, last_sel.args[1])
+        assert.is_true(last_sel.args[2])
+
+        -- 4. broadcast（空 content 拒绝）
+        local r_bc_bad = env.service:gm_execute({}, "broadcast", { title = "t", content = "" })
+        assert.is_false(r_bc_bad.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_bc_bad.code)
+        local r_bc = env.service:gm_execute({}, "broadcast", { title = "Notice", content = "Server event!" })
+        assert.is_true(r_bc.ok)
+        assert.are.equal("SystemNoticePush", env.broadcasts[#env.broadcasts].msg_name)
+        assert.are.same({ title = "Notice", content = "Server event!" }, env.broadcasts[#env.broadcasts].body)
+
+        -- 5. ban（按 player_id 封禁立踢 + 按 account 解封不踢 + 错误校验）
+        local r_ban_missing = env.service:gm_execute({}, "ban", { account = "bob" })
+        assert.is_false(r_ban_missing.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_ban_missing.code)
+        local r_ban_404 = env.service:gm_execute({}, "ban", { player_id = "999999", ban_until = 1700009999 })
+        assert.is_false(r_ban_404.ok)
+        assert.are.equal(game_error.NOT_FOUND, r_ban_404.code)
+
+        local r_ban = env.service:gm_execute({}, "ban", {
+            player_id = "100002",
+            ban_until = 1700009999,
+            message = "cheating",
+        })
+        assert.is_true(r_ban.ok)
+        assert.are.same({ account = "bob", player_id = "100002", ban_until = 1700009999 }, r_ban.result)
+        assert.are.equal(1700009999, env.accounts.bob.ban_until)
+        assert.are.equal(1, #env.kicks)
+        assert.are.equal("100002", env.kicks[1].pid)
+        assert.are.equal(game_error.KICK_BANNED, env.kicks[1].reason)
+        assert.is_true(env.kicks[1].fatal)
+        assert.are.equal("cheating", env.kicks[1].message)
+
+        -- 解封（ban_until = 0）不踢人
+        local r_unban = env.service:gm_execute({}, "ban", { account = "bob", ban_until = 0 })
+        assert.is_true(r_unban.ok)
+        assert.are.equal(0, env.accounts.bob.ban_until)
+        assert.are.equal(1, #env.kicks)
+
+        -- 6. maintenance（启用 + 白名单 + notify 广播）
+        local r_maint_bad = env.service:gm_execute({}, "maintenance", { enabled = "yes" })
+        assert.is_false(r_maint_bad.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_maint_bad.code)
+        local r_maint = env.service:gm_execute({}, "maintenance", {
+            enabled = true,
+            maintain_at = 1700005000,
+            whitelist = { "alice" },
+            notify = true,
+            title = "Maintenance",
+            content = "Starting soon",
+        })
+        assert.is_true(r_maint.ok)
+        assert.is_true(r_maint.result.enabled)
+        assert.are.equal(1700005000, r_maint.result.maintain_at)
+        assert.is_true(r_maint.result.whitelist.alice)
+        assert.are.equal(2, #env.broadcasts)
+        assert.are.equal("Starting soon", env.broadcasts[2].body.content)
+
+        -- 7. reload_data（成功 + 异常回滚 + nil,err 软失败 + 非法 names）
+        local r_rel_ok = env.service:gm_execute({}, "reload_data", { names = { "demo" } })
+        assert.is_true(r_rel_ok.ok)
+        assert.are.same({ reloaded = { "demo" } }, r_rel_ok.result)
+
+        reload_mode = "throw"
+        local r_rel_throw = env.service:gm_execute({}, "reload_data", {})
+        assert.is_false(r_rel_throw.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_rel_throw.code)
+        assert.is_truthy(r_rel_throw.error:find("duplicate code", 1, true))
+
+        reload_mode = "nil_err"
+        local r_rel_soft = env.service:gm_execute({}, "reload_data", { names = { "demo" } })
+        assert.is_false(r_rel_soft.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_rel_soft.code)
+        assert.are.equal("invalid demo.lua", r_rel_soft.error)
+
+        local r_rel_bad_names = env.service:gm_execute({}, "reload_data", { names = {} })
+        assert.is_false(r_rel_bad_names.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_rel_bad_names.code)
+
+        -- 8. log_level
+        local r_log_bad = env.service:gm_execute({}, "log_level", { level = "verbose" })
+        assert.is_false(r_log_bad.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_log_bad.code)
+        local r_log = env.service:gm_execute({}, "log_level", { level = "debug" })
+        assert.is_true(r_log.ok)
+        assert.are.equal("debug", r_log.result.level)
+        assert.are.equal(1, #env.main_calls)
+        assert.are.equal("set_log_level", env.main_calls[1].cmd)
+        assert.are.equal("debug", env.main_calls[1].args[1])
+
+        -- 9. clock_offset（dev 正常广播到全部 agent；prod 严格 403 FORBIDDEN）
+        local r_clk_bad = env.service:gm_execute({}, "clock_offset", { offset_sec = 1.5 })
+        assert.is_false(r_clk_bad.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_clk_bad.code)
+
+        local r_clk = env.service:gm_execute({}, "clock_offset", { offset_sec = 86400 })
+        assert.is_true(r_clk.ok)
+        assert.are.equal(86400, clock.get_offset())
+        assert.are.equal(86400, r_clk.result.offset_sec)
+        assert.are.equal(2, r_clk.result.agents_updated)
+        assert.are.equal(2, r_clk.result.rolled_day)
+        local clk_sel = env.select_calls[#env.select_calls]
+        assert.are.equal("set_clock_offset", clk_sel.cmd)
+        assert.are.equal(86400, clk_sel.args[1])
+        assert.is_true(clk_sel.args[2])
+
+        -- 切换为 prod 环境：严格返回 FORBIDDEN 且绝不修改时钟或发 RPC
+        env.cfg.runtime.env = "prod"
+        local sel_before = #env.select_calls
+        local r_clk_prod = env.service:gm_execute({}, "clock_offset", { offset_sec = 0 })
+        assert.is_false(r_clk_prod.ok)
+        assert.are.equal(game_error.FORBIDDEN, r_clk_prod.code)
+        assert.are.equal(86400, clock.get_offset())
+        assert.are.equal(sel_before, #env.select_calls)
+        env.cfg.runtime.env = "dev"
+
+        -- 10. player_cmd（严格路由至 agent:player_gm，仅允许注册的 module.gm）
+        local r_pc_bad = env.service:gm_execute({}, "player_cmd", { player_id = "100001" })
+        assert.is_false(r_pc_bad.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_pc_bad.code)
+
+        local r_pc_ok = env.service:gm_execute({}, "player_cmd", {
+            player_id = "100001",
+            command = "set_count",
+            args = { count = 77 },
+        })
+        assert.is_true(r_pc_ok.ok)
+        assert.are.same({ player_id = "100001", command = "set_count", args = { count = 77 } }, r_pc_ok.result)
+
+        local r_pc_unk = env.service:gm_execute({}, "player_cmd", {
+            player_id = "100001",
+            command = "kick_all",
+            args = {},
+        })
+        assert.is_false(r_pc_unk.ok)
+        assert.are.equal(game_error.NOT_FOUND, r_pc_unk.code)
+
+        -- 11. inbox_enqueue（自动生成 id 与显式 id 均支持）
+        local r_inb_bad = env.service:gm_execute({}, "inbox_enqueue", { player_id = "100002" })
+        assert.is_false(r_inb_bad.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_inb_bad.code)
+
+        local r_inb = env.service:gm_execute({}, "inbox_enqueue", {
+            player_id = "100002",
+            kind = "demo_grant",
+            payload = { count = 5 },
+        })
+        assert.is_true(r_inb.ok)
+        assert.are.equal("100002", r_inb.result.player_id)
+        assert.are.equal("demo_grant", r_inb.result.kind)
+        assert.is_true(type(r_inb.result.id) == "string" and #r_inb.result.id > 0)
+        assert.are.equal(1, #env.inbox_enqueues)
+        assert.are.same({ count = 5 }, env.inbox_enqueues[1].op.payload)
+
+        -- 校验全部 GM 调用均通过 game.gm 写入审计日志
+        local gm_audit_count = 0
+        for i = 1, #env.audits do
+            if env.audits[i].event == "gm" then
+                gm_audit_count = gm_audit_count + 1
+            end
+        end
+        assert.is_true(gm_audit_count >= 11)
     end)
 end)

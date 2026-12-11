@@ -1,5 +1,6 @@
 local base_error = require("base_error")
 local protobuf = require("helper.protobuf")
+local Metrics = require("helper.metrics")
 local game_config = require("game.config")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
@@ -932,6 +933,7 @@ describe("gate node", function()
         assert.is_not_nil(by_name.gate_frames_in_total)
         assert.is_not_nil(by_name.gate_frames_out_total)
         assert.is_not_nil(by_name.gate_kicks_total)
+        assert.is_not_nil(by_name.gate_errors_total)
 
         assert.is_true(h.service:close())
         assert.is_true(h.state.timer_closed)
@@ -948,5 +950,97 @@ describe("gate node", function()
         assert.is_false(shut_kick.fatal)
         h.flush_forks()
         assert.are.equal(2, #h.state.ws_closes)
+    end)
+
+    it("ws_gate:metrics() O(1) 非让出导出全部 5 项有界基数指标并收敛非法标签", function()
+        local h = setup_gate({
+            config = {
+                gate = {
+                    ws = {
+                        max_frame_bytes = 64,
+                        rate_capacity = 2,
+                        rate_per_sec = 0,
+                        max_violations = 2,
+                    },
+                },
+            },
+            rpc_call_handler = function()
+                -- 返回未知数值错误码，验证 gate_errors_total 收敛为 UNKNOWN
+                return base_error.succ, {
+                    ok = false,
+                    code = 999999,
+                    error = "unknown remote error",
+                }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        -- 触发 UNAUTHORIZED、UNKNOWN（登录返回未知码）、RATE_LIMITED 错误
+        local s1 = h.connect_client(90)
+        h.service:_on_message(90, protocol.encode_request("EchoReq", { message = "hi" }, 1), "binary")
+        h.service:_on_message(90, protocol.encode_request("LoginReq", { token = "tok" }, 2), "binary")
+        h.service:_on_message(90, protocol.encode_request("PingReq", { client_time = 1 }, 3), "binary")
+
+        -- 触发 PAYLOAD_TOO_LARGE + BAD_REQUEST 并引发 KICK_PROTOCOL_ERROR
+        local s2 = h.connect_client(91)
+        h.service:_on_message(91, string.rep("x", 65), "binary")
+        h.service:_on_message(91, "not-binary", "text")
+        assert.is_true(s2.closed)
+
+        -- 远端 kick：已知名称、整数错误码、原始不受信任字符串（必须收敛为 UNKNOWN，禁止高基数泄漏）
+        local s3 = h.connect_client(92)
+        local s4 = h.connect_client(93)
+        local s5 = h.connect_client(94)
+        assert.is_true(h.service:kick({}, h.service.boot_id, s3.session_id, nil, "KICK_BANNED"))
+        assert.is_true(h.service:kick({}, h.service.boot_id, s4.session_id, nil, game_error.KICK_ADMIN))
+        assert.is_true(h.service:kick({}, h.service.boot_id, s5.session_id, nil, "raw_untrusted_player_100001"))
+
+        local families = h.service:metrics(".ws_gate")
+        local by_name = {}
+        for _, f in ipairs(families) do
+            by_name[f.name] = f
+        end
+
+        assert.are.equal("gauge", by_name.gate_connections_active.type)
+        assert.are.equal(1, by_name.gate_connections_active.samples[1].value)
+        assert.are.equal("counter", by_name.gate_frames_in_total.type)
+        assert.are.equal(5, by_name.gate_frames_in_total.samples[1].value)
+        assert.are.equal("counter", by_name.gate_frames_out_total.type)
+        assert.are.equal(6, by_name.gate_frames_out_total.samples[1].value)
+
+        local kicks = {}
+        for _, sample in ipairs(by_name.gate_kicks_total.samples) do
+            kicks[sample.labels.reason] = sample.value
+        end
+        assert.are.same({
+            KICK_PROTOCOL_ERROR = 1,
+            KICK_BANNED = 1,
+            KICK_ADMIN = 1,
+            UNKNOWN = 1,
+        }, kicks)
+        assert.is_nil(kicks.raw_untrusted_player_100001)
+
+        local errors = {}
+        for _, sample in ipairs(by_name.gate_errors_total.samples) do
+            errors[sample.labels.code] = sample.value
+        end
+        assert.are.same({
+            UNAUTHORIZED = 1,
+            UNKNOWN = 1,
+            RATE_LIMITED = 1,
+            PAYLOAD_TOO_LARGE = 1,
+            BAD_REQUEST = 1,
+        }, errors)
+
+        local rendered = Metrics.render(families)
+        assert.is_truthy(rendered:find("# TYPE gate_connections_active gauge", 1, true))
+        assert.is_truthy(rendered:find("# TYPE gate_frames_in_total counter", 1, true))
+        assert.is_truthy(rendered:find("# TYPE gate_frames_out_total counter", 1, true))
+        assert.is_truthy(rendered:find("# TYPE gate_kicks_total counter", 1, true))
+        assert.is_truthy(rendered:find("# TYPE gate_errors_total counter", 1, true))
+        assert.is_nil(rendered:find("raw_untrusted_player_100001", 1, true))
+        assert.is_false(s1.closed)
     end)
 end)
