@@ -30,6 +30,7 @@ local payment = require("game.payment")
 
 local GATE_RECONNECT_GAP_SEC = 20
 local ONLINE_CACHE_REFRESH_SEC = 1
+local ONLINE_CACHE_STALE_SEC = 15
 local ONLINE_QUERY_TIMEOUT_TICKS = 150
 local AGENT_AUTH_TIMEOUT_TICKS = 800
 local AUTH_RETURN_RESERVE_TICKS = 50
@@ -55,6 +56,21 @@ local VALID_LOG_LEVELS = {
 ---@field maintain_at integer
 ---@field whitelist table<string, boolean>
 
+---@class game.AgentOnlineSample
+---@field online integer
+---@field loaded integer
+---@field updated_at number
+
+---@class game.OnlineStats
+---@field online integer
+---@field loaded integer
+---@field agents table<string, { online: integer, loaded: integer }>
+---@field complete boolean
+---@field degraded boolean
+---@field failed_agents string[]
+---@field stale_agents string[]
+---@field updated_at number
+
 ---@class game.LoginService
 ---@field new fun(self: game.LoginService): game.LoginService
 ---@field config table?
@@ -68,8 +84,11 @@ local VALID_LOG_LEVELS = {
 ---@field maintenance_state game.MaintenanceState
 ---@field in_flight_accounts table<string, boolean>
 ---@field online_cache_timer_id integer?
----@field cached_online_stats { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }?
+---@field cached_online_stats game.OnlineStats?
 ---@field cached_online_at number
+---@field online_cache_stale_sec number
+---@field agent_online_samples table<string, game.AgentOnlineSample>
+---@field online_stats_missing_agents integer
 ---@field online_cache_refreshing boolean
 ---@field online_cache_waiters thread[]
 ---@field wall_time_fn (fun(): integer)?
@@ -177,6 +196,9 @@ function Login:ctor()
     self.online_cache_timer_id = nil
     self.cached_online_stats = nil
     self.cached_online_at = -1
+    self.online_cache_stale_sec = ONLINE_CACHE_STALE_SEC
+    self.agent_online_samples = {}
+    self.online_stats_missing_agents = 0
     self.online_cache_refreshing = false
     self.online_cache_waiters = {}
     self.wall_time_fn = nil
@@ -419,30 +441,88 @@ function Login:_all_agent_targets()
     return targets
 end
 
----@return { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }
-function Login:_query_online_stats()
+---@param use_retained_samples boolean?
+---@return game.OnlineStats
+function Login:_query_online_stats(use_retained_samples)
+    local now = self:_monotonic_sec()
     local targets = self:_all_agent_targets()
     local results = network_rpc.select_call(targets, ONLINE_QUERY_TIMEOUT_TICKS, "online")
     local total_online = 0
     local total_loaded = 0
     local per_agent = {}
-    for name, item in pairs(results) do
-        if item.code == base_error.succ and type(item.value) == "table" then
+    local failed_agents = {}
+    local stale_agents = {}
+    local target_names = {}
+    for name in pairs(targets) do
+        target_names[#target_names + 1] = name
+    end
+    table.sort(target_names)
+
+    for i = 1, #target_names do
+        local name = target_names[i]
+        local item = results[name]
+        if item ~= nil and item.code == base_error.succ and type(item.value) == "table" then
             local online = item.value.online or 0
             local loaded = item.value.loaded or 0
+            self.agent_online_samples[name] = {
+                online = online,
+                loaded = loaded,
+                updated_at = now,
+            }
             total_online = total_online + online
             total_loaded = total_loaded + loaded
             per_agent[name] = { online = online, loaded = loaded }
+        else
+            failed_agents[#failed_agents + 1] = name
+            local sample = use_retained_samples and self.agent_online_samples[name] or nil
+            if sample ~= nil then
+                total_online = total_online + sample.online
+                total_loaded = total_loaded + sample.loaded
+                per_agent[name] = { online = sample.online, loaded = sample.loaded }
+                if (now - sample.updated_at) > self.online_cache_stale_sec then
+                    stale_agents[#stale_agents + 1] = name
+                end
+            else
+                stale_agents[#stale_agents + 1] = name
+            end
         end
     end
+
+    self.online_stats_missing_agents = #failed_agents
+    local complete = #failed_agents == 0
+    local degraded = #stale_agents > 0
+    if not complete then
+        log.warn(
+            "login",
+            "online_stats",
+            "在线人数查询存在缺失节点 failed=%s stale=%s retained_online=%d",
+            table.concat(failed_agents, ","),
+            table.concat(stale_agents, ","),
+            total_online
+        )
+    end
+    if degraded then
+        alert.emit(
+            "login",
+            "online_stats_degraded",
+            "online stats incomplete or stale: " .. table.concat(stale_agents, ","),
+            { failed_agents = failed_agents, stale_agents = stale_agents }
+        )
+    end
+
     return {
         online = total_online,
         loaded = total_loaded,
         agents = per_agent,
+        complete = complete,
+        degraded = degraded,
+        failed_agents = failed_agents,
+        stale_agents = stale_agents,
+        updated_at = now,
     }
 end
 
----@return { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }?
+---@return game.OnlineStats?
 function Login:_refresh_online_cache()
     if self.online_cache_refreshing then
         return self.cached_online_stats
@@ -451,13 +531,13 @@ function Login:_refresh_online_cache()
     local _guard <close> = setmetatable({ owner = self }, ONLINE_CACHE_GUARD_MT)
     local _ = _guard
 
-    local stats = self:_query_online_stats()
+    local stats = self:_query_online_stats(true)
     self.cached_online_stats = stats
-    self.cached_online_at = self:_monotonic_sec()
+    self.cached_online_at = stats.updated_at
     return stats
 end
 
----@return { online: integer, loaded: integer, agents: table<string, { online: integer, loaded: integer }> }
+---@return game.OnlineStats
 function Login:_get_cached_online_stats()
     -- 已有缓存时登录路径直接只读，刷新统一由 1 秒定时器单飞完成，防止过期瞬间引发并发惊群扇出。
     if self.cached_online_stats ~= nil then
@@ -468,10 +548,46 @@ function Login:_get_cached_online_stats()
         local co = coroutine.running()
         self.online_cache_waiters[#self.online_cache_waiters + 1] = co
         skynet.wait(co)
-        return self.cached_online_stats or { online = 0, loaded = 0, agents = {} }
+        return self.cached_online_stats
+            or {
+                online = 0,
+                loaded = 0,
+                agents = {},
+                complete = false,
+                degraded = true,
+                failed_agents = {},
+                stale_agents = {},
+                updated_at = -1,
+            }
     end
     local stats = self:_refresh_online_cache()
-    return stats or { online = 0, loaded = 0, agents = {} }
+    return stats
+        or {
+            online = 0,
+            loaded = 0,
+            agents = {},
+            complete = false,
+            degraded = true,
+            failed_agents = {},
+            stale_agents = {},
+            updated_at = -1,
+        }
+end
+
+---@param stats game.OnlineStats
+---@return boolean
+function Login:_is_online_stats_unavailable(stats)
+    if stats.degraded then
+        return true
+    end
+    local updated_at = stats.updated_at or -1
+    if updated_at < 0 then
+        return true
+    end
+    if (self:_monotonic_sec() - updated_at) > self.online_cache_stale_sec then
+        return true
+    end
+    return false
 end
 
 ---@param account string
@@ -600,6 +716,10 @@ function Login:login(_, req)
         or self.maintenance_state.whitelist[account] == true
     if not is_exempt_limit then
         local stats = self:_get_cached_online_stats()
+        if self:_is_online_stats_unavailable(stats) then
+            self.login_fail_total = self.login_fail_total + 1
+            return { ok = false, code = game_error.SERVER_BUSY, error = "online stats unavailable" }
+        end
         if stats.online >= self.config.game.max_online then
             self.login_fail_total = self.login_fail_total + 1
             return { ok = false, code = game_error.SERVER_BUSY, error = "server online limit reached" }
@@ -1870,8 +1990,14 @@ end
 function Login:metrics(service_label)
     local reg = Metrics:new({ service = service_label })
     reg:define("login_requests_total", "counter", "Total number of login attempts processed")
+    reg:define(
+        "login_online_stats_missing_agents",
+        "gauge",
+        "Number of agents missing from the latest online count refresh"
+    )
     reg:inc("login_requests_total", { status = "ok" }, self.login_ok_total)
     reg:inc("login_requests_total", { status = "fail" }, self.login_fail_total)
+    reg:set("login_online_stats_missing_agents", nil, self.online_stats_missing_agents)
     return reg:export()
 end
 

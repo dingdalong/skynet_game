@@ -881,8 +881,12 @@ describe("login service", function()
 
         local families = env.service:metrics(".login")
         assert.is_table(families)
-        assert.is_true(#families >= 1)
-        assert.are.equal("login_requests_total", families[1].name)
+        local metric_names = {}
+        for i = 1, #families do
+            metric_names[families[i].name] = true
+        end
+        assert.is_true(metric_names.login_requests_total)
+        assert.is_true(metric_names.login_online_stats_missing_agents)
     end)
 
     it("全量 12 条服级 GM 命令：参数校验、封禁/解封、维护通知、重载回滚、时钟偏移 prod 拦截、玩家命令白名单与收件箱运维", function()
@@ -1726,5 +1730,139 @@ describe("login service", function()
         assert.is_false(r_drain.ok)
         assert.are.equal(game_error.SERVER_BUSY, r_drain.code)
         assert.are.equal(agent_before, #env.agent_calls)
+    end)
+
+    it("在线人数查询超时保留各 agent 最近有效值不归零，首次失败或长期过期触发告警并保守限流普通登录", function()
+        local select_mode = "ok"
+        local env = setup_login({
+            max_online = 10,
+            online_total = 10,
+            accounts = {
+                gm_vip = { account = "gm_vip", player_id = "100910", ban_until = 0, is_gm = true },
+            },
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        local rpc_mock = require("network.rpc")
+        local orig_select_call = rpc_mock.select_call
+        rpc_mock.select_call = function(targets, timeout, cmd, ...)
+            if cmd == "online" then
+                if select_mode == "all_timeout" then
+                    local out = {}
+                    for k in pairs(targets) do
+                        out[k] = { code = base_error.timeout }
+                    end
+                    return out
+                end
+                if select_mode == "partial_timeout" then
+                    local out = {}
+                    for k in pairs(targets) do
+                        if k == "agent_1" then
+                            out[k] = { code = base_error.timeout }
+                        else
+                            out[k] = { code = base_error.succ, value = { online = 4, loaded = 4 } }
+                        end
+                    end
+                    return out
+                end
+                if select_mode == "both_five" then
+                    local out = {}
+                    for k in pairs(targets) do
+                        out[k] = { code = base_error.succ, value = { online = 5, loaded = 5 } }
+                    end
+                    return out
+                end
+                if select_mode == "recovered_low" then
+                    local out = {}
+                    for k in pairs(targets) do
+                        out[k] = { code = base_error.succ, value = { online = 1, loaded = 1 } }
+                    end
+                    return out
+                end
+            end
+            return orig_select_call(targets, timeout, cmd, ...)
+        end
+
+        local function make_req(acc)
+            return {
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "gboot-1",
+                session_id = 1,
+                seq = 1,
+                token = auth.sign_hmac(acc, 1700000300, AUTH_SECRET),
+            }
+        end
+
+        -- 1. 冷启动首次查询全超时 -> 拒绝普通登录（503）、放行 GM、上报降级告警与缺失指标
+        select_mode = "all_timeout"
+        local r_cold = env.service:login({}, make_req("cold_user"))
+        assert.is_false(r_cold.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_cold.code)
+        assert.are.equal(2, env.service.online_stats_missing_agents)
+        assert.is_true(#env.alerts >= 1)
+        assert.is_true(env.service:login({}, make_req("gm_vip")).ok)
+
+        -- 2. 恢复正常满服（agent_1=5, agent_2=5 -> total=10 >= 10）-> 普通登录被 503 拦下
+        select_mode = "both_five"
+        env.service:_refresh_online_cache()
+        assert.are.equal(0, env.service.online_stats_missing_agents)
+        assert.are.equal(10, env.service.cached_online_stats.online)
+        local r_full1 = env.service:login({}, make_req("normal_1"))
+        assert.is_false(r_full1.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_full1.code)
+
+        -- 3. 随后全部 agent 短暂超时 -> 保留最近有效值 10（绝不归零），普通登录继续返回 503
+        select_mode = "all_timeout"
+        env.set_monotonic_ticks(1000 + 200) -- +2s，在 15s 过期窗口内
+        env.service:_refresh_online_cache()
+        assert.are.equal(10, env.service.cached_online_stats.online)
+        assert.is_false(env.service.cached_online_stats.complete)
+        assert.is_false(env.service.cached_online_stats.degraded)
+        assert.are.equal(2, env.service.online_stats_missing_agents)
+        local r_full2 = env.service:login({}, make_req("normal_2"))
+        assert.is_false(r_full2.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_full2.code)
+
+        -- 4. 部分 agent 超时（agent_1 超时沿用 5 + agent_2 返回 4 -> total = 9 < 10）-> 可准确计入缺失节点历史人数
+        select_mode = "partial_timeout"
+        env.set_monotonic_ticks(1000 + 400) -- +4s
+        env.service:_refresh_online_cache()
+        assert.are.equal(9, env.service.cached_online_stats.online)
+        assert.are.equal(1, env.service.online_stats_missing_agents)
+        assert.is_true(env.service:login({}, make_req("normal_3")).ok)
+
+        -- 5. agent_1 持续超时超过 15s（stale）-> 即使缓存总数 < max_online 也保守拒普通登录并告警，GM 仍豁免
+        local alerts_before_stale = #env.alerts
+        env.set_monotonic_ticks(1000 + 2000) -- +20s > 15s
+        env.service:_refresh_online_cache()
+        assert.is_true(env.service.cached_online_stats.degraded)
+        assert.is_true(#env.alerts > alerts_before_stale)
+        local r_stale = env.service:login({}, make_req("normal_4"))
+        assert.is_false(r_stale.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_stale.code)
+        assert.is_true(env.service:login({}, make_req("gm_vip")).ok)
+
+        -- 6. 节点恢复低负载 -> 缺失指标清零并恢复放行普通登录
+        select_mode = "recovered_low"
+        env.service:_refresh_online_cache()
+        assert.are.equal(0, env.service.online_stats_missing_agents)
+        assert.is_true(env.service.cached_online_stats.complete)
+        assert.is_false(env.service.cached_online_stats.degraded)
+        assert.is_true(env.service:login({}, make_req("normal_5")).ok)
+
+        -- 校验 Prometheus 暴露 login_online_stats_missing_agents 指标
+        local families = env.service:metrics(".login")
+        local found_missing_metric = false
+        for _, f in ipairs(families) do
+            if f.name == "login_online_stats_missing_agents" then
+                found_missing_metric = true
+                assert.are.equal(0, f.samples[1].value)
+            end
+        end
+        assert.is_true(found_missing_metric)
     end)
 end)

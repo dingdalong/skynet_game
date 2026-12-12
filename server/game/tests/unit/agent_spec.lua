@@ -848,6 +848,7 @@ describe("agent service", function()
         env.fail_save_pids["100001"] = true
 
         env.service.timer:advance(60)
+        env.flush_forks()
         assert.are.equal(1, logout_calls)
         assert.is_true(p.logged_out)
         assert.is_not_nil(env.service.players["100001"])
@@ -855,6 +856,7 @@ describe("agent service", function()
         -- 存盘恢复后定时重试成功并卸载，on_logout 不重复触发
         env.fail_save_pids["100001"] = nil
         env.service.timer:advance(5)
+        env.flush_forks()
         assert.are.equal(1, logout_calls)
         assert.is_nil(env.service.players["100001"])
         assert.are.equal(88, env.db_players["100001"].modules.demo.echo_count)
@@ -1356,7 +1358,7 @@ describe("agent service", function()
         env.service.timer:advance(5)
         assert.is_nil(env.service.players["100051"])
 
-        -- 4. 租约卸载在 flush_save 之外抛异常 -> <close> 忙锁仍自动释放
+        -- 4. 租约卸载在 flush_save 之外抛异常 -> worker xpcall 隔离不拖死扫描，且 <close> 忙锁与去重状态仍自动释放
         assert.is_true(env.service:login({}, {
             player_id = "100051",
             account = "crash_user",
@@ -1373,8 +1375,10 @@ describe("agent service", function()
             error("simulated post-save crash")
         end
         local ok_grace = pcall(env.service.timer.advance, env.service.timer, 10)
-        assert.is_false(ok_grace)
+        assert.is_true(ok_grace)
         assert.is_nil(env.service.busy["100051"])
+        assert.is_nil(env.service.unload_pending["100051"])
+        assert.are.equal(0, env.service.unload_active)
         p2.check_unsaved_mutations = orig_check
     end)
 
@@ -2086,11 +2090,13 @@ describe("agent service", function()
 
         env.service:disconnect({}, "100090", "gate", "gate", "boot-1", 1)
         env.service.timer:advance(5)
+        env.flush_forks()
         assert.are.equal(p, env.service.players["100090"])
         assert.is_true(p:has_dirty())
 
         env.fail_done_ids["op-done-fail"] = nil
         env.service.timer:advance(5)
+        env.flush_forks()
         assert.is_nil(env.service.players["100090"])
         assert.are.equal("done", env.get_pending_op("100090", "op-done-fail").status)
 
@@ -2634,5 +2640,184 @@ describe("agent service", function()
         assert.are.equal(1, p.session_id)
         assert.are.equal(orig_tok, p.resume_token)
         assert.are.equal(0, #env.gate_events)
+    end)
+
+    it("单个慢存盘绝不阻塞租约扫描与其他玩家卸载；过期会话在巡检前或认领收件箱跨期均返回 SESSION_EXPIRED", function()
+        local worker_cos = {}
+        local pause_inbox_expire = false
+        local env
+        env = setup_agent({
+            session_timeout_sec = 300,
+            redis = { host = "127.0.0.1", port = 6379 },
+            defer_fork = true,
+            pending_ops = {
+                ["200004"] = {
+                    {
+                        _id = "op-rec-exp-1",
+                        player_id = "200004",
+                        kind = "demo_grant",
+                        payload = { count = 6 },
+                        status = "pending",
+                        created_at = 1,
+                    },
+                },
+            },
+            inbox_claim_hook = function(pid)
+                if pid == "200004" and pause_inbox_expire then
+                    pause_inbox_expire = false
+                    -- 模拟认领收件箱让出期间跨过租约到期线
+                    env.set_mono_sec(1305)
+                end
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. 两个到期玩家：玩家 1 存盘挂起，_on_lease_scan() 本身绝不挂起，玩家 2 正常卸载且重复扫描不去重失灵
+        local function login_player(pid, sid)
+            local r = env.service:login({}, {
+                player_id = pid,
+                account = "acc_" .. pid,
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "boot-1",
+                session_id = sid,
+                seq = 1,
+            })
+            assert.is_true(r.ok)
+            return assert(env.service.players[pid])
+        end
+
+        local p1 = login_player("200001", 1)
+        local p2 = login_player("200002", 2)
+        local p_alive = login_player("200005", 5)
+        p1.last_active_at = 1000 - 301
+        p2.last_active_at = 1000 - 301
+        p_alive.last_active_at = 1000
+
+        local p1_save_calls = 0
+        local p2_save_calls = 0
+        p1.flush_save = function()
+            p1_save_calls = p1_save_calls + 1
+            coroutine.yield("slow_save_io")
+            return true
+        end
+        p2.flush_save = function()
+            p2_save_calls = p2_save_calls + 1
+            return true
+        end
+
+        -- 捕获 worker 协程以独立推进，验证 _on_lease_scan() 本身零让出完成，且重复扫描去重、不超额起协程
+        local pending_fns = {}
+        local orig_skynet_fork = require("skynet").fork
+        require("skynet").fork = function(fn)
+            pending_fns[#pending_fns + 1] = fn
+        end
+
+        local scan_co = coroutine.create(function()
+            env.service:_on_lease_scan()
+        end)
+        assert.is_true(coroutine.resume(scan_co))
+        assert.are.equal("dead", coroutine.status(scan_co))
+        assert.are.equal(2, env.service.unload_active)
+        assert.are.equal(2, #pending_fns)
+
+        -- 重复扫描：p1 与 p2 均在 unload_pending 中，且已有对应待启动 worker，不重复入队也不多起 worker
+        env.service:_on_lease_scan()
+        assert.are.equal(2, env.service.unload_active)
+        assert.are.equal(2, #pending_fns)
+
+        for i = 1, #pending_fns do
+            local co = coroutine.create(pending_fns[i])
+            local ok_r, why = coroutine.resume(co)
+            assert.is_true(ok_r)
+            worker_cos[#worker_cos + 1] = { co = co, why = why }
+        end
+        assert.are.equal(1, p1_save_calls)
+        assert.are.equal(1, p2_save_calls)
+        -- 玩家 2 已卸载，玩家 1 正在慢盘挂起且保持去重标记
+        assert.is_nil(env.service.players["200002"])
+        assert.is_not_nil(env.service.players["200001"])
+        assert.is_true(env.service.unload_pending["200001"])
+        assert.are.equal(1, env.service.unload_active)
+
+        -- 玩家 1 挂起期间再次扫描：依然零让出完成，且能正常刷新存活玩家 p_alive 的 Redis 路由
+        env.clear_events()
+        env.set_mono_sec(1070)
+        p_alive.last_active_at = 1070
+        env.service:_on_lease_scan()
+        local refreshed_redis = false
+        for _, ev in ipairs(env.gate_events) do
+            if ev.target == ".redis" and ev.cmd == "msetex" and ev.args[1]["online:player:200005"] then
+                refreshed_redis = true
+            end
+        end
+        assert.is_true(refreshed_redis)
+        assert.are.equal(2, #pending_fns) -- 未对挂起中的 p1 重复派发
+
+        -- 恢复玩家 1 慢存盘协程后完成卸载并清零全部状态
+        for i = 1, #worker_cos do
+            if coroutine.status(worker_cos[i].co) == "suspended" then
+                assert.is_true(coroutine.resume(worker_cos[i].co))
+            end
+        end
+        assert.is_nil(env.service.players["200001"])
+        assert.is_nil(env.service.unload_pending["200001"])
+        assert.are.equal(0, env.service.unload_active)
+        require("skynet").fork = orig_skynet_fork
+
+        -- 2. 巡检尚未执行、但单调时钟已过期 1 秒 -> ReconnectReq 必须直接返回 410 SESSION_EXPIRED
+        env.set_mono_sec(1000)
+        local p3 = login_player("200003", 3)
+        env.service:disconnect({}, "200003", "gate", "gate", "boot-1", 3)
+        p3.last_active_at = 1000 - 301
+        local rec_exp1 = env.service:reconnect({}, {
+            player_id = "200003",
+            resume_token = p3.resume_token,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 30,
+            seq = 2,
+        })
+        assert.is_false(rec_exp1.ok)
+        assert.are.equal(game_error.SESSION_EXPIRED, rec_exp1.code)
+
+        -- 3. 重连认领收件箱前未过期，但 DB 让出期间跨过到期时间 -> 返回 410 且兜底落盘翻 done，不留孤儿 claimed
+        env.set_mono_sec(1000)
+        local p4 = login_player("200004", 4)
+        -- 首次登录已消费 pending_ops，重新塞一条待认领条目供重连测试
+        env.flush_forks()
+        env.service:disconnect({}, "200004", "gate", "gate", "boot-1", 4)
+        env.pending_ops["200004"] = {
+            {
+                _id = "op-rec-cross-exp",
+                player_id = "200004",
+                kind = "demo_grant",
+                payload = { count = 7 },
+                status = "pending",
+                created_at = 2,
+            },
+        }
+        p4.last_active_at = 1000
+        env.set_mono_sec(1299)    -- 认领前距上次活动 299s < 300s
+        pause_inbox_expire = true -- 认领回调内把时钟拨到 1305s >= 1300s
+        local rec_exp2 = env.service:reconnect({}, {
+            player_id = "200004",
+            resume_token = p4.resume_token,
+            last_sid = p4.head_sid,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 40,
+            seq = 3,
+        })
+        assert.is_false(rec_exp2.ok)
+        assert.are.equal(game_error.SESSION_EXPIRED, rec_exp2.code)
+        assert.are.equal("done", env.get_pending_op("200004", "op-rec-cross-exp").status)
+        assert.are.equal(13, env.db_players["200004"].modules.demo.echo_count) -- 6 + 7 均安全落盘
     end)
 end)

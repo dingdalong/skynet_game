@@ -63,7 +63,7 @@ flowchart LR
 ```
 
 - **`login` 单例服务（`.login` / `@login`）**：
-  - 负责登录入口保护：先执行 `game.auth.verify` 与 `min_client_version` 校验，再经独立令牌桶（`login_bucket` 与 `reconnect_bucket` 各自 `login_rate_capacity = 200`、`login_rate_per_sec = 100`，刷重连不影响真实登录）限流，并基于 1 秒定时器单飞刷新的缓存校验 `max_online = 10000`（GM 与白名单豁免）。
+  - 负责登录入口保护：先执行 `game.auth.verify` 与 `game.config.version_at_least` 校验，再经独立令牌桶（`login_bucket` 与 `reconnect_bucket` 各自 `login_rate_capacity = 200`、`login_rate_per_sec = 100`，刷重连不影响真实登录）限流，并基于 1 秒定时器单飞刷新的分 agent 有效样本缓存校验 `max_online = 10000`（单次/部分查询超时沿用最近有效值不归零，首次查询缺失或样本长期过期时触发告警并对普通登录保守限流，GM 与白名单豁免）。
   - 在本节点 `in_flight_accounts` `<close>` 守卫之外，配置 `config.redis` 后自动叠加 `helper.redis_lock` 跨节点全局登录锁（`lock:login:<account>`），多节点并发冲突立即返回 `ErrorCode.BUSY`；Redis 短时不可用时自动降级本节点守卫与 MongoDB 唯一索引兜底。
   - 首次登录通过 `game.id` 申请 `player_id` 并以 `$setOnInsert` + `upsert = true` 幂等写入 `accounts`（多节点并发首登撞唯一索引时自动回读），避免同账号并发首次登录产生双档。
   - 执行封禁（基于真实墙钟 `ban_until > os.time()`，并在 `agent:login` 成功后二次复检）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
@@ -71,7 +71,7 @@ flowchart LR
 - **`agent×N` 分片服务（`.agent_1..N` / `@agent_1..N`）**：
   - 由 `game/src/main.lua` 按 `topology.agents_per_game`（默认 `2`）通过 `instance:launch_indexed("agent", N)` 启动并注册集群名 `agent_<index>`。
   - 每个 `agent` 持有一份 `helper.keyed_queue`（按 `player_id` 分键串行）：**所有修改玩家状态的入口**（`login`、`reconnect`、`client`（含在线 `PingReq`）、`disconnect`、`push`/`push_many`/`broadcast`、`kick`/`kick_all`、`player_cmd`、`player_gm`、`wake_inbox`、玩家定时器、租约超时卸载、关服落盘）一律在对应 `player_id` 的串行队列内执行；`client` 在入队前零让出，严格保证单玩家消息 FIFO。
-  - **基于活动租约的单一超时生命周期**：`Player` 记录最近一次收到客户端上行消息（含 `PingReq`）或完成登录/重连的单调时间戳 `last_active_at`；`agent` 每 1 秒巡检一次，超过 `game.session_timeout_sec`（默认 `300s`，环境变量 `GAME_SESSION_TIMEOUT_SEC`）无活动即自动踢出（尽力发送 `KICK_IDLE_TIMEOUT`）、触发 `on_disconnect` / `on_logout`、存盘并卸载。无论断线通知丢失、网关重启还是网络分区，既不会产生永久幽灵在线，玩家也可在租约期内通过任意网关无缝重连/顶号接管内存对象。
+  - **基于活动租约的单一超时生命周期**：`Player` 记录最近一次收到客户端上行消息（含 `PingReq`）或完成登录/重连的单调时间戳 `last_active_at`；`agent` 每 1 秒纯内存巡检一次并按 `player_id` 去重派发至有限并发异步卸载协程（绝不在扫描协程内同步等待存盘 IO），超出 `game.session_timeout_sec`（默认 `300s`，环境变量 `GAME_SESSION_TIMEOUT_SEC`）无活动即自动踢出、触发 `on_disconnect` / `on_logout`、存盘并卸载；`Agent:reconnect` 亦会在认领收件箱前后核对单调时钟，过期立即返回 `SESSION_EXPIRED (410)`。无论断线通知丢失、网关重启还是网络分区，既不会产生永久幽灵在线，玩家也可在租约期内通过任意网关无缝重连/顶号接管内存对象。
 - **玩家模块化结构**：
   - `player/module.lua`（`game.PlayerModule`）：模块基类，声明静态元数据 `name`、`requests`、`commands`、`gm`，提供 `mark_dirty()`、`send()`、`emit()`/`on_event()`/`off_event()`、`timer_after()`/`timer_every()`/`cancel_timer()` 与生命周期钩子。
   - `player/modules.lua`：有序模块注册数组；决定创角、加载、钩子调用、跨天、收件箱消费的确定性顺序。

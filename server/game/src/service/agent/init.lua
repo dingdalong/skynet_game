@@ -31,6 +31,7 @@ local MAX_AUTH_RPC_FRAMES_BYTES = 524288
 local DB_LOAD_TIMEOUT_TICKS = 300
 local SHUTDOWN_RETRY_SLEEP_TICKS = 50
 local LEASE_CHECK_INTERVAL_SEC = 1
+local LEASE_UNLOAD_CONCURRENCY = 16
 local SAVE_RETRY_SEC = 5
 local INBOX_CLAIM_LIMIT = 50
 local ONLINE_ROUTE_KEY_PREFIX = "online:player:"
@@ -55,6 +56,10 @@ local TIMER_CLOSE_WAIT_SEC = 5
 ---@field max_bytes integer
 ---@field overflowed boolean
 
+---@class game.UnloadTask
+---@field pid string
+---@field player game.Player
+
 ---@class game.AgentRequestMetric
 ---@field count integer
 ---@field duration_seconds number
@@ -75,6 +80,13 @@ local TIMER_CLOSE_WAIT_SEC = 5
 ---@field gm_req_id integer?
 ---@field outbox table<string, game.OutboxBucket>
 ---@field max_auth_rpc_frames_bytes integer
+---@field unload_concurrency integer
+---@field unload_pending table<string, boolean>
+---@field unload_queue table<integer, game.UnloadTask>
+---@field unload_queue_head integer
+---@field unload_queue_tail integer
+---@field unload_active integer
+---@field unload_starting integer
 ---@field closing boolean
 ---@field online_count integer
 ---@field loaded_count integer
@@ -121,6 +133,18 @@ local PLAYER_CALL_GUARD_MT = {
 local AUTH_COLLECTOR_GUARD_MT = {
     __close = function(guard)
         guard.player:set_auth_frame_collector(nil)
+    end,
+}
+
+local UNLOAD_PID_GUARD_MT = {
+    __close = function(guard)
+        guard.owner.unload_pending[guard.pid] = nil
+    end,
+}
+
+local UNLOAD_WORKER_GUARD_MT = {
+    __close = function(guard)
+        guard.owner.unload_active = guard.owner.unload_active - 1
     end,
 }
 
@@ -206,6 +230,13 @@ function Agent:ctor()
     self.gm_req_id = nil
     self.outbox = {}
     self.max_auth_rpc_frames_bytes = MAX_AUTH_RPC_FRAMES_BYTES
+    self.unload_concurrency = LEASE_UNLOAD_CONCURRENCY
+    self.unload_pending = {}
+    self.unload_queue = {}
+    self.unload_queue_head = 1
+    self.unload_queue_tail = 0
+    self.unload_active = 0
+    self.unload_starting = 0
     self.closing = false
     self.online_count = 0
     self.loaded_count = 0
@@ -852,30 +883,109 @@ function Agent:_enter_grace(player)
     player:call_hook("on_disconnect")
 end
 
----单一租约巡检：扫描所有已加载玩家，超出 `session_timeout_sec` 无上行消息/心跳（或到达存盘重试时间）即异步卸载。
+---判断玩家会话租约是否已超出 `session_timeout_sec`（使用单调时钟）。
+---@param player game.Player
+---@param now number
+---@return boolean
+function Agent:_is_lease_expired(player, now)
+    local timeout = self.config.game.session_timeout_sec
+    return (now - player.last_active_at) >= timeout
+end
+
+---@param pid string
+---@param player game.Player
+function Agent:_enqueue_unload(pid, player)
+    if self.unload_pending[pid] then
+        return
+    end
+    self.unload_pending[pid] = true
+    local tail = self.unload_queue_tail + 1
+    self.unload_queue_tail = tail
+    self.unload_queue[tail] = { pid = pid, player = player }
+end
+
+---@return game.UnloadTask?
+function Agent:_pop_unload()
+    local head = self.unload_queue_head
+    if head > self.unload_queue_tail then
+        return nil
+    end
+    local task = self.unload_queue[head]
+    self.unload_queue[head] = nil
+    head = head + 1
+    if head > self.unload_queue_tail then
+        self.unload_queue_head = 1
+        self.unload_queue_tail = 0
+    else
+        self.unload_queue_head = head
+    end
+    return task
+end
+
+function Agent:_run_unload_worker()
+    if self.unload_starting > 0 then
+        self.unload_starting = self.unload_starting - 1
+    end
+    local _worker_guard <close> = setmetatable({ owner = self }, UNLOAD_WORKER_GUARD_MT)
+    local _ = _worker_guard
+
+    while not self.closing do
+        local task = self:_pop_unload()
+        if not task then
+            break
+        end
+        local pid = task.pid
+        local expected_player = task.player
+        do
+            local _pid_guard <close> = setmetatable({ owner = self, pid = pid }, UNLOAD_PID_GUARD_MT)
+            local _ = _pid_guard
+            local ok, err = xpcall(self.queue.run, debug.traceback, self.queue, pid, function()
+                self:_unload_expired_player(pid, expected_player)
+            end)
+            if not ok then
+                log.failure(
+                    self.service_name,
+                    "lease_unload",
+                    string.format("player_id=%s err=%s", pid, tostring(err))
+                )
+            end
+        end
+    end
+end
+
+function Agent:_pump_unload_workers()
+    while not self.closing and self.unload_active < self.unload_concurrency do
+        local queued = self.unload_queue_tail - self.unload_queue_head + 1
+        if queued <= self.unload_starting then
+            break
+        end
+        self.unload_active = self.unload_active + 1
+        self.unload_starting = self.unload_starting + 1
+        local service = self
+        skynet.fork(function()
+            service:_run_unload_worker()
+        end)
+    end
+end
+
+---单一租约巡检：纯内存扫描已加载玩家，将到期或到达存盘重试时间的玩家按 pid 去重派发给有限并发异步卸载协程，
+---绝不在扫描协程内同步执行存盘 IO，防止单玩家慢盘拖停其他玩家卸载与 Redis 在线路由续期。
 function Agent:_on_lease_scan()
     if self.closing then
         return
     end
     local now = self:_monotonic_sec()
-    local timeout = self.config.game.session_timeout_sec
-    local expired = {}
     for pid, player in pairs(self.players) do
-        if not self.busy[pid] then
-            if not player.logged_out and (now - player.last_active_at) >= timeout then
-                expired[#expired + 1] = { pid = pid, player = player }
+        if not self.busy[pid] and not self.unload_pending[pid] then
+            if not player.logged_out and self:_is_lease_expired(player, now) then
+                self:_enqueue_unload(pid, player)
             elseif player.logged_out and (player.next_save_retry_at or 0) <= now then
-                expired[#expired + 1] = { pid = pid, player = player }
+                self:_enqueue_unload(pid, player)
             end
         end
     end
     self:_refresh_online_routes(now)
-    for i = 1, #expired do
-        local item = expired[i]
-        self:_dispatch_player_async(item.pid, function()
-            self:_unload_expired_player(item.pid, item.player)
-        end)
-    end
+    self:_pump_unload_workers()
 end
 
 ---@param pid string
@@ -1205,6 +1315,7 @@ function Agent:reconnect(_, req)
             player == nil
             or player.logged_out
             or (player.state ~= "grace" and player.state ~= "online")
+            or self:_is_lease_expired(player, self:_monotonic_sec())
             or type(player.resume_token) ~= "string"
             or not crypto.equals(player.resume_token, req.resume_token)
             or not player:can_replay(last_sid)
@@ -1212,7 +1323,7 @@ function Agent:reconnect(_, req)
             return { ok = false, code = game_error.SESSION_EXPIRED, error = "session expired" }
         end
 
-        -- 先完成收件箱原子认领，再复检前置条件、剩余预算并采集 ReconnectRes，避免让出期间产生副作用。
+        -- 先完成收件箱原子认领，再复检前置条件、单调时钟租约、剩余预算并采集 ReconnectRes，避免让出期间产生副作用。
         local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
 
         local rem_before_commit = self:_remaining_budget_ticks(budget_ticks, started_at)
@@ -1230,6 +1341,7 @@ function Agent:reconnect(_, req)
             self.players[pid] ~= player
             or player.logged_out
             or (player.state ~= "grace" and player.state ~= "online")
+            or self:_is_lease_expired(player, self:_monotonic_sec())
             or type(player.resume_token) ~= "string"
             or not crypto.equals(player.resume_token, req.resume_token)
             or not player:can_replay(last_sid)
@@ -2065,6 +2177,10 @@ end
 ---@return boolean
 function Agent:close()
     self.closing = true
+    self.unload_queue = {}
+    self.unload_queue_head = 1
+    self.unload_queue_tail = 0
+    self.unload_pending = {}
     if self.timer then
         self.timer:close(TIMER_CLOSE_WAIT_SEC)
     end
