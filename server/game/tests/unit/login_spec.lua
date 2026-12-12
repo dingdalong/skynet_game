@@ -123,6 +123,8 @@ local function setup_login(opts)
     local redis_hook = opts.redis_hook
     local redis_locks = opts.redis_locks or {}
     local redis_calls = {}
+    local warnings = {}
+    local alerts = {}
 
     local cfg = {
         runtime = { env = opts.env or "dev" },
@@ -162,7 +164,23 @@ local function setup_login(opts)
                 return fn(...)
             end
         end,
-        log = { info = function() end, warn = function() end, failure = function() end },
+        log = {
+            info = function() end,
+            warn = function(tag, action, fmt, ...)
+                warnings[#warnings + 1] = {
+                    tag = tag,
+                    action = action,
+                    message = type(fmt) == "string" and string.format(fmt, ...) or tostring(fmt),
+                }
+            end,
+            failure = function() end,
+        },
+        ["game.alert"] = {
+            install = function() end,
+            emit = function(tag, action, message, extra)
+                alerts[#alerts + 1] = { tag = tag, action = action, message = message, extra = extra }
+            end,
+        },
         ["etc.cfg"] = cfg,
         ["helper.protobuf"] = {
             load = protobuf.load,
@@ -523,6 +541,8 @@ local function setup_login(opts)
         reload_calls = reload_calls,
         redis_locks = redis_locks,
         redis_calls = redis_calls,
+        warnings = warnings,
+        alerts = alerts,
         orders = orders,
         mail_sends = mail_sends,
         set_now = function(ts)
@@ -631,11 +651,18 @@ describe("login service", function()
         assert.are.equal(game_error.UNAUTHORIZED, r_bad_tok.code)
         assert.are.equal(sel_before_bad, #env.select_calls)
 
-        -- 版本过低 -> VERSION_TOO_OLD（不得触发集群 _query_online_stats 扇出）
-        local r_old_ver = env.service:login({}, req_for("bob", "1.1.9"))
-        assert.is_false(r_old_ver.ok)
-        assert.are.equal(game_error.VERSION_TOO_OLD, r_old_ver.code)
+        -- 版本过低或非法版本格式 -> VERSION_TOO_OLD（不得触发集群 _query_online_stats 扇出）
+        for _, rejected_ver in ipairs({ "1.1.9", "1..2", "1.2.", "..1", "" }) do
+            local r_old_ver = env.service:login({}, req_for("bob", rejected_ver))
+            assert.is_false(r_old_ver.ok)
+            assert.are.equal(game_error.VERSION_TOO_OLD, r_old_ver.code)
+        end
         assert.are.equal(sel_before_bad, #env.select_calls)
+
+        -- 同版本、带 v 前缀与合法预发布后缀放行
+        assert.is_true(env.service:login({}, req_for("ver_eq", "1.2.0")).ok)
+        assert.is_true(env.service:login({}, req_for("ver_v", "v1.2.0")).ok)
+        assert.is_true(env.service:login({}, req_for("ver_rc", "1.2.0-rc1")).ok)
 
         -- 封禁账号 -> BANNED
         local r_ban = env.service:login({}, req_for("banned_user", "1.2.0"))
@@ -1344,31 +1371,43 @@ describe("login service", function()
             }
         end
 
-        -- 1. 正常登录加锁并在返回前经 <close> 释放锁
+        -- 1. 正常登录加锁并在返回前经 <close> 释放锁，且不得误触发降级警告或告警
         assert.is_true(env.service:login({}, make_req("alice")).ok)
         assert.is_nil(shared_locks["lock:login:alice"])
         assert.are.equal(2, #env.redis_calls)
         assert.are.equal("lock", env.redis_calls[1].cmd)
         assert.are.equal("unlock", env.redis_calls[2].cmd)
+        assert.are.equal(0, #env.warnings)
+        assert.are.equal(0, #env.alerts)
 
-        -- 2. 其他节点已持锁时直接返回 BUSY
+        -- 2. 其他节点已持锁时直接返回 BUSY，不触发降级告警
         shared_locks["lock:login:bob"] = "other-node-token"
         local r_busy = env.service:login({}, make_req("bob"))
         assert.is_false(r_busy.ok)
         assert.are.equal(game_error.BUSY, r_busy.code)
         assert.are.equal("other-node-token", shared_locks["lock:login:bob"])
+        assert.are.equal(0, #env.warnings)
+        assert.are.equal(0, #env.alerts)
         shared_locks["lock:login:bob"] = nil
 
-        -- 3. 持锁期间抛异常时 <close> 守卫确定性解锁
+        -- 3. 持锁期间抛异常时 <close> 守卫确定性解锁，且不触发降级告警
         throw_in_db = true
         local ok_err = pcall(env.service.login, env.service, {}, make_req("charlie"))
         assert.is_false(ok_err)
         assert.is_nil(shared_locks["lock:login:charlie"])
+        assert.are.equal(0, #env.warnings)
+        assert.are.equal(0, #env.alerts)
         throw_in_db = false
 
-        -- 4. Redis 超时故障时降级为本节点守卫，不阻断登录
+        -- 4. Redis 超时故障时降级为本节点守卫，记录降级警告与告警（不含锁令牌）
         redis_fail = true
         assert.is_true(env.service:login({}, make_req("dave")).ok)
+        assert.are.equal(1, #env.warnings)
+        assert.are.equal("redis_lock", env.warnings[1].action)
+        assert.matches("rpc_failed", env.warnings[1].message)
+        assert.are.equal(1, #env.alerts)
+        assert.are.equal("redis_lock_degraded", env.alerts[1].action)
+        assert.are.equal("rpc_failed", env.alerts[1].message)
     end)
 
     it("GM clock_offset 支持 add_sec / target_time / reset，GM set_open_time 动态设置并在 prod 已开服时要求 force=true", function()

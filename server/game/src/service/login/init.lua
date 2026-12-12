@@ -11,6 +11,7 @@ local Metrics = require("helper.metrics")
 local RedisLock = require("helper.redis_lock")
 local network_rpc = require("network.rpc")
 local nodes = require("network.nodes")
+local game_config = require("game.config")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
 local datatable = require("game.datatable")
@@ -116,56 +117,6 @@ local ONLINE_CACHE_GUARD_MT = {
         end
     end,
 }
-
----@param raw string?
----@return integer[]?
-local function parse_semver_parts(raw)
-    if type(raw) ~= "string" or raw == "" then
-        return nil
-    end
-    local core = raw:gsub("^v", ""):match("^([0-9%.]+)")
-    if not core or core == "" then
-        return nil
-    end
-    local parts = {}
-    for seg in core:gmatch("%d+") do
-        local num = math.tointeger(seg)
-        if num == nil then
-            return nil
-        end
-        parts[#parts + 1] = num
-    end
-    if #parts == 0 then
-        return nil
-    end
-    return parts
-end
-
----@param client_version string?
----@param min_version string?
----@return boolean
-local function version_at_least(client_version, min_version)
-    if type(min_version) ~= "string" or min_version == "" then
-        return true
-    end
-    local actual = parse_semver_parts(client_version)
-    local required = parse_semver_parts(min_version)
-    if not required then
-        return true
-    end
-    if not actual then
-        return false
-    end
-    local len = #actual > #required and #actual or #required
-    for i = 1, len do
-        local a = actual[i] or 0
-        local b = required[i] or 0
-        if a ~= b then
-            return a > b
-        end
-    end
-    return true
-end
 
 ---@param gate_node string
 ---@param gate_service string
@@ -502,7 +453,7 @@ function Login:login(_, req)
     end
     local account = account_or_err
 
-    if not version_at_least(req.client_version, self.config.game.min_client_version) then
+    if not game_config.version_at_least(req.client_version, self.config.game.min_client_version) then
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.VERSION_TOO_OLD, error = "client version too old" }
     end
@@ -530,21 +481,22 @@ function Login:login(_, req)
             rpc = network_rpc,
         })
     end
-    local _redis_lock <close>, redis_lock_err = acquire_global_login_lock()
-    local _ = _redis_lock
-    if redis_lock_err == "locked" then
-        self.login_fail_total = self.login_fail_total + 1
-        return { ok = false, code = game_error.BUSY, error = "login in progress" }
-    elseif redis_lock_err ~= nil then
-        -- Redis 为节点启动必需依赖；此处仅针对运行期 Redis 短暂抖动/重启做降级兜底并上报去重告警，避免全服登录瘫痪。
-        log.warn(
-            "login",
-            "redis_lock",
-            "运行期全局登录锁获取失败，临时降级本节点守卫 account=%s err=%s",
-            account,
-            tostring(redis_lock_err)
-        )
-        alert.emit("login", "redis_lock_degraded", tostring(redis_lock_err), { account = account })
+    local _redis_lock <close>, redis_lock_token_or_err = acquire_global_login_lock()
+    if not _redis_lock then
+        if redis_lock_token_or_err == "locked" then
+            self.login_fail_total = self.login_fail_total + 1
+            return { ok = false, code = game_error.BUSY, error = "login in progress" }
+        elseif redis_lock_token_or_err ~= nil then
+            -- Redis 为节点启动必需依赖；此处仅针对运行期 Redis 短暂抖动/重启做降级兜底并上报去重告警，避免全服登录瘫痪。
+            log.warn(
+                "login",
+                "redis_lock",
+                "运行期全局登录锁获取失败，临时降级本节点守卫 account=%s err=%s",
+                account,
+                tostring(redis_lock_token_or_err)
+            )
+            alert.emit("login", "redis_lock_degraded", tostring(redis_lock_token_or_err), { account = account })
+        end
     end
 
     local find_code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account })

@@ -151,6 +151,90 @@ function GameConfig.is_safe_egress_proxy_url(url)
     return GameConfig.is_private_or_loopback_ip(host_only)
 end
 
+---解析数字版本号为非负整数段数组（配置校验与登录服务共用同一规则）。
+---支持可选小写 `v` 前缀；默认严格要求纯数字点分段（禁止空段、首尾点与非数字字符）；
+---仅当 `opts.allow_suffix == true` 时允许剥离 `-prerelease` / `+build` 后缀。
+---@param raw any
+---@param opts { allow_suffix: boolean? }?
+---@return integer[]?
+function GameConfig.parse_version(raw, opts)
+    if type(raw) ~= "string" or raw == "" then
+        return nil
+    end
+    local body = raw
+    if body:sub(1, 1) == "v" then
+        body = body:sub(2)
+    end
+    if body == "" then
+        return nil
+    end
+
+    local core = body
+    if opts and opts.allow_suffix == true then
+        local sep_pos = body:find("[-+]")
+        if sep_pos ~= nil then
+            if sep_pos == #body then
+                return nil
+            end
+            core = body:sub(1, sep_pos - 1)
+        end
+    end
+    if core == "" or core:sub(1, 1) == "." or core:sub(-1) == "." then
+        return nil
+    end
+
+    local parts = {}
+    local pos = 1
+    local len = #core
+    while pos <= len do
+        local dot_pos = core:find(".", pos, true)
+        local seg = dot_pos and core:sub(pos, dot_pos - 1) or core:sub(pos)
+        if seg == "" or not seg:match("^%d+$") then
+            return nil
+        end
+        local num = math.tointeger(seg)
+        if num == nil or num < 0 then
+            return nil
+        end
+        parts[#parts + 1] = num
+        if not dot_pos then
+            break
+        end
+        pos = dot_pos + 1
+    end
+    if #parts == 0 then
+        return nil
+    end
+    return parts
+end
+
+---判断客户端版本是否满足服务端最低版本要求（空 `min_version` 表示不限制；任一非法版本按 fail-closed 拒绝）。
+---@param client_version any
+---@param min_version any
+---@return boolean
+function GameConfig.version_at_least(client_version, min_version)
+    if min_version == nil or min_version == "" then
+        return true
+    end
+    local required = GameConfig.parse_version(min_version)
+    if not required then
+        return false
+    end
+    local actual = GameConfig.parse_version(client_version, { allow_suffix = true })
+    if not actual then
+        return false
+    end
+    local len = #actual > #required and #actual or #required
+    for i = 1, len do
+        local a = actual[i] or 0
+        local b = required[i] or 0
+        if a ~= b then
+            return a > b
+        end
+    end
+    return true
+end
+
 ---解析布尔环境变量（支持 `true`/`1`/`false`/`0`，大小写不敏感；非法值原样返回交由校验报错）。
 ---@param name string
 ---@return boolean|string|nil

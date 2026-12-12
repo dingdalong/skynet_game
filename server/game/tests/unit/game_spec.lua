@@ -84,13 +84,47 @@ describe("game config and main", function()
             }, schema, nil)
         end)
 
-        -- 非法 min_client_version 启动期 fail-fast（不静默放行）
+        -- 合法 min_client_version（含单段、多段、v 前缀）通过校验
+        for _, valid_ver in ipairs({ "1", "1.2", "1.2.0", "v1.2.0" }) do
+            local ver_cfg = game_config.build(common, {
+                auth = { secret = "test-secret" },
+                game = { min_client_version = valid_ver },
+            }, schema, nil)
+            assert.are.equal(valid_ver, ver_cfg.game.min_client_version)
+        end
+
+        -- 非法 min_client_version 启动期 fail-fast（含空段、尾点、后缀与非数字串）
+        for _, bad_ver in ipairs({ "release-2.0", "1..2", "1.2.", ".1.2", "..1", "1.2.0-rc1", "v" }) do
+            assert.error_matches(function()
+                game_config.build(common, {
+                    auth = { secret = "test-secret" },
+                    game = { min_client_version = bad_ver },
+                }, schema, nil)
+            end, "min_client_version")
+        end
+
+        -- 单 game 节点无需在 cluster.peers 中配置自身地址
+        local single_cfg = game_config.build(common, {
+            auth = { secret = "test-secret" },
+            topology = { game_nodes = { "game" }, agents_per_game = 2 },
+            cluster = { peers = { gate = "127.0.0.1:19001" } },
+        }, schema, nil)
+        assert.is_nil(single_cfg.cluster.peers.game)
+
+        -- 多 game 节点互配对端地址通过校验；缺少其他逻辑节点地址时启动报错并指出节点名
+        local multi_ok = game_config.build(common, {
+            auth = { secret = "test-secret" },
+            topology = { game_nodes = { "game", "game2" }, agents_per_game = 2 },
+            cluster = { peers = { gate = "127.0.0.1:19001", game2 = "127.0.0.1:19003" } },
+        }, schema, nil)
+        assert.are.equal("127.0.0.1:19003", multi_ok.cluster.peers.game2)
+
         assert.error_matches(function()
             game_config.build(common, {
                 auth = { secret = "test-secret" },
-                game = { min_client_version = "release-2.0" },
+                topology = { game_nodes = { "game", "game2" }, agents_per_game = 2 },
             }, schema, nil)
-        end, "min_client_version")
+        end, "game2")
 
         -- Redis 为 game 节点启动期必需依赖：缺失配置必须 fail-fast
         local no_redis_common = table.deep_copy(common)

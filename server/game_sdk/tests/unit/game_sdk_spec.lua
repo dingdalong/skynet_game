@@ -379,4 +379,34 @@ describe("game_sdk", function()
         assert.is_false(prod_instance.enforce_known_collections)
         assert.are.equal(1, prod_instance:insert({}, "ad_hoc_col", { a = 1 }))
     end)
+
+    it("game.config.parse_version 与 version_at_least 严格解析数字版本号并支持客户端后缀", function()
+        assert.are.same({ 1 }, game_config.parse_version("1"))
+        assert.are.same({ 1, 2, 0 }, game_config.parse_version("1.2.0"))
+        assert.are.same({ 1, 2, 0 }, game_config.parse_version("v1.2.0"))
+
+        -- 严格模式拒绝空段、首尾点、非法字符与预发布后缀
+        for _, bad in ipairs({ "", "v", ".1", "1.", "1.2.", "1..2", "..1", "1.2a", "V1.2.0", "release-2.0", "1.2.0-rc1" }) do
+            assert.is_nil(game_config.parse_version(bad), "应拒绝版本: " .. bad)
+        end
+
+        -- allow_suffix 模式允许合法 -/+ 后缀，仍拒绝空后缀与非法核心段
+        assert.are.same({ 1, 2, 0 }, game_config.parse_version("1.2.0-rc.1", { allow_suffix = true }))
+        assert.are.same({ 1, 2, 0 }, game_config.parse_version("v1.2.0+build42", { allow_suffix = true }))
+        assert.is_nil(game_config.parse_version("1.2.0-", { allow_suffix = true }))
+        assert.is_nil(game_config.parse_version("1..2-rc1", { allow_suffix = true }))
+        assert.is_nil(game_config.parse_version("1.2.-rc1", { allow_suffix = true }))
+
+        -- version_at_least 比较语义
+        assert.is_true(game_config.version_at_least("", ""))
+        assert.is_true(game_config.version_at_least("1.2", "1.2.0"))
+        assert.is_true(game_config.version_at_least("1.2.0", "1.2.0"))
+        assert.is_true(game_config.version_at_least("v1.2.1", "1.2.0"))
+        assert.is_true(game_config.version_at_least("1.2.0-rc1", "1.2.0"))
+        assert.is_false(game_config.version_at_least("1.1.9", "1.2.0"))
+        assert.is_false(game_config.version_at_least("1..2", "1.2.0"))
+        assert.is_false(game_config.version_at_least("1.2.", "1.2.0"))
+        assert.is_false(game_config.version_at_least("..1", "1.0.0"))
+        assert.is_false(game_config.version_at_least("1.2.0", "invalid-min"))
+    end)
 end)
