@@ -52,6 +52,12 @@ local VALID_AUTH_MODES = {
 ---@field metrics_timeout_ticks integer
 ---@field signature_window_sec integer
 
+---@class game.HttpClientConfig
+---@field max_concurrency integer
+---@field default_timeout_sec number
+---@field egress_proxy_url string?
+---@field allow_unsafe_direct boolean?
+
 local GameConfig = {}
 
 ---@param target any
@@ -152,6 +158,12 @@ function GameConfig.defaults()
         metrics_timeout_ticks = 500,
         signature_window_sec = 60,
     }
+    defaults.http_client = {
+        max_concurrency = 32,
+        default_timeout_sec = 5,
+        egress_proxy_url = nil,
+        allow_unsafe_direct = false,
+    }
     return defaults
 end
 
@@ -199,6 +211,17 @@ function GameConfig.game_env()
             host = admin_host,
             port = admin_port,
             secret = admin_secret,
+        }
+    end
+
+    local hc_proxy = Loader.env("HTTP_CLIENT_EGRESS_PROXY_URL")
+    local hc_max_conc = Loader.env_number("HTTP_CLIENT_MAX_CONCURRENCY")
+    local hc_timeout = Loader.env_number("HTTP_CLIENT_TIMEOUT_SEC")
+    if hc_proxy ~= nil or hc_max_conc ~= nil or hc_timeout ~= nil then
+        env.http_client = {
+            egress_proxy_url = hc_proxy,
+            max_concurrency = hc_max_conc,
+            default_timeout_sec = hc_timeout,
         }
     end
 
@@ -315,6 +338,27 @@ local function validate_admin(admin)
     end
 end
 
+---@param hc table
+local function validate_http_client(hc)
+    if hc.max_concurrency ~= nil then
+        Loader.integer_field(hc.max_concurrency, "http_client.max_concurrency", 1)
+    end
+    if hc.default_timeout_sec ~= nil then
+        local v = non_negative_finite_number(hc.default_timeout_sec, "http_client.default_timeout_sec")
+        assert(v > 0, "服务器配置 http_client.default_timeout_sec 必须大于 0")
+    end
+    if hc.egress_proxy_url ~= nil then
+        local url = Loader.string_field(hc.egress_proxy_url, "http_client.egress_proxy_url")
+        assert(
+            url:match("^http://") ~= nil,
+            "服务器配置 http_client.egress_proxy_url 必须是内网 HTTP 地址（如 http://127.0.0.1:18080）"
+        )
+    end
+    if hc.allow_unsafe_direct ~= nil then
+        Loader.boolean_field(hc.allow_unsafe_direct, "http_client.allow_unsafe_direct")
+    end
+end
+
 ---游戏领域级配置校验。
 ---@param config table
 function GameConfig.validate_game(config)
@@ -370,6 +414,9 @@ function GameConfig.validate_game(config)
     end
     if config.admin ~= nil then
         validate_admin(Loader.table_field(config.admin, "admin"))
+    end
+    if config.http_client ~= nil then
+        validate_http_client(Loader.table_field(config.http_client, "http_client"))
     end
 end
 

@@ -290,10 +290,21 @@ local function setup_login(opts)
                 if target == ".database" and cmd == "find" then
                     local col, filter = ...
                     if col == "orders" then
+                        local function status_ok(actual, expected)
+                            if type(expected) == "table" and type(expected["$in"]) == "table" then
+                                for _, item in ipairs(expected["$in"]) do
+                                    if actual == item then
+                                        return true
+                                    end
+                                end
+                                return false
+                            end
+                            return actual == expected
+                        end
                         local rows = {}
                         for _, doc in pairs(orders) do
                             if
-                                doc.status == filter.status
+                                status_ok(doc.status, filter.status)
                                 and (doc.claimed_at or 0) <= filter.claimed_at["$lte"]
                                 and (filter.player_id == nil or doc.player_id == filter.player_id)
                             then
@@ -344,10 +355,21 @@ local function setup_login(opts)
                 if target == ".database" and cmd == "find" then
                     local col, filter = ...
                     if col == "orders" then
+                        local function status_ok(actual, expected)
+                            if type(expected) == "table" and type(expected["$in"]) == "table" then
+                                for _, item in ipairs(expected["$in"]) do
+                                    if actual == item then
+                                        return true
+                                    end
+                                end
+                                return false
+                            end
+                            return actual == expected
+                        end
                         local rows = {}
                         for _, doc in pairs(orders) do
                             if
-                                doc.status == filter.status
+                                status_ok(doc.status, filter.status)
                                 and (doc.claimed_at or 0) <= filter.claimed_at["$lte"]
                                 and (filter.player_id == nil or doc.player_id == filter.player_id)
                             then
@@ -383,6 +405,30 @@ local function setup_login(opts)
                     return base_error.succ, { _id = "m-" .. #mail_sends }
                 end
                 assert.are.equal(".database", target)
+                if cmd == "find_and_modify" and col == "orders" then
+                    local d = orders[arg1.query._id]
+                    local want = arg1.query.status
+                    local matched_status = false
+                    if d then
+                        if type(want) == "table" and type(want["$in"]) == "table" then
+                            for _, item in ipairs(want["$in"]) do
+                                if d.status == item then
+                                    matched_status = true
+                                    break
+                                end
+                            end
+                        else
+                            matched_status = (d.status == want)
+                        end
+                    end
+                    if d and matched_status and arg1.update and arg1.update["$set"] then
+                        for k, v in pairs(arg1.update["$set"]) do
+                            d[k] = v
+                        end
+                        return base_error.succ, table.deep_copy(d)
+                    end
+                    return base_error.succ, nil
+                end
                 if cmd == "update_fields" and col == "orders" then
                     local d = orders[arg1._id]
                     if d and d.status == arg1.status then

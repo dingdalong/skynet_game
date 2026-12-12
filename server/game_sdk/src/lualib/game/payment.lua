@@ -36,6 +36,7 @@ local MAX_STUCK_LIMIT = 200
 ---@field player_id string?
 ---@field alert_on_stuck boolean?
 ---@field actor string?
+---@field allow_reissuing boolean? 允许对超时卡在 `reissuing` 态的崩溃补发单重试（默认 `false`）
 
 ---@class game.Payment
 local Payment = {}
@@ -305,7 +306,7 @@ function Payment.deliver_order(order, deliver_fn, opts)
     }
 end
 
----查询超时停留在 `claimed` 态的滞留支付订单（走 `status_claimed_at` 索引），供对账告警与 GM 排查。
+---查询超时停留在 `claimed` 或 `reissuing` 态的滞留支付订单（走 `status_claimed_at` 索引），供对账告警与 GM 排查。
 ---@param opts game.PaymentOptions?
 ---@return table[]
 function Payment.list_stuck(opts)
@@ -320,9 +321,10 @@ function Payment.list_stuck(opts)
     assert(type(limit) == "number" and math.type(limit) == "integer" and limit >= 1 and limit <= MAX_STUCK_LIMIT,
         "limit 必须在 1..200 之间")
 
+    local cutoff = now - stale_sec
     local filter = {
-        status = "claimed",
-        claimed_at = { ["$lte"] = now - stale_sec },
+        status = { ["$in"] = { "claimed", "reissuing" } },
+        claimed_at = { ["$lte"] = cutoff },
     }
     if opts and opts.player_id ~= nil then
         assert_safe_string(opts.player_id, "player_id")
@@ -334,7 +336,15 @@ function Payment.list_stuck(opts)
         limit = limit,
     })
     assert(code == base_error.succ, "查询滞留支付订单失败 code=" .. tostring(code))
-    local out = type(rows) == "table" and rows or {}
+    local out = {}
+    if type(rows) == "table" then
+        for i = 1, #rows do
+            local doc = rows[i]
+            if doc.status == "claimed" or (doc.reissue_started_at or doc.claimed_at or 0) <= cutoff then
+                out[#out + 1] = doc
+            end
+        end
+    end
     if #out > 0 and opts and opts.alert_on_stuck == true then
         alert.emit("payment", "stuck_orders", string.format("检测到 %d 笔滞留支付订单", #out), {
             count = #out,
@@ -344,7 +354,8 @@ function Payment.list_stuck(opts)
     return out
 end
 
----GM 人工核实滞留订单后触发补发：仅允许对 `status == "claimed"` 订单执行，通过幂等 `deliver_fn` 补发并标记 `done` + 留痕。
+---GM 人工核实滞留订单后触发补发：先通过原子 `find_and_modify` 将 `claimed → reissuing` 抢占补发权（杜绝多 GM 并发双补），
+---再执行幂等 `deliver_fn` 并在成功后翻为 `done` + 留痕；若 `deliver_fn` 失败则自动回退 `claimed` 供修复后重试。
 ---@param order_id string
 ---@param deliver_fn fun(doc: table): boolean, any?
 ---@param opts game.PaymentOptions?
@@ -359,25 +370,56 @@ function Payment.reissue_stuck(order_id, deliver_fn, opts)
     local now = (opts and opts.now) or os.time()
     local actor = (opts and opts.actor) or "gm"
 
-    local code, doc = rpc.call(db_addr, "find_one", collection, { _id = order_id })
-    if code ~= base_error.succ then
-        return false, "query_order_failed"
+    local allowed_status = (opts and opts.allow_reissuing == true)
+        and { ["$in"] = { "claimed", "reissuing" } }
+        or "claimed"
+    local c_code, doc = rpc.call_no_timeout(db_addr, "find_and_modify", collection, {
+        query = {
+            _id = order_id,
+            status = allowed_status,
+        },
+        update = {
+            ["$set"] = {
+                status = "reissuing",
+                reissue_started_at = now,
+                reissued_by = actor,
+            },
+        },
+        new = true,
+    })
+    if c_code ~= base_error.succ then
+        return false, "claim_reissue_failed"
     end
     if type(doc) ~= "table" then
-        return false, "order_not_found"
-    end
-    if doc.status ~= "claimed" then
-        return false, "order_not_claimed:" .. tostring(doc.status)
+        local q_code, existing = rpc.call(db_addr, "find_one", collection, { _id = order_id })
+        if q_code ~= base_error.succ then
+            return false, "query_order_failed"
+        end
+        if type(existing) ~= "table" then
+            return false, "order_not_found"
+        end
+        return false, "order_not_claimed:" .. tostring(existing.status)
     end
 
     local ok_call, ok_deliver, deliver_err = xpcall(deliver_fn, debug.traceback, doc)
     if not ok_call or ok_deliver == false then
-        return false, not ok_call and tostring(ok_deliver) or tostring(deliver_err or "reissue_deliver_failed")
+        local reason = not ok_call and tostring(ok_deliver) or tostring(deliver_err or "reissue_deliver_failed")
+        pcall(rpc.call_no_timeout, db_addr, "update_fields", collection, {
+            _id = order_id,
+            status = "reissuing",
+        }, {
+            status = "claimed",
+            last_reissue_error = reason:sub(1, 256),
+            last_reissue_failed_at = now,
+        }, {
+            upsert = false,
+        })
+        return false, reason
     end
 
     local u_code, matched = rpc.call_no_timeout(db_addr, "update_fields", collection, {
         _id = order_id,
-        status = "claimed",
+        status = "reissuing",
     }, {
         status = "done",
         done_at = now,

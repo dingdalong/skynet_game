@@ -1665,6 +1665,9 @@ function Login:_gm_order_reissue(args, ctx)
     if type(order_id) ~= "string" or order_id == "" then
         return { ok = false, code = game_error.BAD_REQUEST, error = "order_id required" }
     end
+    if args.allow_reissuing ~= nil and type(args.allow_reissuing) ~= "boolean" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "allow_reissuing must be a boolean" }
+    end
 
     local ok_reissue, res_or_err = payment.reissue_stuck(order_id, function(order_doc)
         local code = network_rpc.call_no_timeout(".mail", "send", order_doc.player_id, {
@@ -1681,6 +1684,7 @@ function Login:_gm_order_reissue(args, ctx)
     end, {
         actor = (type(ctx) == "table" and ctx.actor) or "gm",
         now = self:_wall_time_sec(),
+        allow_reissuing = args.allow_reissuing == true,
     })
 
     if not ok_reissue then

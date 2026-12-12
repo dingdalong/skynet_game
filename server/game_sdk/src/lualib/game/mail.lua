@@ -125,13 +125,15 @@ function Mail.send(player_id, spec, opts)
         local req = {
             query = { biz_key = spec.biz_key },
             update = { ["$setOnInsert"] = doc_to_insert },
+            fields = { expire_at = 0 },
             upsert = true,
             new = true,
         }
         local code, res_doc, last_err = rpc.call_no_timeout(db_addr, "find_and_modify", collection, req)
         if code == base_error.call_fail then
             -- 多协程同 biz_key 并发撞唯一索引时回读既有文档。
-            local r_code, existing = rpc.call(db_addr, "find_one", collection, { biz_key = spec.biz_key })
+            local r_code, existing =
+                rpc.call(db_addr, "find_one", collection, { biz_key = spec.biz_key }, { expire_at = 0 })
             if r_code == base_error.succ and type(existing) == "table" then
                 code, res_doc, last_err = base_error.succ, existing, { updatedExisting = true }
             end
@@ -148,11 +150,13 @@ function Mail.send(player_id, spec, opts)
             )
         end
         doc = res_doc
+        doc.expire_at = nil
         created = type(last_err) == "table" and (last_err.updatedExisting == false or last_err.upserted ~= nil)
     else
         local code, count = rpc.call_no_timeout(db_addr, "insert", collection, doc_to_insert)
         assert(code == base_error.succ and count == 1, "插入个人邮件失败 code=" .. tostring(code))
-        doc = doc_to_insert
+        doc = table.deep_copy(doc_to_insert)
+        doc.expire_at = nil
         created = true
     end
 
@@ -239,6 +243,7 @@ function Mail.claim(player_id, mail_id, opts)
                 claimed_at = now,
             },
         },
+        fields = { expire_at = 0 },
         new = true,
     })
     if code ~= base_error.succ then
@@ -247,6 +252,7 @@ function Mail.claim(player_id, mail_id, opts)
     if type(doc) ~= "table" then
         return nil, "already_claimed_or_expired"
     end
+    doc.expire_at = nil
 
     audit.emit("mail_claimed", {
         player_id = player_id,

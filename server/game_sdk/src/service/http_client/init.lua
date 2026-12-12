@@ -49,6 +49,7 @@ local IDEMPOTENT_METHODS = {
 ---@field default_timeout_sec number
 ---@field egress_proxy_url string?
 ---@field allow_unsafe_direct boolean
+---@field closing boolean
 ---@field inflight integer
 ---@field waiters thread[]
 ---@field requests_total integer
@@ -131,6 +132,7 @@ function HttpClient:ctor()
     self.default_timeout_sec = DEFAULT_TIMEOUT_SEC
     self.egress_proxy_url = nil
     self.allow_unsafe_direct = false
+    self.closing = false
     self.inflight = 0
     self.waiters = {}
     self.requests_total = 0
@@ -183,12 +185,18 @@ function HttpClient:_httpc()
     return self._deps.httpc or require("http.httpc")
 end
 
----@return table guard
+---@return table? guard
 function HttpClient:_acquire_permit()
+    if self.closing then
+        return nil
+    end
     while self.inflight >= self.max_concurrency do
         local co = coroutine.running()
         self.waiters[#self.waiters + 1] = co
         skynet.wait(co)
+        if self.closing then
+            return nil
+        end
     end
     self.inflight = self.inflight + 1
     return setmetatable({ owner = self }, PERMIT_GUARD_MT)
@@ -260,10 +268,9 @@ function HttpClient:_do_once(method, target_host, target_uri, headers, body, tim
     local httpc = self:_httpc()
     local resp_headers = {}
     local ticks = math.max(1, math.floor(timeout_sec * 100 + 0.5))
-    local prev_timeout = httpc.timeout
+    -- httpc.request 在首次让出前同步读取 httpc.timeout；并发场景禁止让出后回写旧值导致互相污染。
     httpc.timeout = ticks
     local ok, status, resp_body = pcall(httpc.request, method, target_host, target_uri, resp_headers, headers, body)
-    httpc.timeout = prev_timeout
     if not ok then
         return false, nil, nil, nil, tostring(status)
     end
@@ -275,6 +282,10 @@ end
 ---@param req game_sdk.HttpClientRequest
 ---@return game_sdk.HttpClientResponse
 function HttpClient:request(_, req)
+    if self.closing then
+        self.errors_total = self.errors_total + 1
+        return { ok = false, error = "http_client_closing" }
+    end
     if type(req) ~= "table" or type(req.url) ~= "string" or req.url == "" then
         self.errors_total = self.errors_total + 1
         return { ok = false, error = "invalid_request" }
@@ -301,6 +312,10 @@ function HttpClient:request(_, req)
 
     self.requests_total = self.requests_total + 1
     local _permit <close> = self:_acquire_permit()
+    if _permit == nil then
+        self.errors_total = self.errors_total + 1
+        return { ok = false, error = "http_client_closing", via_proxy = via_proxy }
+    end
     local _ = _permit
 
     local sleep_fn = self._deps.sleep_fn or skynet.sleep
@@ -390,6 +405,14 @@ end
 
 ---@return boolean
 function HttpClient:close()
+    self.closing = true
+    local waiters = self.waiters
+    if #waiters > 0 then
+        self.waiters = {}
+        for i = 1, #waiters do
+            skynet.wakeup(waiters[i])
+        end
+    end
     return true
 end
 

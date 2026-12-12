@@ -97,7 +97,10 @@ function NameRegistry.rename(player_id, new_name, opts)
     if find_code ~= base_error.succ then
         return false, "name_lookup_failed"
     end
-    if type(existing) == "table" and existing.player_id ~= player_id then
+    if type(existing) == "table" then
+        if existing.player_id == player_id then
+            return false, "same_name"
+        end
         -- 保留 new_name 在 Redis 集合中自然预热缓存，后续同名请求不再打 DB。
         return false, "name_taken"
     end

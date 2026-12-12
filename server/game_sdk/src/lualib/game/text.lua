@@ -50,8 +50,8 @@ local function is_forbidden_codepoint(cp)
     then
         return true
     end
-    -- Unicode BiDi 嵌入/覆写/隔离控制符（防界面文字伪装/视觉欺骗）
-    if (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2066 and cp <= 0x2069) then
+    -- Unicode 行/段分隔符与 BiDi 嵌入/覆写/隔离控制符（防界面文字伪装/视觉欺骗）
+    if cp == 0x2028 or cp == 0x2029 or (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2066 and cp <= 0x2069) then
         return true
     end
     return false
@@ -111,7 +111,7 @@ function Text.validate(raw, opts)
     local char_count = 0
     for _, cp in lutf8.codes(raw) do
         char_count = char_count + 1
-        if is_forbidden_codepoint(cp) then
+        if is_forbidden_codepoint(cp) or lutf8.width(lutf8.char(cp)) < 0 then
             return false, "forbidden_control_char"
         end
         if charset == "ascii_alnum" and not is_ascii_alnum(cp) then
@@ -151,6 +151,9 @@ function Text.truncate_width(raw, max_width)
     for _, cp in lutf8.codes(raw) do
         local ch = lutf8.char(cp)
         local w = lutf8.width(ch)
+        if w < 0 then
+            w = 0
+        end
         if used + w > max_width then
             break
         end

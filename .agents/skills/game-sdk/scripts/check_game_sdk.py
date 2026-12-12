@@ -392,7 +392,7 @@ def main() -> int:
     print(
         f"game_sdk 自检通过：{len(topic_docs)} 份主题手册与 proto/README.md 均已接入 README 与 Skill，"
         f"覆盖全部 {len(lua_files)} 个游戏公共层模块，"
-        f"扫描 {scanned} 个服务端源码文件（socket.bind / getenv / http.websocket / @gate 隔离 / 玩家模块红线全部通过），"
+        f"扫描 {scanned} 个服务端源码文件（socket.bind / getenv / http.websocket / http.httpc / @gate 隔离 / 玩家模块红线全部通过），"
         f"全部文档格式与链接有效。"
     )
     return 0

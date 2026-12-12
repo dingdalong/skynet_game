@@ -20,8 +20,8 @@
 
 - **SB-005 路由约束**：
   - **内网/回环 IP HTTP**（`127.0.0.1` / `10.x` / `172.16-31.x` / `192.168.x` / `::1`）：可直连（例如内部风控中台、支付网关内网接口）；
-  - **公网 HTTPS 或域名请求**：默认拒绝直连（规避 Skynet `ltls.c` 不校证书与 `socket_server.c` 网络线程同步 DNS 阻塞），通过配置 `http_client.egress_proxy_url = "http://127.0.0.1:18080/..."` 转交本机 Sidecar 出口代理（透传 `x-target-url` 请求头）负责 TLS 证书校验、HTTP/2 连接池与异步 DNS。
-- **稳定性保护**：信号量限制最大在途并发（默认 `32`，Lua 5.5 `<close>` 守卫确保异常不泄漏许可）、每次请求独立超时、仅对显式幂等请求（`GET`/`HEAD` 或 `idempotent = true`）在网络错/`429`/`5xx` 时做有界退避重试（`POST` 支付等非幂等调用绝不自动重试）。
+  - **公网 HTTPS 或域名请求**：默认拒绝直连（规避 Skynet `ltls.c` 不校证书与 `socket_server.c` 网络线程同步 DNS 阻塞），通过配置 `http_client.egress_proxy_url = "http://127.0.0.1:18080/..."`（支持环境变量 `HTTP_CLIENT_EGRESS_PROXY_URL` / `HTTP_CLIENT_MAX_CONCURRENCY` / `HTTP_CLIENT_TIMEOUT_SEC`）转交本机 Sidecar 出口代理（透传 `x-target-url` 请求头）负责 TLS 证书校验、HTTP/2 连接池与异步 DNS。
+- **稳定性保护**：信号量限制最大在途并发（默认 `32`，Lua 5.5 `<close>` 守卫确保异常不泄漏许可，关服 `close()` 唤醒等待协程并快速失败）、每次请求独立超时、仅对显式幂等请求（`GET`/`HEAD` 或 `idempotent = true`）在网络错/`429`/`5xx` 时做有界退避重试（`POST` 支付等非幂等调用绝不自动重试）。
 
 ---
 
@@ -38,8 +38,8 @@
    - 发货（推荐调 `.mail:send` 带 `biz_key = "order:" .. order_id`）成功后 `mark_done` 翻为终态 `done`；
    - 若发货中途抛错或进程被杀，订单留在 `claimed` 绝不回退 `paid`、绝不重发，并立即上报 `.alert`。
 3. **滞留对账与 GM 补发**：
-   - 运维可定期调用签名接口 `POST /gm/orders_stuck`（走 `orders` 集合 `(status, claimed_at)` 索引）发现超时滞留 `claimed` 订单；
-   - 人工核实未到账后调用 `POST /gm/order_reissue` 通过幂等 `biz_key = "order:" .. order_id` 个人邮件补发并翻为 `done`（写 `payment_reissued` 审计）。
+   - 运维可定期调用签名接口 `POST /gm/orders_stuck`（走 `orders` 集合 `(status, claimed_at)` 索引）发现超时滞留 `claimed`（或崩溃卡在 `reissuing`）订单；
+   - 人工核实未到账后调用 `POST /gm/order_reissue`，先通过原子 `find_and_modify` 将 `claimed → reissuing` 抢占补发权（杜绝多 GM 并发双补），再通过幂等 `biz_key = "order:" .. order_id` 个人邮件补发并翻为 `done`（写 `payment_reissued` 审计；发货 RPC 失败自动回退 `claimed` 供修复后重试）。
 
 ---
 

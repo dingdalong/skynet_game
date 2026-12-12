@@ -132,6 +132,9 @@ describe("game_sdk", function()
         local fake_env = {
             DATA_DIR = "/tmp/skynet_game_data///",
             NODE_NAME = "game",
+            HTTP_CLIENT_EGRESS_PROXY_URL = "http://127.0.0.1:18080/proxy",
+            HTTP_CLIENT_MAX_CONCURRENCY = "64",
+            HTTP_CLIENT_TIMEOUT_SEC = "8",
         }
         Loader.env = function(key)
             return fake_env[key]
@@ -141,11 +144,27 @@ describe("game_sdk", function()
         end
         local parsed_game_env = game_config.game_env()
         assert.are.same({ dir = "/tmp/skynet_game_data///" }, parsed_game_env.data)
+        assert.are.same({
+            egress_proxy_url = "http://127.0.0.1:18080/proxy",
+            max_concurrency = 64,
+            default_timeout_sec = 8,
+        }, parsed_game_env.http_client)
         local overridden_data = game_config.build(defaults, {
             auth = { required = false },
             admin = { port = 19202 },
         }, nil, parsed_game_env)
         assert.are.equal("/tmp/skynet_game_data", overridden_data.data.dir)
+        assert.are.equal("http://127.0.0.1:18080/proxy", overridden_data.http_client.egress_proxy_url)
+        assert.are.equal(64, overridden_data.http_client.max_concurrency)
+        assert.are.equal(8, overridden_data.http_client.default_timeout_sec)
+
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                http_client = { egress_proxy_url = "https://bad.proxy" },
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "http_client.egress_proxy_url")
 
         assert.error_matches(function()
             game_config.build(defaults, {

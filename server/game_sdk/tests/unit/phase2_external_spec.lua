@@ -145,6 +145,34 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.is_true(r2_out.ok)
         assert.are.equal("second_ok", r2_out.body)
         assert.are.equal(0, svc.inflight)
+
+        -- 5. close() 立即唤醒排队等待许可的协程并快速失败，后续新请求直接拒绝
+        local hold_co
+        next_responses = {
+            function()
+                hold_co = coroutine.running()
+                coroutine.yield("hold_io")
+                return 200, "late_ok"
+            end,
+        }
+        local co_hold = coroutine.create(function()
+            return svc:get({}, "http://127.0.0.1:9000/hold")
+        end)
+        assert.is_true(coroutine.resume(co_hold))
+        local wait_res
+        local co_wait = coroutine.create(function()
+            wait_res = svc:get({}, "http://127.0.0.1:9000/queued")
+        end)
+        assert.is_true(coroutine.resume(co_wait))
+        assert.is_true(svc:close())
+        assert.is_table(wait_res)
+        assert.is_false(wait_res.ok)
+        assert.are.equal("http_client_closing", wait_res.error)
+        local after_close = svc:get({}, "http://127.0.0.1:9000/after")
+        assert.is_false(after_close.ok)
+        assert.are.equal("http_client_closing", after_close.error)
+        assert.is_true(coroutine.resume(hold_co))
+        assert.are.equal(0, svc.inflight)
     end)
 
     it("game.payment：RSA/ECDSA/HMAC 验签、AES-GCM 解密、重复回调与发货中途崩溃零多发、滞留对账告警与 GM 补发", function()
@@ -206,6 +234,18 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             scope:restore()
         end)
 
+        local function status_matches(actual, expected)
+            if type(expected) == "table" and type(expected["$in"]) == "table" then
+                for _, item in ipairs(expected["$in"]) do
+                    if actual == item then
+                        return true
+                    end
+                end
+                return false
+            end
+            return actual == expected
+        end
+
         local fake_rpc = {
             call_no_timeout = function(_addr, cmd, _col, arg1, arg2)
                 if cmd == "find_and_modify" and arg1.upsert == true then
@@ -218,7 +258,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                 end
                 if cmd == "find_and_modify" and arg1.update["$set"] then
                     local d = orders[arg1.query._id]
-                    if d and d.status == arg1.query.status then
+                    if d and status_matches(d.status, arg1.query.status) then
                         for k, v in pairs(arg1.update["$set"]) do d[k] = v end
                         return base_error.succ, table.deep_copy(d)
                     end
@@ -226,7 +266,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                 end
                 if cmd == "update_fields" then
                     local d = orders[arg1._id]
-                    if d and d.status == arg1.status then
+                    if d and status_matches(d.status, arg1.status) then
                         for k, v in pairs(arg2) do d[k] = v end
                         return base_error.succ, 1
                     end
@@ -241,7 +281,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                 if cmd == "find" then
                     local rows = {}
                     for _, d in pairs(orders) do
-                        if d.status == filter.status and (d.claimed_at or 0) <= filter.claimed_at["$lte"] then
+                        if status_matches(d.status, filter.status) and (d.claimed_at or 0) <= filter.claimed_at["$lte"] then
                             rows[#rows + 1] = table.deep_copy(d)
                         end
                     end
@@ -309,15 +349,51 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.are.equal(1, #stuck)
         assert.are.equal("ord-crash-2", stuck[1]._id)
 
+        -- 并发双击补发防护：首次失败自动回退 claimed；在途 reissuing 期间并发第二次直接被拒，零双发
+        local ok_fail_re = Payment.reissue_stuck("ord-crash-2", function()
+            return false, "mail_rpc_timeout"
+        end, { rpc = fake_rpc, now = 1710000205, actor = "ops_admin" })
+        assert.is_false(ok_fail_re)
+        assert.are.equal("claimed", orders["ord-crash-2"].status)
+
         local reissued_ids = {}
+        local race_ok, race_err
         local ok_re = Payment.reissue_stuck("ord-crash-2", function(doc)
+            assert.are.equal("reissuing", orders["ord-crash-2"].status)
+            -- 在首个补发尚未完成期间发起并发补发请求：必须被原子拦截
+            race_ok, race_err = Payment.reissue_stuck("ord-crash-2", function()
+                reissued_ids[#reissued_ids + 1] = "DOUBLE_BUG"
+                return true
+            end, { rpc = fake_rpc, now = 1710000210, actor = "ops_admin_2" })
             reissued_ids[#reissued_ids + 1] = doc.order_id
             return true
         end, { rpc = fake_rpc, now = 1710000210, actor = "ops_admin" })
+        assert.is_false(race_ok)
+        assert.are.equal("order_not_claimed:reissuing", race_err)
         assert.is_true(ok_re)
         assert.are.same({ "ord-crash-2" }, reissued_ids)
         assert.are.equal("done", orders["ord-crash-2"].status)
         assert.are.equal("ops_admin", orders["ord-crash-2"].reissued_by)
+
+        -- 补发中途崩溃卡在 reissuing 超过 stale_sec 后，仍可被 list_stuck 扫出并用 allow_reissuing 恢复
+        orders["ord-reissue-crash"] = {
+            _id = "ord-reissue-crash",
+            order_id = "ord-reissue-crash",
+            player_id = "100001",
+            status = "reissuing",
+            claimed_at = 1710000000,
+            reissue_started_at = 1710000100,
+        }
+        -- 未超 stale_sec（活跃补发中）不误报；超过后准确扫出
+        assert.are.equal(0, #Payment.list_stuck({ rpc = fake_rpc, now = 1710000120, stale_sec = 60 }))
+        local stuck_re = Payment.list_stuck({ rpc = fake_rpc, now = 1710000200, stale_sec = 60 })
+        assert.are.equal(1, #stuck_re)
+        assert.are.equal("ord-reissue-crash", stuck_re[1]._id)
+        local ok_recover = Payment.reissue_stuck("ord-reissue-crash", function()
+            return true
+        end, { rpc = fake_rpc, now = 1710000220, actor = "ops_admin", allow_reissuing = true })
+        assert.is_true(ok_recover)
+        assert.are.equal("done", orders["ord-reissue-crash"].status)
     end)
 
     it("game.text 与 game.name_registry：luautf8 宽度/控制符校验、外部审核超时降级告警、多节点防重名与 Redis 清库回源恢复", function()
@@ -331,6 +407,9 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         local ok_bidi, err_bidi = Text.validate("abc\u{202E}def", { charset = "any" })
         assert.is_false(ok_bidi)
         assert.are.equal("forbidden_control_char", err_bidi)
+        local ok_lsep, err_lsep = Text.validate("abc\u{2028}def", { charset = "any" })
+        assert.is_false(ok_lsep)
+        assert.are.equal("forbidden_control_char", err_lsep)
         assert.is_false(Text.validate(" bad ", { charset = "name" }))
         assert.is_false(Text.validate("\xff\xfe", { charset = "any" }))
 
@@ -503,7 +582,21 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.is_false(ok_dup)
         assert.are.equal(1, cards2)
 
-        --    e) Redis 不可用且 DB 唯一索引冲突 -> rollback_fn 退回改名卡
+        --    e) 未传 old_name 时改回自己当前已拥有名字 -> Step 3 识别返回 same_name，0 扣卡
+        redis_sets["names:used"] = {}
+        local ok_self, err_self = NameRegistry.rename("100001", "DragonOne", {
+            precheck_fn = function() return cards >= 1, "no_card" end,
+            commit_fn = function()
+                cards = cards - 1
+                return true
+            end,
+            rpc = fake_rpc,
+        })
+        assert.is_false(ok_self)
+        assert.are.equal("same_name", err_self)
+        assert.are.equal(1, cards)
+
+        --    f) Redis 不可用且 DB 唯一索引冲突 -> rollback_fn 退回改名卡
         redis_down = true
         db_dup_on_update = true
         local ok_idx, err_idx = NameRegistry.rename("100001", "RaceWinner", {

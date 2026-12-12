@@ -109,6 +109,15 @@ describe("Phase 1 玩法核心基础包", function()
         local id_restart = g2:gen()
         assert.is_nil(seen[id_restart])
         assert.are.equal(1, Uuid.split(id_restart).worker_id)
+
+        -- 边界值：0 与 63 位最大值 math.maxinteger Crockford Base32 往返完全精确且保持字典序
+        local b0 = Uuid.encode_base32(0)
+        local bmax = Uuid.encode_base32(math.maxinteger)
+        assert.are.equal(13, #b0)
+        assert.are.equal(13, #bmax)
+        assert.are.equal(0, Uuid.decode_base32(b0))
+        assert.are.equal(math.maxinteger, Uuid.decode_base32(bmax))
+        assert.is_true(b0 < id1 and id1 < bmax)
     end)
 
     it("game.quota 与 game.cooldown：日/周/月/永久惰性重置、安全防溢出、剪枝与 BSON 存档往返", function()
@@ -479,6 +488,28 @@ return {
         })
         assert.are.same({ { id = 101, count = 1 }, { id = 102, count = 1 } }, picked)
 
+        -- 2b. 首/中/尾含 0 权重项时：遍历 1..total_weight 绝不会命中 0 权重项
+        local compiled_zero = Drop.compile_group({
+            mode = "weighted",
+            rolls = 1,
+            entries = {
+                { item_id = 901, min_count = 1, max_count = 1, weight = 0 },
+                { item_id = 902, min_count = 1, max_count = 1, weight = 3 },
+                { item_id = 903, min_count = 1, max_count = 1, weight = 0 },
+                { item_id = 904, min_count = 1, max_count = 1, weight = 2 },
+                { item_id = 905, min_count = 1, max_count = 1, weight = 0 },
+            },
+        })
+        local hit_ids = {}
+        for h = 1, compiled_zero.total_weight do
+            local res = Drop.roll(compiled_zero, {
+                rng = function() return h end,
+            })
+            assert.are.equal(1, #res)
+            hit_ids[h] = res[1].id
+        end
+        assert.are.same({ 902, 902, 902, 904, 904 }, hit_ids)
+
         -- 3. Economy 3 段式事务：重复 id 余额绕过拦截、异常回滚零半扣半发、背包满 reject vs mail
         local balances = { [1] = 100, [2] = 0 }
         local queued_mails = {}
@@ -658,6 +689,7 @@ return {
         })
         assert.is_true(created1)
         assert.are.same({ { id = 1001, count = 100 } }, d1.attachments)
+        assert.is_nil(d1.expire_at)
 
         -- 同 biz_key 重发幂等返回原邮件，不重插
         local d2, created2 = svc:send({}, "100001", {
@@ -677,6 +709,7 @@ return {
         local claimed, cerr = svc:claim({}, "100001", d1._id)
         assert.is_nil(cerr)
         assert.is_true(claimed.claimed)
+        assert.is_nil(claimed.expire_at)
         local claimed2, cerr2 = svc:claim({}, "100001", d1._id)
         assert.is_nil(claimed2)
         assert.are.equal("already_claimed_or_expired", cerr2)

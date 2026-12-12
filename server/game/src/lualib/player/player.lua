@@ -482,6 +482,7 @@ function Player:_build_save_snapshot()
         dump_error = nil,
     }
     self.resave_after_flight = false
+    self.need_immediate_save = false
 
     if self.meta_dirty_rev > self.meta_saved_rev then
         local ok_flags, flags_err = pcall(bson_util.assert_bson_safe, self.flags, "flags")
