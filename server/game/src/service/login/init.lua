@@ -219,7 +219,7 @@ function Login:init()
     datatable.attach()
 
     local game_cfg = self.config.game
-    self.boot_id = crypto.random_hex(16)
+    self.boot_id = server_meta.get_boot_id() or crypto.random_hex(16)
     self.id_gen = GameId:new()
     self.login_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
     self.reconnect_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
@@ -807,6 +807,7 @@ function Login:login(_, req)
         session_id = req.session_id,
         seq = req.seq or 0,
         budget_ticks = rem_for_agent,
+        topology_hash = self.topology_hash,
         ip = req.ip,
         client_version = req.client_version,
         client_info = req.client_info,
@@ -878,6 +879,7 @@ function Login:login(_, req)
         player_id = player_id,
         game_node = game_node,
         agent_service = agent_service,
+        game_boot = res.game_boot,
         frames = res.frames,
     }
 end
@@ -926,6 +928,7 @@ function Login:reconnect(_, req)
         session_id = req.session_id,
         seq = req.seq or 0,
         budget_ticks = rem_for_agent,
+        topology_hash = self.topology_hash,
         player_id = req.player_id,
         resume_token = req.resume_token,
         last_sid = req.last_sid,
@@ -960,6 +963,7 @@ function Login:reconnect(_, req)
         player_id = req.player_id,
         game_node = game_node,
         agent_service = agent_service,
+        game_boot = res.game_boot,
         frames = res.frames,
     }
 end

@@ -409,4 +409,53 @@ describe("game_sdk", function()
         assert.is_false(game_config.version_at_least("..1", "1.0.0"))
         assert.is_false(game_config.version_at_least("1.2.0", "invalid-min"))
     end)
+
+    it("game.server_meta.init 与 attach 通过 datacenter 共享进程级 node_boot_id", function()
+        local server_meta = require("game.server_meta")
+        local dc_store = {}
+        local fake_deps = {
+            rpc = {
+                call = function()
+                    return require("base_error").succ, nil
+                end,
+            },
+            datacenter = {
+                set = function(g, k, v)
+                    dc_store[g .. ":" .. k] = v
+                end,
+                get = function(g, k)
+                    return dc_store[g .. ":" .. k]
+                end,
+            },
+            multicast = {
+                new = function(o)
+                    return {
+                        channel = (o and o.channel) or 7,
+                        subscribe = function() end,
+                        unsubscribe = function() end,
+                        publish = function() end,
+                    }
+                end,
+            },
+        }
+
+        server_meta.reset()
+        finally(function()
+            server_meta.reset()
+        end)
+
+        server_meta.set_deps(fake_deps)
+        server_meta.init()
+        local boot_from_init = server_meta.get_boot_id()
+        assert.is_string(boot_from_init)
+        assert.are.equal(32, #boot_from_init)
+        assert.are.equal(boot_from_init, dc_store["game:node_boot_id"])
+
+        -- 模拟同节点另一服务（login / agent）清空进程内缓存后 attach 读取同一 node_boot_id
+        server_meta.reset()
+        server_meta.set_deps(fake_deps)
+        assert.is_nil(server_meta.get_boot_id())
+        assert.is_true(server_meta.attach())
+        assert.are.equal(boot_from_init, server_meta.get_boot_id())
+    end)
 end)

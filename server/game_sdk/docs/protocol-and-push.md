@@ -48,7 +48,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
   - 返回 `topology.game_nodes[node_idx]`、`"agent_" .. agent_idx`、`agent_idx`。
 - **拓扑一致性校验（`topology_hash`）**：
   - `route.topology_hash(topology)` 对 `table.concat(topology.game_nodes, ",") .. "|" .. tostring(topology.agents_per_game)` 计算 FNV-1a 32 位哈希并格式化为 8 位小写十六进制字符串（`%08x`）。
-  - `ws_gate` 每次向各 `game` 节点的 `@login` 发送 `ping` 心跳时附带本地 `topology_hash`，`login` 比对不一致时返回 `topology_match = false`，`ws_gate` 立即打印告警日志、标记该节点不健康并隔离其会话，防止双边拓扑漂移引发分裂路由。
+  - `ws_gate` 每次向各 `game` 节点的 `@login` 发送 `ping` 心跳时附带本地 `topology_hash`，`login` 比对不一致时返回 `topology_match = false`，`ws_gate` 立即打印告警日志、标记该节点 `topology_mismatch = true` / `healthy = false`、踢出该节点既有在线会话并阻断后续转发与跨节点新绑定；同时 `login` 向 `agent` 转发登录/重连时附带 `topology_hash` 进行节点间互检，防止双边拓扑漂移引发分裂路由。
 
 ---
 
@@ -108,11 +108,11 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 
 ### 5.3 `gate_boot` 隔离与 `gate ↔ game` 健康探测
 
-- `ws_gate` 启动时用 CSPRNG 生成进程唯一 `boot_id`（`crypto.random_hex(16)`），`login` 同样生成 `game_boot`。
+- `ws_gate` 启动时用 CSPRNG 生成进程唯一 `boot_id`（`crypto.random_hex(16)`）；`game` 节点由 `game.server_meta.init()` 生成进程级共享 `game_boot` 写入 `datacenter`，供 `login` 与所有 `agent` 同源读取。`ws_gate` 鉴权完成时严格按**实际归属节点**比对 `game_boot`（支持多 `game` 节点健康转交登录而不误踢）。
 - `ws_gate` 发给 `game` 的所有消息（`login`、`reconnect`、`client`、`disconnect`、`ping`）均携带 `(gate_node, gate_service, gate_boot, session_id)`；`agent` 回传的 `deliver`/`kick` 必须携带对应 `gate_boot`。
 - **重启隔离与集群重连（SB-002）**：若 `gate` 崩溃重启，`session_id` 从 `1` 重新计数，但新实例拥有全新 `boot_id`：
   - 旧 `agent` 在途延迟发往旧 `gate_boot` 的 `deliver`/`kick` 会被新 `ws_gate` 因 `gate_boot ~= self.boot_id` 直接静默丢弃，**绝不会串流到新玩家连接**。
   - `ws_gate` 启动后立即异步首探，并按 `ping_interval_sec = 5` 向各 `game` 节点的 `@login` 探活：
     - `login` 发现同一网关的 `gate_boot` 变更或长时间静默恢复时，仅异步单飞刷新对应网关集群通道（`nodes.reconnect` + `network_rpc.invalidate`），不维护网关黑名单或向 `agent` 广播断线。
-    - `ws_gate` 连续探活失败达 `fail_threshold = 3` 或收到 `topology_match == false` 时，将目标 `game` 节点标记不健康（新登录避开该节点）并异步单飞重连（单次 `ping` 超时不提前拆断健康集群连接）；仅当观测到 `game_boot` 变更（确认目标 `game` 已重启）时，向绑定该节点的在线连接发送 `KickPush(KICK_SERVER_RESTARTED, fatal=false)` 引导客户端重登。
+    - `ws_gate` 连续探活失败达 `fail_threshold = 3` 时标记目标 `game` 节点不健康（新登录避开该节点）并异步单飞重连（普通心跳抖动不批量踢出既有连接，单次 `ping` 超时不提前拆断健康集群连接）；收到 `topology_match == false` 时独立标记 `topology_mismatch = true`、立即向该节点既有连接发送 `KickPush(KICK_SERVER_RESTARTED, fatal=false)` 并拦截在线转发与跨节点新绑定；观测到 `game_boot` 变更（确认目标 `game` 已重启）时，向绑定该节点的在线连接发送 `KickPush(KICK_SERVER_RESTARTED, fatal=false)` 引导客户端重登。
 - **优雅停机**：`Gate:close()` 停止监听与定时器、释放 pending fd，向全部活跃连接发送 `KickPush(KICK_GATE_SHUTDOWN, fatal=false)` 并尽力通知 `agent` 解绑会话。

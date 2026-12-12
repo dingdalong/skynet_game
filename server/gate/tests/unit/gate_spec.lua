@@ -911,16 +911,20 @@ describe("gate node", function()
         local busy_frame = protocol.decode_frame(h.state.sent_frames[1].frame)
         assert.are.equal(game_error.SERVER_BUSY, busy_frame.code)
 
-        -- 恢复后遇到 topology_match=false 时隔离不健康；恢复匹配后记录 boot-v1，boot 变为 boot-v2（确认 game 重启）时踢出在线会话
+        -- 恢复后遇到 topology_match=false 时隔离不健康并立即踢出既有在线会话 s1；
+        -- 恢复匹配后记录 boot-v1，boot 变为 boot-v2（确认 game 重启）时再踢出新在线会话 s2
         ping_mode = "ok"
         topo_match = false
         h.service:_probe_game_node("game")
         assert.is_false(h.service.game_liveness.game.healthy)
+        assert.is_true(h.service.game_liveness.game.topology_mismatch)
+        assert.is_true(s1.closed)
         assert.is_true(#h.state.warnings > 0)
 
         topo_match = true
         h.service:_probe_game_node("game")
         assert.is_true(h.service.game_liveness.game.healthy)
+        assert.is_false(h.service.game_liveness.game.topology_mismatch)
         assert.are.equal("boot-v1", h.service.game_liveness.game.game_boot)
 
         s2:begin_auth(105)
@@ -1779,5 +1783,160 @@ describe("gate node", function()
         assert.are.equal(1, #h.state.deferred_forks)
         h.flush_forks()
         assert.are.equal(1, #h.state.ws_closes)
+    end)
+
+    it("多 game 节点健康转交登录不误踢、仅同节点重启踢出，拓扑不一致完整隔离转发与跨节点新绑定", function()
+        local boot_by_node = { game = "boot-game-1", game2 = "boot-game2-1" }
+        local topo_by_node = { game = true, game2 = true }
+        local auth_scenario = "healthy_cross"
+        local h
+        local pid_on_game, svc_on_game
+        local pid_on_game2, svc_on_game2
+
+        h = setup_gate({
+            config = {
+                topology = { game_nodes = { "game", "game2" }, agents_per_game = 2 },
+                cluster = { peers = { game = "127.0.0.1:19002", game2 = "127.0.0.1:19003" } },
+            },
+            rpc_call_handler = function(target, method, req)
+                if method == "ping" then
+                    return base_error.succ, {
+                        game_node = target.node,
+                        game_boot = boot_by_node[target.node],
+                        topology_match = topo_by_node[target.node],
+                    }
+                end
+                assert.are.equal("login", method)
+                local chosen_pid, chosen_node, chosen_svc, returned_boot
+                if auth_scenario == "healthy_same" then
+                    chosen_pid, chosen_node, chosen_svc = pid_on_game, "game", svc_on_game
+                    returned_boot = boot_by_node.game
+                elseif auth_scenario == "healthy_cross" then
+                    chosen_pid, chosen_node, chosen_svc = pid_on_game2, "game2", svc_on_game2
+                    returned_boot = boot_by_node.game2
+                elseif auth_scenario == "target_restart_inflight" then
+                    chosen_pid, chosen_node, chosen_svc = pid_on_game2, "game2", svc_on_game2
+                    returned_boot = boot_by_node.game2
+                    -- 模拟登录在途目标节点 game2 重启并被探活观测到新 boot
+                    boot_by_node.game2 = "boot-game2-2"
+                    h.service:_probe_game_node("game2")
+                elseif auth_scenario == "cold_start_restart" then
+                    chosen_pid, chosen_node, chosen_svc = pid_on_game2, "game2", svc_on_game2
+                    returned_boot = "boot-game2-old"
+                    -- 发起鉴权前尚未探活 game2，在途首次探活返回重启后的新 boot
+                    boot_by_node.game2 = "boot-game2-new"
+                    h.service:_probe_game_node("game2")
+                elseif auth_scenario == "route_to_mismatched" then
+                    chosen_pid, chosen_node, chosen_svc = pid_on_game2, "game2", svc_on_game2
+                    returned_boot = boot_by_node.game2
+                end
+                local frame = protocol.encode_response("LoginRes", {
+                    player_id = chosen_pid,
+                    resume_token = "rt-" .. chosen_pid,
+                    server_version = "0.1.0",
+                    server_time = 1000,
+                    maintain_at = 0,
+                }, req.seq, 0)
+                return base_error.succ, {
+                    ok = true,
+                    player_id = chosen_pid,
+                    game_node = chosen_node,
+                    agent_service = chosen_svc,
+                    game_boot = returned_boot,
+                    frames = { frame },
+                }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        for i = 100001, 100200 do
+            local pid = tostring(i)
+            local node, svc = route.locate(pid, h.cfg.topology)
+            if node == "game" and not pid_on_game then
+                pid_on_game, svc_on_game = pid, svc
+            elseif node == "game2" and not pid_on_game2 then
+                pid_on_game2, svc_on_game2 = pid, svc
+            end
+            if pid_on_game and pid_on_game2 then
+                break
+            end
+        end
+        assert.is_not_nil(pid_on_game)
+        assert.is_not_nil(pid_on_game2)
+
+        h.service:_on_liveness_tick()
+        assert.are.equal("boot-game-1", h.service.game_liveness.game.game_boot)
+        assert.are.equal("boot-game2-1", h.service.game_liveness.game2.game_boot)
+
+        -- 1. A -> B 健康转交登录：两台不同 boot 绝不误踢
+        auth_scenario = "healthy_cross"
+        local s_cross = h.connect_client(501)
+        h.service:_on_message(501, protocol.encode_request("LoginReq", { token = "t" }, 1), "binary")
+        assert.are.equal("online", s_cross.state)
+        assert.are.equal("game2", s_cross.game_node)
+        assert.is_nil(h.service.kicks_total.KICK_SERVER_RESTARTED)
+
+        -- 2. A -> A 健康同节点登录正常在线
+        auth_scenario = "healthy_same"
+        h.service.rr_cursor = 0
+        local s_same = h.connect_client(502)
+        h.service:_on_message(502, protocol.encode_request("LoginReq", { token = "t" }, 1), "binary")
+        assert.are.equal("online", s_same.state)
+        assert.are.equal("game", s_same.game_node)
+
+        -- 3. A -> B 在途目标节点 B 重启 -> 准确触发 KICK_SERVER_RESTARTED
+        auth_scenario = "target_restart_inflight"
+        h.service.rr_cursor = 0
+        local s_restart = h.connect_client(503)
+        h.service:_on_message(503, protocol.encode_request("LoginReq", { token = "t" }, 1), "binary")
+        assert.are.equal("closed", s_restart.state)
+        -- s_cross 也在探活发现 boot-game2-2 时被踢出，加上 s_restart 共 2 次
+        assert.are.equal(2, h.service.kicks_total.KICK_SERVER_RESTARTED)
+
+        -- 4. 冷启动首次探活尚未返回，但返回结果中的 game_boot 与探活结果不一致 -> 仍准确踢出
+        h.service.game_liveness.game2.game_boot = nil
+        auth_scenario = "cold_start_restart"
+        h.service.rr_cursor = 0
+        local s_cold = h.connect_client(504)
+        h.service:_on_message(504, protocol.encode_request("LoginReq", { token = "t" }, 1), "binary")
+        assert.are.equal("closed", s_cold.state)
+        assert.are.equal(3, h.service.kicks_total.KICK_SERVER_RESTARTED)
+
+        -- 5. 拓扑不一致（且伴随重启）-> 立即踢出既有会话、阻断残留在线转发，并拦截经健康入口 A 转交至异常节点 B 的新绑定
+        local s_on_b = h.connect_client(505)
+        s_on_b:begin_auth(100)
+        s_on_b:bind_online(pid_on_game2, "game2", svc_on_game2, 100)
+        topo_by_node.game2 = false
+        boot_by_node.game2 = "boot-game2-badtopo"
+        h.service:_probe_game_node("game2")
+        assert.is_true(h.service.game_liveness.game2.topology_mismatch)
+        assert.are.equal("boot-game2-badtopo", h.service.game_liveness.game2.game_boot)
+        assert.is_true(s_on_b.closed)
+
+        -- 即便绕过探活直接存在 online 会话，在 topology_mismatch 下发送业务请求也会被拦截踢出且不转发
+        local s_stale_b = h.connect_client(506)
+        s_stale_b:begin_auth(100)
+        s_stale_b:bind_online(pid_on_game2, "game2", svc_on_game2, 100)
+        local sends_before = #h.state.rpc_sends
+        h.service:_on_message(506, protocol.encode_request("EchoReq", { message = "blocked" }, 1), "binary")
+        assert.is_true(s_stale_b.closed)
+        assert.are.equal(sends_before, #h.state.rpc_sends)
+
+        -- 健康入口 game 把新登录路由到拓扑不一致的 game2 -> 拒绝绑定返回 503 并补偿 disconnect
+        auth_scenario = "route_to_mismatched"
+        local s_new_b = h.connect_client(507)
+        local old_sid_b = s_new_b.session_id
+        h.service:_on_message(507, protocol.encode_request("LoginReq", { token = "t" }, 7), "binary")
+        assert.are.equal("connected", s_new_b.state)
+        assert.is_true(s_new_b.session_id > old_sid_b)
+        local last_err = protocol.decode_frame(h.state.sent_frames[#h.state.sent_frames].frame)
+        assert.are.equal(7, last_err.seq)
+        assert.are.equal(game_error.SERVER_BUSY, last_err.code)
+        assert.are.equal(sends_before + 1, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[#h.state.rpc_sends].method)
+        assert.are.equal("game2", h.state.rpc_sends[#h.state.rpc_sends].target.node)
+        assert.are.equal(old_sid_b, h.state.rpc_sends[#h.state.rpc_sends].args[5])
     end)
 end)

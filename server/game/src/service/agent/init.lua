@@ -13,6 +13,7 @@ local node_version = require("helper.node_version")
 local network_rpc = require("network.rpc")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
+local route = require("game.route")
 local datatable = require("game.datatable")
 local clock = require("game.clock")
 local server_meta = require("game.server_meta")
@@ -70,6 +71,8 @@ local TIMER_CLOSE_WAIT_SEC = 5
 ---@field service_name string
 ---@field config table?
 ---@field server_version string
+---@field game_boot string?
+---@field topology_hash string?
 ---@field players table<string, game.Player>
 ---@field queue helper.KeyedQueue?
 ---@field busy table<string, "logging_in"|"reconnecting"|"unloading">
@@ -220,6 +223,8 @@ function Agent:ctor()
     self.service_name = ""
     self.config = nil
     self.server_version = "0.0.0"
+    self.game_boot = nil
+    self.topology_hash = nil
     self.players = {}
     self.queue = nil
     self.busy = {}
@@ -279,6 +284,9 @@ function Agent:init(params)
     if ok_ver and type(ver) == "string" and ver ~= "" then
         self.server_version = ver
     end
+
+    self.game_boot = server_meta.get_boot_id() or crypto.random_hex(16)
+    self.topology_hash = route.topology_hash(self.config.topology)
 
     self.queue = KeyedQueue:new()
     self.timer = Timer:new({ log_tag = self.service_name })
@@ -1061,6 +1069,9 @@ function Agent:login(_, req)
     if self.closing then
         return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
     end
+    if type(req.topology_hash) == "string" and req.topology_hash ~= "" and req.topology_hash ~= self.topology_hash then
+        return { ok = false, code = game_error.SERVER_BUSY, error = "topology mismatch" }
+    end
     if self.busy[pid] then
         return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
     end
@@ -1259,7 +1270,7 @@ function Agent:login(_, req)
         self:_sync_online_route(pid, true)
         local auth_frames = self:_flush_auth_collector(collector, req)
 
-        return { ok = true, player_id = pid, frames = auth_frames }
+        return { ok = true, player_id = pid, game_boot = self.game_boot, frames = auth_frames }
     end)
 
     self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)
@@ -1276,6 +1287,9 @@ function Agent:reconnect(_, req)
     local pid = req.player_id
     if self.closing then
         return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
+    end
+    if type(req.topology_hash) == "string" and req.topology_hash ~= "" and req.topology_hash ~= self.topology_hash then
+        return { ok = false, code = game_error.SERVER_BUSY, error = "topology mismatch" }
     end
     if self.busy[pid] then
         return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
@@ -1412,7 +1426,7 @@ function Agent:reconnect(_, req)
         self:_sync_online_route(pid, true)
         local auth_frames = self:_flush_auth_collector(collector, req)
 
-        return { ok = true, player_id = pid, frames = auth_frames }
+        return { ok = true, player_id = pid, game_boot = self.game_boot, frames = auth_frames }
     end)
 
     self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)

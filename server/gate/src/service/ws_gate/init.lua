@@ -27,6 +27,7 @@ local MAX_IP_BYTES = 64
 
 ---@class ws_gate.GameLiveness
 ---@field healthy boolean 该 game 节点当前是否健康
+---@field topology_mismatch boolean 该 game 节点是否存在拓扑哈希不一致隔离
 ---@field game_boot string? 最近观测到的 game 节点启动标识
 ---@field fail_count integer 连续探活失败次数
 ---@field probing boolean 当前是否已有在途探活协程
@@ -515,6 +516,17 @@ function Gate:_handle_violation(session, detail)
     end
 end
 
+---@return table<string, string>
+function Gate:_snapshot_game_boots()
+    local boots = {}
+    for node_name, state in pairs(self.game_liveness) do
+        if type(state.game_boot) == "string" and state.game_boot ~= "" then
+            boots[node_name] = state.game_boot
+        end
+    end
+    return boots
+end
+
 ---@return string?
 function Gate:_pick_game_node()
     local game_nodes = self.topology and self.topology.game_nodes
@@ -570,7 +582,7 @@ end
 ---@param game_node string
 ---@param rpc_code base_error
 ---@param res any
----@param auth_ctx { session_id: integer, game_boot: string?, player_id: string?, target_node: string?, target_agent: string? }?
+---@param auth_ctx { session_id: integer, game_boots: table<string, string>?, player_id: string?, target_node: string?, target_agent: string? }?
 function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
     local auth_session_id = (auth_ctx and auth_ctx.session_id) or session.session_id
     if rpc_code ~= base_error.succ then
@@ -647,11 +659,34 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
     end
 
     local target_liveness = self.game_liveness[target_game_node]
-    local target_restarted = auth_ctx ~= nil
-        and auth_ctx.game_boot ~= nil
-        and target_liveness ~= nil
-        and target_liveness.game_boot ~= nil
-        and auth_ctx.game_boot ~= target_liveness.game_boot
+    if target_liveness ~= nil and target_liveness.topology_mismatch then
+        log.warn(
+            "ws_gate",
+            "auth",
+            "目标 game 节点拓扑不一致，拒绝绑定 target=%s player_id=%s session_id=%d",
+            target_game_node,
+            player_id,
+            auth_session_id
+        )
+        if session:cancel_auth(self:_now()) then
+            self:_rotate_session_id(session)
+            self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "game node topology mismatch")
+        end
+        self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
+        return
+    end
+
+    local expected_boot = auth_ctx ~= nil
+        and auth_ctx.game_boots ~= nil
+        and auth_ctx.game_boots[target_game_node]
+        or nil
+    local current_boot = target_liveness ~= nil and target_liveness.game_boot or nil
+    local returned_boot = (type(res.game_boot) == "string" and res.game_boot ~= "") and res.game_boot or nil
+    local target_restarted = current_boot ~= nil
+        and (
+            (expected_boot ~= nil and expected_boot ~= current_boot)
+            or (returned_boot ~= nil and returned_boot ~= current_boot)
+        )
 
     local disconnected = self.closing
         or session.closed
@@ -724,7 +759,7 @@ function Gate:_handle_login(session, seq, payload, now)
     end
 
     local session_id = session.session_id
-    local game_boot = self.game_liveness[game_node] and self.game_liveness[game_node].game_boot or nil
+    local game_boots = self:_snapshot_game_boots()
     local timeout_ticks = self:_auth_rpc_timeout_ticks()
     local req = {
         gate_node = self.node_name,
@@ -746,7 +781,7 @@ function Gate:_handle_login(session, seq, payload, now)
     )
     self:_finish_auth(session, seq, game_node, rpc_code, res, {
         session_id = session_id,
-        game_boot = game_boot,
+        game_boots = game_boots,
     })
 end
 
@@ -788,7 +823,7 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     end
 
     local session_id = session.session_id
-    local game_boot = liveness and liveness.game_boot or nil
+    local game_boots = self:_snapshot_game_boots()
     local timeout_ticks = self:_auth_rpc_timeout_ticks()
     local req = {
         gate_node = self.node_name,
@@ -810,7 +845,7 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     )
     self:_finish_auth(session, seq, game_node, rpc_code, res, {
         session_id = session_id,
-        game_boot = game_boot,
+        game_boots = game_boots,
         player_id = player_id,
         target_node = game_node,
         target_agent = agent_service,
@@ -911,6 +946,18 @@ function Gate:_on_message(fd, msg, msgtype)
     if session.state == "online" then
         if msg_name == "LoginReq" or msg_name == "ReconnectReq" then
             self:_send_error(fd, game_error.BAD_REQUEST, seq, 0, "already authenticated")
+            return
+        end
+        local target_liveness = self.game_liveness[session.game_node]
+        if target_liveness and target_liveness.topology_mismatch then
+            self:_kick_local(
+                session,
+                game_error.KICK_SERVER_RESTARTED,
+                false,
+                "game node topology mismatch",
+                false,
+                false
+            )
             return
         end
         network_rpc.send(
@@ -1154,22 +1201,28 @@ function Gate:_probe_game_node(game_node)
     end
 
     if rpc_code == base_error.succ and type(res) == "table" then
+        local new_boot = res.game_boot
         if res.topology_match == false then
             log.warn(
                 "ws_gate",
                 "liveness",
-                "拓扑哈希不一致，隔离目标节点 game_node=%s local=%s remote=%s",
+                "拓扑哈希不一致，隔离目标节点并踢出既有会话 game_node=%s local=%s remote=%s",
                 game_node,
                 tostring(self.topology_hash),
                 tostring(res.topology_hash)
             )
             state.healthy = false
+            state.topology_mismatch = true
+            if type(new_boot) == "string" and new_boot ~= "" then
+                state.game_boot = new_boot
+            end
+            self:_kick_game_node_sessions(game_node, "game node topology mismatch")
             return
         end
         local old_boot = state.game_boot
-        local new_boot = res.game_boot
         state.fail_count = 0
         state.healthy = true
+        state.topology_mismatch = false
         if type(new_boot) == "string" and new_boot ~= "" then
             state.game_boot = new_boot
             if old_boot ~= nil and old_boot ~= new_boot then
@@ -1329,6 +1382,7 @@ function Gate:init()
     for _, game_node in ipairs(config.topology.game_nodes) do
         self.game_liveness[game_node] = {
             healthy = true,
+            topology_mismatch = false,
             game_boot = nil,
             fail_count = 0,
             probing = false,

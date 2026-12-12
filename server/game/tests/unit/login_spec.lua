@@ -1865,4 +1865,65 @@ describe("login service", function()
         end
         assert.is_true(found_missing_metric)
     end)
+
+    it("Login 复用 server_meta 节点级 boot_id，向 agent 透传 topology_hash 并回传 agent 的 game_boot", function()
+        server_meta.reset()
+        server_meta.set_deps({
+            rpc = {
+                call = function()
+                    return base_error.succ, nil
+                end,
+            },
+            datacenter = {
+                set = function() end,
+                get = function()
+                    return nil
+                end,
+            },
+            multicast = {
+                new = function()
+                    return { channel = 1, subscribe = function() end, unsubscribe = function() end }
+                end,
+            },
+        })
+        server_meta.init({ boot_id = "shared-node-boot-001" })
+
+        local observed_topo = nil
+        local env = setup_login({
+            agent_login_hook = function(_target, req)
+                observed_topo = req.topology_hash
+                local frame = protocol.encode_response("LoginRes", {
+                    player_id = req.player_id,
+                    resume_token = "rt-boot",
+                    server_version = "0.1.0",
+                    server_time = 1700000000000,
+                    maintain_at = 0,
+                }, req.seq or 0, 0)
+                return base_error.succ, {
+                    ok = true,
+                    player_id = req.player_id,
+                    game_boot = "target-agent-boot-002",
+                    frames = { frame },
+                }
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+            server_meta.reset()
+        end)
+
+        assert.are.equal("shared-node-boot-001", env.service.boot_id)
+        local r = env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gboot-1",
+            session_id = 1,
+            seq = 1,
+            token = auth.sign_hmac("boot_user", 1700000300, AUTH_SECRET),
+        })
+        assert.is_true(r.ok)
+        assert.are.equal(route.topology_hash(env.cfg.topology), observed_topo)
+        assert.are.equal("target-agent-boot-002", r.game_boot)
+    end)
 end)

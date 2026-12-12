@@ -2820,4 +2820,96 @@ describe("agent service", function()
         assert.are.equal("done", env.get_pending_op("200004", "op-rec-cross-exp").status)
         assert.are.equal(13, env.db_players["200004"].modules.demo.echo_count) -- 6 + 7 均安全落盘
     end)
+
+    it("Agent 复用 server_meta 节点级 game_boot 并拦截跨节点 topology_hash 不匹配的登录与重连", function()
+        local server_meta = require("game.server_meta")
+        server_meta.reset()
+        server_meta.set_deps({
+            rpc = {
+                call = function()
+                    return base_error.succ, nil
+                end,
+            },
+            datacenter = {
+                set = function() end,
+                get = function()
+                    return nil
+                end,
+            },
+            multicast = {
+                new = function()
+                    return { channel = 1, subscribe = function() end, unsubscribe = function() end }
+                end,
+            },
+        })
+        server_meta.init({ boot_id = "agent-shared-boot-xyz" })
+
+        local env = setup_agent()
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+            server_meta.reset()
+        end)
+
+        assert.are.equal("agent-shared-boot-xyz", env.service.game_boot)
+
+        -- 1. 错误 topology_hash 登录直接被拒，不加载或登记玩家
+        local bad_login = env.service:login({}, {
+            player_id = "300001",
+            account = "topo_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+            topology_hash = "deadbeef",
+        })
+        assert.is_false(bad_login.ok)
+        assert.are.equal(game_error.SERVER_BUSY, bad_login.code)
+        assert.is_nil(env.service.players["300001"])
+
+        -- 2. 正确 topology_hash 登录成功并回传节点级 game_boot
+        local ok_login = env.service:login({}, {
+            player_id = "300001",
+            account = "topo_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+            topology_hash = env.service.topology_hash,
+        })
+        assert.is_true(ok_login.ok)
+        assert.are.equal("agent-shared-boot-xyz", ok_login.game_boot)
+
+        -- 3. 错误 topology_hash 重连直接被拒，正确 topology_hash 重连返回 game_boot
+        local p = assert(env.service.players["300001"])
+        local bad_rec = env.service:reconnect({}, {
+            player_id = "300001",
+            resume_token = p.resume_token,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 2,
+            topology_hash = "deadbeef",
+        })
+        assert.is_false(bad_rec.ok)
+        assert.are.equal(game_error.SERVER_BUSY, bad_rec.code)
+
+        local ok_rec = env.service:reconnect({}, {
+            player_id = "300001",
+            resume_token = p.resume_token,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 2,
+            topology_hash = env.service.topology_hash,
+        })
+        assert.is_true(ok_rec.ok)
+        assert.are.equal("agent-shared-boot-xyz", ok_rec.game_boot)
+    end)
 end)

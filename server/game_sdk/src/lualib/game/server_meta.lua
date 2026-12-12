@@ -1,10 +1,12 @@
 local base_error = require("base_error")
+local crypto = require("helper.crypto")
 local calendar = require("game.calendar")
 local clock = require("game.clock")
 
 local DATACENTER_GROUP = "game"
 local DATACENTER_OPEN_TIME_KEY = "server_meta_open_time"
 local DATACENTER_CHANNEL_KEY = "server_meta_channel"
+local DATACENTER_BOOT_ID_KEY = "node_boot_id"
 local DEFAULT_DB_ADDR = ".database"
 local DEFAULT_COLLECTION = "server_meta"
 local META_DOC_ID = "server"
@@ -25,9 +27,11 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@field force boolean?
 ---@field now integer?
 ---@field fallback_open_time integer?
+---@field boot_id string?
 
 ---@class game.ServerMetaState
 ---@field open_time integer?
+---@field boot_id string?
 ---@field channel table?
 ---@field channel_id integer?
 ---@field pub_channel table?
@@ -36,6 +40,7 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 local state = (type(existing) == "table" and type(existing._state) == "table") and existing._state
     or {
         open_time = nil,
+        boot_id = nil,
         channel = nil,
         channel_id = nil,
         pub_channel = nil,
@@ -108,6 +113,11 @@ function ServerMeta.init(opts)
     end
     state.open_time = loaded_open_time
 
+    local boot_id = (opts and type(opts.boot_id) == "string" and opts.boot_id ~= "") and opts.boot_id
+        or state.boot_id
+        or crypto.random_hex(16)
+    state.boot_id = boot_id
+
     if state.pub_channel == nil then
         local ch = multicast.new()
         state.pub_channel = ch
@@ -115,6 +125,7 @@ function ServerMeta.init(opts)
     end
     datacenter.set(DATACENTER_GROUP, DATACENTER_CHANNEL_KEY, state.pub_channel.channel)
     datacenter.set(DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY, state.open_time or 0)
+    datacenter.set(DATACENTER_GROUP, DATACENTER_BOOT_ID_KEY, boot_id)
     return state.open_time
 end
 
@@ -157,6 +168,10 @@ function ServerMeta.attach(on_change, opts)
     end
     local ok_ot, stored_ot = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY)
     state.open_time = ok_ot and normalize_open_time(stored_ot) or nil
+    local ok_boot, stored_boot = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_BOOT_ID_KEY)
+    if ok_boot and type(stored_boot) == "string" and stored_boot ~= "" then
+        state.boot_id = stored_boot
+    end
 
     local multicast = get_dep("multicast", "skynet.multicast", opts)
     state.on_change = on_change
@@ -245,6 +260,12 @@ function ServerMeta.get_open_time()
     return state.open_time
 end
 
+---返回当前节点进程级共享启动标识（由 `main.lua` 调用 `ServerMeta.init()` 写入 `datacenter`，供 `login` 与 `agent` 同源读取）。
+---@return string?
+function ServerMeta.get_boot_id()
+    return state.boot_id
+end
+
 ---返回服务器在指定时间（默认 `game.clock.now()`）是否已正式开服。
 ---@param now integer?
 ---@return boolean
@@ -273,6 +294,7 @@ end
 function ServerMeta.reset()
     ServerMeta.detach()
     state.open_time = nil
+    state.boot_id = nil
     state.pub_channel = nil
     state.channel_id = nil
     state.deps = nil
