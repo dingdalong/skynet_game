@@ -62,6 +62,7 @@ flowchart LR
 
 - **`login` 单例服务（`.login` / `@login`）**：
   - 负责登录入口保护：先执行 `game.auth.verify` 与 `min_client_version` 校验，再经独立令牌桶（`login_bucket` 与 `reconnect_bucket` 各自 `login_rate_capacity = 200`、`login_rate_per_sec = 100`，刷重连不影响真实登录）限流，并基于 1 秒定时器单飞刷新的缓存校验 `max_online = 10000`（GM 与白名单豁免）。
+  - 在本节点 `in_flight_accounts` `<close>` 守卫之外，配置 `config.redis` 后自动叠加 `helper.redis_lock` 跨节点全局登录锁（`lock:login:<account>`），多节点并发冲突立即返回 `ErrorCode.BUSY`；Redis 短时不可用时自动降级本节点守卫与 MongoDB 唯一索引兜底。
   - 首次登录通过 `game.id` 申请 `player_id` 并以 `$setOnInsert` + `upsert = true` 幂等写入 `accounts`（多节点并发首登撞唯一索引时自动回读），避免同账号并发首次登录产生双档。
   - 执行封禁（基于真实墙钟 `ban_until > os.time()`，并在 `agent:login` 成功后二次复检）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
   - 同时承载 `gate` 重启/断网恢复集群通道刷新（SB-002）与 12 条服级 GM 命令（维护、配表热更、日志级别、时钟偏移自动同步至多 `game` 节点，以及收件箱投递与滞留查询）。
@@ -146,8 +147,9 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
 | `on_inbox(op)` | 延迟投递 | 登录/重连排空或在线 `wake_inbox` 唤醒时；认领须返回 `true` | 消费发奖、邮件等可靠离线操作 |
 
 - **玩家内定时器与事件**：
-  - 模块通过 `self:timer_after(delay, "method_name", ...)` / `self:timer_every(interval, "method_name", ...)` 注册的定时器统一托管在 `agent.timer` 上；回调触发时自动进入该玩家 `keyed_queue` 并校验对象身份（防卸载重登 ABA），玩家卸载时 `Player:destroy()` 自动取消全部定时器。
+  - 模块通过 `self:timer_after(delay, "method_name", ...)` / `self:timer_every(interval, "method_name", ...)` 注册的定时器统一托管在 `agent.timer` 上；回调触发时自动进入该玩家 `keyed_queue` 并复查对象身份（防卸载重登 ABA）与 `timer_handles[id]`（防排队期间已被取消），玩家登出（`logged_out = true`）与卸载时自动取消全部定时器，周期回调默认非重入防叠协程。
   - 模块间解耦使用 `self:on_event(event, "method_name")` 与 `self:emit(event, ...)`，存方法名以兼容热更新，卸载时自动清空。
+  - 配置 `config.redis` 时，`agent` 尽最大努力异步维护 `online:player:<pid>` 在线路由缓存（登录/重连写入、巡检批量续期、登出删除），Redis 仅作缓存层不阻塞玩家主流程。
 
 ---
 

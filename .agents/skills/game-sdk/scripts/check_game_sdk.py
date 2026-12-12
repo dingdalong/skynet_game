@@ -44,8 +44,10 @@ GATE_TARGET_RE = re.compile(
 
 PLAYER_MODULES_PREFIX = "server/game/src/lualib/player/modules/"
 SKYNET_CALL_RE = re.compile(r"\bskynet\.call\b")
+SKYNET_SLEEP_RE = re.compile(r"\bskynet\.sleep\s*\(")
 PRINT_CALL_RE = re.compile(r"(?:^|[^.\w:]|\b_G\.)print\s*\(")
 DATABASE_ADDR_RE = re.compile(r"""["']\.database["']""")
+REDIS_ADDR_RE = re.compile(r"""["']\.redis["']""")
 OS_TIME_RE = re.compile(r"\bos\.time\s*\(")
 
 
@@ -278,6 +280,10 @@ def check_redlines(errors: list[str]) -> int:
                         errors.append(
                             f"禁止在玩家模块内使用裸 skynet.call: {rel_repo}:{lineno}: {raw_line}"
                         )
+                    if SKYNET_SLEEP_RE.search(code_line):
+                        errors.append(
+                            f"禁止在玩家模块内调用裸 skynet.sleep()（请改用 self:timer_after()，避免阻塞玩家串行队列）: {rel_repo}:{lineno}: {raw_line}"
+                        )
                     if PRINT_CALL_RE.search(code_line):
                         errors.append(
                             f"禁止在玩家模块内调用 print()（请改用 log）: {rel_repo}:{lineno}: {raw_line}"
@@ -285,6 +291,10 @@ def check_redlines(errors: list[str]) -> int:
                     if DATABASE_ADDR_RE.search(code_line):
                         errors.append(
                             f"禁止在玩家模块内直接访问 .database（请改内存状态 + self:mark_dirty()）: {rel_repo}:{lineno}: {raw_line}"
+                        )
+                    if REDIS_ADDR_RE.search(code_line):
+                        errors.append(
+                            f"禁止在玩家模块内直接访问 .redis（请经公共门面或在非队列服务调用）: {rel_repo}:{lineno}: {raw_line}"
                         )
                     if OS_TIME_RE.search(code_line):
                         errors.append(

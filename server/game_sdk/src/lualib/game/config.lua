@@ -213,6 +213,21 @@ function GameConfig.mongo_database(service_name, port)
     return Loader.mongo_database("skynet_game", service_name or "database.game", port)
 end
 
+---构造游戏服默认 Redis 连接配置（默认带 `skynet_game:` 键前缀）。
+---@param opts table?
+---@return server.RedisConfig
+function GameConfig.redis(opts)
+    local merged = {
+        key_prefix = "skynet_game:",
+    }
+    if type(opts) == "table" then
+        for key, value in pairs(opts) do
+            merged[key] = value
+        end
+    end
+    return Loader.redis(merged)
+end
+
 ---@param topology table
 local function validate_topology(topology)
     local game_nodes = Loader.table_field(topology.game_nodes, "topology.game_nodes")

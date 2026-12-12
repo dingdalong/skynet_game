@@ -125,6 +125,7 @@ local function setup_agent(opts)
     local cfg = {
         runtime = { env = opts.env or "dev" },
         node = { name = "game" },
+        redis = opts.redis,
         topology = { game_nodes = { "game" }, agents_per_game = 2 },
         calendar = { tz_offset_sec = 8 * 3600, reset_offset_sec = 0 },
         gm = { client_enabled = opts.gm_client_enabled == true },
@@ -2164,5 +2165,77 @@ describe("agent service", function()
             seq = 1,
         })
         assert.is_true(recover_res.ok)
+    end)
+
+    it("排队中被取消的玩家定时器入队复查丢弃、登出立即清理定时器并维护 Redis 在线路由缓存", function()
+        local fired = 0
+        local env = setup_agent({
+            session_timeout_sec = 10,
+            redis = { host = "127.0.0.1", port = 6379 },
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        assert.is_true(env.service:login({}, {
+            player_id = "100201",
+            account = "redis_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        }).ok)
+
+        -- 登录写 Redis 在线路由缓存
+        local found_setex = false
+        for _, ev in ipairs(env.gate_events) do
+            if ev.target == ".redis" and ev.cmd == "setex" and ev.args[1] == "online:player:100201" then
+                found_setex = true
+                assert.are.equal("game:agent_1", ev.args[3])
+            end
+        end
+        assert.is_true(found_setex)
+
+        -- 1. 模拟定时器在进入 keyed_queue 前已被 cancel_timer 取消，入队复查 timer_handles 后直接丢弃
+        local p = assert(env.service.players["100201"])
+        p.modules.demo.queued_cb = function()
+            fired = fired + 1
+        end
+        local tid = p:timer_after(1, "demo", "queued_cb")
+        p:cancel_timer(tid)
+        env.service:_on_player_timer("100201", p, false, { id = tid }, "demo", "queued_cb", table.pack())
+        assert.are.equal(0, fired)
+
+        -- 2. 巡检按周期批量 msetex 刷新在线路由 TTL
+        env.clear_events()
+        env.service.timer:advance(1)
+        local found_msetex = false
+        for _, ev in ipairs(env.gate_events) do
+            if ev.target == ".redis" and ev.cmd == "msetex" then
+                found_msetex = true
+                assert.are.equal("game:agent_1", ev.args[1]["online:player:100201"])
+            end
+        end
+        assert.is_true(found_msetex)
+
+        -- 3. 租约到期即使 flush_save 失败，logged_out=true 时立刻清理业务定时器并删除 Redis 在线路由缓存
+        p:timer_every(1, "demo", "queued_cb")
+        assert.is_not_nil(next(p.timer_handles))
+        p.modules.demo:mark_dirty()
+        env.fail_save_pids["100201"] = true
+        env.clear_events()
+        env.service.timer:advance(10)
+        assert.is_true(p.logged_out)
+        assert.is_nil(next(p.timer_handles))
+        local found_del = false
+        for _, ev in ipairs(env.gate_events) do
+            if ev.target == ".redis" and ev.cmd == "del" and ev.args[1] == "online:player:100201" then
+                found_del = true
+            end
+        end
+        assert.is_true(found_del)
+        env.fail_save_pids["100201"] = nil
     end)
 end)

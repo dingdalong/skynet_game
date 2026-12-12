@@ -8,6 +8,7 @@ local crypto = require("helper.crypto")
 local TokenBucket = require("helper.token_bucket")
 local Timer = require("helper.timer")
 local Metrics = require("helper.metrics")
+local RedisLock = require("helper.redis_lock")
 local network_rpc = require("network.rpc")
 local nodes = require("network.nodes")
 local protocol = require("game.protocol")
@@ -27,6 +28,9 @@ local ONLINE_CACHE_REFRESH_SEC = 1
 local ONLINE_QUERY_TIMEOUT_TICKS = 150
 local AGENT_AUTH_TIMEOUT_TICKS = 800
 local GM_FANOUT_TIMEOUT_TICKS = 300
+local LOGIN_LOCK_TTL_MS = 10000
+local LOGIN_LOCK_TIMEOUT_TICKS = 300
+local TIMER_CLOSE_WAIT_SEC = 5
 local MAX_PLAYER_ID_BYTES = 128
 local VALID_LOG_LEVELS = {
     debug = true,
@@ -257,7 +261,7 @@ end
 ---@return boolean
 function Login:close()
     if self.timer then
-        self.timer:close()
+        self.timer:close(TIMER_CLOSE_WAIT_SEC)
     end
     datatable.detach()
     return true
@@ -505,6 +509,32 @@ function Login:login(_, req)
     self.in_flight_accounts[account] = true
     local _guard <close> = setmetatable({ owner = self, account = account }, ACCOUNT_GUARD_MT)
     local _ = _guard
+
+    local function acquire_global_login_lock()
+        if not (self.config and self.config.redis ~= nil) then
+            return nil, nil
+        end
+        return RedisLock.acquire("lock:login:" .. account, LOGIN_LOCK_TTL_MS, {
+            redis_addr = ".redis",
+            timeout_ticks = LOGIN_LOCK_TIMEOUT_TICKS,
+            rpc = network_rpc,
+        })
+    end
+    local _redis_lock <close>, redis_lock_err = acquire_global_login_lock()
+    local _ = _redis_lock
+    if redis_lock_err == "locked" then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.BUSY, error = "login in progress" }
+    elseif redis_lock_err ~= nil then
+        -- Redis 不可用时降级为本节点守卫 + MongoDB 唯一索引兜底，避免缓存抖动导致全服无法登录。
+        log.warn(
+            "login",
+            "redis_lock",
+            "全局登录锁获取失败，降级本节点守卫 account=%s err=%s",
+            account,
+            tostring(redis_lock_err)
+        )
+    end
 
     local find_code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
     if find_code ~= base_error.succ then

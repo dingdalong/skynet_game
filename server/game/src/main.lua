@@ -8,6 +8,9 @@ node.init(function(instance)
     protobuf.load(config.protocol.schema_dir)
     datatable.load_dir(config.data.dir)
     instance:launch(config.database.service, 1, nil, ".database")
+    if config.redis then
+        instance:launch(config.redis.service, 1, nil, ".redis")
+    end
     instance:launch_indexed("agent", config.topology.agents_per_game)
     instance:launch("login", 1, nil, ".login")
     nodes.open(config.cluster.port)

@@ -117,10 +117,14 @@ local function setup_login(opts)
     local inbox_stuck_hook = opts.inbox_stuck_hook
     local player_gm_hook = opts.player_gm_hook
     local reconnect_hook = opts.reconnect_hook
+    local redis_hook = opts.redis_hook
+    local redis_locks = opts.redis_locks or {}
+    local redis_calls = {}
 
     local cfg = {
         runtime = { env = opts.env or "dev" },
         node = { name = "game" },
+        redis = opts.redis,
         data = { dir = opts.data_dir or "../../data" },
         topology = { game_nodes = { "game" }, agents_per_game = 2 },
         auth = { mode = "hmac", secret = AUTH_SECRET, token_ttl_sec = 300 },
@@ -256,6 +260,29 @@ local function setup_login(opts)
                 return res
             end,
             call_timeout = function(target, _timeout_ticks, cmd, ...)
+                if target == ".redis" then
+                    redis_calls[#redis_calls + 1] = { cmd = cmd, args = table.pack(...) }
+                    if redis_hook then
+                        return redis_hook(cmd, ...)
+                    end
+                    if cmd == "lock" then
+                        local key, token = ...
+                        if redis_locks[key] ~= nil then
+                            return base_error.succ, false
+                        end
+                        redis_locks[key] = token
+                        return base_error.succ, true
+                    end
+                    if cmd == "unlock" then
+                        local key, token = ...
+                        if redis_locks[key] == token then
+                            redis_locks[key] = nil
+                            return base_error.succ, true
+                        end
+                        return base_error.succ, false
+                    end
+                    return base_error.succ, true
+                end
                 agent_calls[#agent_calls + 1] = { target = target, cmd = cmd, args = table.pack(...) }
                 if cmd == "login" and agent_login_hook then
                     return agent_login_hook(target, ...)
@@ -368,6 +395,8 @@ local function setup_login(opts)
         inbox_enqueues = inbox_enqueues,
         inbox_stuck_calls = inbox_stuck_calls,
         reload_calls = reload_calls,
+        redis_locks = redis_locks,
+        redis_calls = redis_calls,
         set_now = function(ts)
             now_sec = ts
         end,
@@ -1119,5 +1148,81 @@ describe("login service", function()
         assert.are.equal(sel_before_stale, #env.select_calls)
         env.service.timer:advance(1)
         assert.are.equal(sel_before_stale + 1, #env.select_calls)
+    end)
+
+    it("Redis 全局登录锁支持多节点互斥、异常自动解锁与 RPC 故障降级放行", function()
+        local redis_fail = false
+        local throw_in_db = false
+        local shared_locks = {}
+        local env = setup_login({
+            redis = { host = "127.0.0.1", port = 6379 },
+            redis_locks = shared_locks,
+            redis_hook = function(cmd, key, token)
+                if redis_fail then
+                    return base_error.timeout
+                end
+                if cmd == "lock" then
+                    if shared_locks[key] ~= nil then
+                        return base_error.succ, false
+                    end
+                    shared_locks[key] = token
+                    return base_error.succ, true
+                end
+                if cmd == "unlock" then
+                    if shared_locks[key] == token then
+                        shared_locks[key] = nil
+                        return base_error.succ, true
+                    end
+                    return base_error.succ, false
+                end
+                return base_error.succ, true
+            end,
+            db_find_hook = function()
+                if throw_in_db then
+                    error("db crash under redis lock")
+                end
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        local function make_req(acc)
+            return {
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "b1",
+                session_id = 1,
+                seq = 1,
+                token = auth.sign_hmac(acc, 1700000300, AUTH_SECRET),
+            }
+        end
+
+        -- 1. 正常登录加锁并在返回前经 <close> 释放锁
+        assert.is_true(env.service:login({}, make_req("alice")).ok)
+        assert.is_nil(shared_locks["lock:login:alice"])
+        assert.are.equal(2, #env.redis_calls)
+        assert.are.equal("lock", env.redis_calls[1].cmd)
+        assert.are.equal("unlock", env.redis_calls[2].cmd)
+
+        -- 2. 其他节点已持锁时直接返回 BUSY
+        shared_locks["lock:login:bob"] = "other-node-token"
+        local r_busy = env.service:login({}, make_req("bob"))
+        assert.is_false(r_busy.ok)
+        assert.are.equal(game_error.BUSY, r_busy.code)
+        assert.are.equal("other-node-token", shared_locks["lock:login:bob"])
+        shared_locks["lock:login:bob"] = nil
+
+        -- 3. 持锁期间抛异常时 <close> 守卫确定性解锁
+        throw_in_db = true
+        local ok_err = pcall(env.service.login, env.service, {}, make_req("charlie"))
+        assert.is_false(ok_err)
+        assert.is_nil(shared_locks["lock:login:charlie"])
+        throw_in_db = false
+
+        -- 4. Redis 超时故障时降级为本节点守卫，不阻断登录
+        redis_fail = true
+        assert.is_true(env.service:login({}, make_req("dave")).ok)
     end)
 end)

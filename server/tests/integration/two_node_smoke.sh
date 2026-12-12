@@ -68,6 +68,8 @@ start_nodes() {
         export MONGO_HOST="${MONGO_HOST:-127.0.0.1}"
         export MONGO_PORT="${MONGO_PORT:-27017}"
         export MONGO_ROOT_PASSWORD_FILE="$password_file"
+        export REDIS_HOST="${REDIS_HOST:-127.0.0.1}"
+        export REDIS_PORT="${REDIS_PORT:-6379}"
         export AUTH_MODE="hmac"
         export AUTH_SECRET_FILE="$auth_secret_file"
         export ADMIN_SECRET_FILE="$admin_secret_file"

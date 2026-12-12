@@ -25,6 +25,11 @@ function Schema.env(loader)
         env.database = database
     end
 
+    local redis_env = loader.redis_env and loader.redis_env() or nil
+    if redis_env then
+        env.redis = redis_env
+    end
+
     local bind_host = loader.env("CLUSTER_BIND_HOST")
     local cluster_port = loader.env_number("GAME_CLUSTER_PORT")
     local gate_peer = loader.cluster_peer("GATE_ADDR", "GATE_CLUSTER_PORT")

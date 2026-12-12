@@ -28,6 +28,9 @@ local SHUTDOWN_RETRY_SLEEP_TICKS = 50
 local LEASE_CHECK_INTERVAL_SEC = 1
 local SAVE_RETRY_SEC = 5
 local INBOX_CLAIM_LIMIT = 50
+local ONLINE_ROUTE_KEY_PREFIX = "online:player:"
+local ONLINE_ROUTE_REFRESH_SEC = 60
+local TIMER_CLOSE_WAIT_SEC = 5
 
 ---@class game.OutboxItem
 ---@field session_id integer
@@ -194,6 +197,7 @@ function Agent:ctor()
     self.saves_ok = 0
     self.saves_fail = 0
     self.datatable_reloads = 0
+    self._last_route_refresh_at = 0
 end
 
 ---@param params { index: integer }?
@@ -318,6 +322,63 @@ end
 ---@return number
 function Agent:_monotonic_sec()
     return skynet.now() / 100
+end
+
+---@return boolean
+function Agent:_has_redis()
+    return self.config ~= nil and self.config.redis ~= nil
+end
+
+---@return integer
+function Agent:_online_route_ttl_sec()
+    local timeout = self.config and self.config.game and self.config.game.session_timeout_sec or 300
+    local ttl = math.tointeger(timeout) or 300
+    ttl = ttl + 60
+    return ttl >= 60 and ttl or 60
+end
+
+---@return string
+function Agent:_online_route_value()
+    local node_name = (self.config and self.config.node and self.config.node.name) or "game"
+    return node_name .. ":" .. self.service_name
+end
+
+---尽最大努力维护 Redis 在线路由缓存（非阻塞，Redis 抖动不影响玩家主流程）。
+---@param pid string
+---@param is_online boolean
+function Agent:_sync_online_route(pid, is_online)
+    if not self:_has_redis() then
+        return
+    end
+    local key = ONLINE_ROUTE_KEY_PREFIX .. pid
+    if is_online then
+        network_rpc.send(".redis", "setex", key, self:_online_route_ttl_sec(), self:_online_route_value())
+    else
+        network_rpc.send(".redis", "del", key)
+    end
+end
+
+---@param now number
+function Agent:_refresh_online_routes(now)
+    if not self:_has_redis() then
+        return
+    end
+    if self._last_route_refresh_at > 0 and (now - self._last_route_refresh_at) < ONLINE_ROUTE_REFRESH_SEC then
+        return
+    end
+    self._last_route_refresh_at = now
+    local pairs_map = {}
+    local has_any = false
+    local value = self:_online_route_value()
+    for pid, player in pairs(self.players) do
+        if not player.logged_out and (player.state == "online" or player.state == "grace") then
+            pairs_map[ONLINE_ROUTE_KEY_PREFIX .. pid] = value
+            has_any = true
+        end
+    end
+    if has_any then
+        network_rpc.send(".redis", "msetex", pairs_map, self:_online_route_ttl_sec())
+    end
 end
 
 ---@param key string
@@ -651,13 +712,16 @@ end
 ---@param packed_args table
 function Agent:_on_player_timer(pid, expected_player, is_every, meta, module_name, method, packed_args)
     self.queue:run(pid, function()
-        -- 按对象身份校验（防 ABA：玩家登出重登为新实例时丢弃旧定时器），并拦截已登出或关服状态。
+        -- 按对象身份校验（防 ABA：玩家登出重登为新实例时丢弃旧定时器），并拦截已登出、已取消或关服状态。
         if
             self.players[pid] ~= expected_player
             or expected_player.state == "unloaded"
             or expected_player.logged_out
             or self.closing
         then
+            return
+        end
+        if meta and meta.id ~= nil and not expected_player.timer_handles[meta.id] then
             return
         end
         if not is_every and meta and meta.id ~= nil then
@@ -714,6 +778,7 @@ function Agent:_on_lease_scan()
             end
         end
     end
+    self:_refresh_online_routes(now)
     for i = 1, #expired do
         local item = expired[i]
         self:_dispatch_player_async(item.pid, function()
@@ -756,6 +821,8 @@ function Agent:_unload_expired_player(pid, expected_player)
     if not expected_player.logged_out then
         expected_player:call_hook("on_logout")
         expected_player.logged_out = true
+        expected_player:cancel_all_timers()
+        self:_sync_online_route(pid, false)
     end
 
     local ok_call, res_or_err, flush_err = xpcall(expected_player.flush_save, debug.traceback, expected_player)
@@ -943,6 +1010,7 @@ function Agent:login(_, req)
         player:call_hook("on_login")
 
         self:_schedule_periodic_save(player)
+        self:_sync_online_route(pid, true)
         self:_flush_outbox_key(outbox_key(req.gate_node, req.gate_service, req.gate_boot))
 
         return { ok = true, player_id = pid }
@@ -1072,6 +1140,7 @@ function Agent:reconnect(_, req)
         end
         player:call_hook("on_reconnect")
 
+        self:_sync_online_route(pid, true)
         self:_flush_outbox_key(outbox_key(req.gate_node, req.gate_service, req.gate_boot))
 
         return { ok = true, player_id = pid }
@@ -1790,6 +1859,8 @@ function Agent:_shutdown_one_player(pid, max_retries)
         if not player.logged_out then
             player:call_hook("on_logout")
             player.logged_out = true
+            player:cancel_all_timers()
+            self:_sync_online_route(pid, false)
         end
 
         local ok_save, save_err = false, nil
@@ -1832,7 +1903,7 @@ end
 function Agent:close()
     self.closing = true
     if self.timer then
-        self.timer:close()
+        self.timer:close(TIMER_CLOSE_WAIT_SEC)
     end
     self:_flush_all_outboxes()
 

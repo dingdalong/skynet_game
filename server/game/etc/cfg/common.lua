@@ -5,6 +5,7 @@ defaults.node = defaults.node or {}
 defaults.node.name = "game"
 
 defaults.database = loader.mongo_database()
+defaults.redis = loader.redis()
 
 defaults.cluster = {
     auth = "none",

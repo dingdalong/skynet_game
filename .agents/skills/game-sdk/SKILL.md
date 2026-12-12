@@ -34,7 +34,7 @@ metadata:
 - **零联网业务构建**：`game_sdk` 与全部游戏节点 Dockerfile 严禁外网下载（`BUILD_NETWORK=none`）；专属系统依赖统一沉入 `server/env/Dockerfile`。
 - **配置与管道**：除 `etc/cfg/` 与 `game/config.lua` 外禁用 `os.getenv` / `skynet.getenv`；全仓禁用 `socket.bind`（SB-004）。
 - **网关与推送隔离**：`http.websocket` 仅限 `server/gate/src/`；直接向 `@gate` 发送 `deliver` / `kick` 仅限 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/`。
-- **玩家模块禁令（`server/game/src/lualib/player/modules/`）**：禁用裸 `skynet.call`、`print(`、直接访问 `".database"` 与 `os.time(`（业务时间一律走 `game.clock.now()`）；配表必须即时 `datatable.get()` 严禁缓存；严禁对自身同步调用 `player_call.call`；整数键映射落盘前须走 `bson_util.to_string_keys`。
+- **玩家模块禁令（`server/game/src/lualib/player/modules/`）**：禁用裸 `skynet.call`、裸 `skynet.sleep(`、`print(`、直接访问 `".database"` / `".redis"` 与 `os.time(`（业务时间一律走 `game.clock.now()`）；配表必须即时 `datatable.get()` 严禁缓存；严禁对自身同步调用 `player_call.call`；整数键映射落盘前须走 `bson_util.to_string_keys`。
 
 ---
 

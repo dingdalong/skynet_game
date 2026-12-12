@@ -14,7 +14,8 @@ DOCKER_BUILD := BUILD_NETWORK=none sh server/skynet_base/deploy/docker-build.sh
 DEV_IMAGE := skynet-game-server-dev:local
 ENV_ARCHIVE ?= $(REPOSITORY)/build/skynet-game-env-$(BASE_TAG).tar.gz
 MONGO_TEST_IMAGE ?= mongo:8.0
-export MONGO_TEST_IMAGE
+REDIS_TEST_IMAGE ?= redis:7.2
+export MONGO_TEST_IMAGE REDIS_TEST_IMAGE
 DEV_RUN := docker run --rm --init
 SCOPE ?= changed
 FORMAT_READONLY :=
@@ -63,7 +64,7 @@ formatter-image:
 	@$(MAKE) -C skynet_base formatter-image
 
 export-env:
-	@$(ENV_IMAGES) export "$(ENV_ARCHIVE)" "$(MONGO_TEST_IMAGE)"
+	@$(ENV_IMAGES) export "$(ENV_ARCHIVE)" "$(MONGO_TEST_IMAGE)" "$(REDIS_TEST_IMAGE)"
 
 import-env:
 	@$(ENV_IMAGES) import "$(ENV_ARCHIVE)"

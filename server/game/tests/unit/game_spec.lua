@@ -46,6 +46,8 @@ describe("game config and main", function()
         assert.are.equal(300, common.game.session_timeout_sec)
         assert.are.equal(128, common.game.replay_ring_size)
         assert.are.equal(262144, common.game.replay_ring_max_bytes)
+        assert.are.equal("redis.base", common.redis.service)
+        assert.are.equal("skynet_game:", common.redis.key_prefix)
 
         -- hmac 模式缺少 auth.secret 时 fail-fast
         assert.has_error(function()
@@ -113,6 +115,9 @@ describe("game config and main", function()
             mongo_database_env = function()
                 return { host = "127.0.0.1", port = 27017, password = "pw" }
             end,
+            redis_env = function()
+                return { host = "10.0.0.9", port = 6380 }
+            end,
             env = function(k)
                 return vars[k]
             end,
@@ -135,6 +140,7 @@ describe("game config and main", function()
         assert.are.equal(5000, env.game.max_online)
         assert.are.equal("1.2.0", env.game.min_client_version)
         assert.is_true(env.game.save_data_check)
+        assert.are.same({ host = "10.0.0.9", port = 6380 }, env.redis)
     end)
 
     it("main.lua 按严格逆序优雅停机顺序启动全节点服务", function()
@@ -165,6 +171,7 @@ describe("game config and main", function()
                 protocol = { schema_dir = "../../proto" },
                 data = { dir = "../../data" },
                 database = { service = "database.game" },
+                redis = { service = "redis.base" },
                 topology = { game_nodes = { "game" }, agents_per_game = 2 },
                 cluster = { port = 19002 },
                 admin = { enabled = true, port = 19202 },
@@ -192,6 +199,7 @@ describe("game config and main", function()
             { "protobuf.load",      "../../proto" },
             { "datatable.load_dir", "../../data" },
             { "launch",             "database.game", 1, nil,                       ".database" },
+            { "launch",             "redis.base",    1, nil,                       ".redis" },
             { "launch_indexed",     "agent",         2, nil },
             { "launch",             "login",         1, nil,                       ".login" },
             { "nodes.open",         19002 },
