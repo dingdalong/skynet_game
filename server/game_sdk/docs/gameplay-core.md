@@ -48,11 +48,13 @@
    - **Coalesce**：经 `game.item_util.normalize` 合并重复 `id` 并拦截浮点、非正数与 64 位溢出，彻底堵死“拆多条同 `id` 绕过余额校验”漏洞。
    - **Validate**：全量前置校验余额、背包容量与入包后 64 位防溢出，失败原子返回零修改。
    - **Apply**：扣费与直接入包全程受 `xpcall` + 快照/逆向回滚保护，零半扣半发；成功后强制写入 `economy_change` 审计日志并触发 `economy_changed` / `item_consumed` / `item_gained` 事件。
-2. **背包溢出统一走普通个人邮件（零第二套表、零刷物）**：
-   - `overflow_mode = "mail"`（默认）时，溢出物品挂入 `player:queue_overflow_mail(...)` 内存队列并触发本轮请求结束后立刻异步存盘；
-   - 仅当 `Player:commit_save_snapshot` 确认 `players` 文档 `$set` 落盘成功后，才按幂等 `biz_key` 调用 `.mail:send` 发出常规个人邮件并记录 `overflow_mail_dispatched` 审计：
-     - 落盘前崩溃：扣费未落库、邮件未发出 → **零刷物**；
-     - 落盘后 `.mail` 故障或崩溃：发 `log.failure` 告警，对比 `economy_change` 与 `overflow_mail_dispatched` 审计日志可精准发现并由 GM 补发。
+2. **通用持久化玩家发件箱（`players.outbox`）与背包溢出（零第二套表、零刷物、零丢物）**：
+   - `overflow_mode = "mail"`（默认）或业务模块调用 `self:send_outbox_mail(...)` 时，先经 `Mail.validate_spec` 强校验标题/正文/附件/BSON 合法性（非法参数前置拒绝，绝不污染存档），随后写入 `player.outbox` 并触发本轮结束后立刻异步存盘；
+   - `players.outbox` 随本次玩家档的货币/道具变更在**同一次 MongoDB `$set`** 中原子落盘；
+   - 仅当 `Player:commit_save_snapshot` 确认 `players` 落盘成功后，才按幂等 `biz_key` 调用 `.mail:send` 写入 `mails` 集合、记录 `outbox_mail_dispatched` 审计并从内存移除（下一次存盘清理 `players.outbox`）：
+     - 落盘前崩溃：扣费与 `outbox` 均未落库、邮件未发出 → **零刷物**；
+     - 落盘后、发邮件前崩溃：待发记录已持久化在 `players.outbox`，玩家下次登录加载时自动幂等补发 → **零丢物**；
+     - 单封发信遇到 `.mail` 故障：记录 `log.failure` + `.alert` 告警并留在 `outbox` 等待重试，**绝不阻塞玩家后续正常存档与卸载**。
    - 主动开箱/购买也可选择 `overflow_mode = "reject"`，背包满时直接提示清理。
 3. **纯整数掉落（`game.drop`）**：
    - 强约束配表禁用浮点数，独立概率统一万分比整数（`10000 = 100%`）；`datacheck` 期调用 `Drop.compile_table(data, get_table("item"))` 强断言 `math.type == "integer"` 并预计算互斥权重整数前缀和写入 `sharetable`。

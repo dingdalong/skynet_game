@@ -14,9 +14,8 @@ node.init(function(instance)
     instance:launch("alert", 1, nil, ".alert")
     alert.install()
     instance:launch(config.database.service, 1, nil, ".database")
-    if config.redis then
-        instance:launch(config.redis.service, 1, nil, ".redis")
-    end
+    -- Redis 为 game 节点启动必需依赖，未连上直接 fail-fast；运行期短暂闪断由登录锁/缓存侧自动降级。
+    instance:launch(config.redis.service, 1, nil, ".redis")
     server_meta.init()
     instance:launch("mail", 1, nil, ".mail")
     instance:launch("http_client", 1, nil, ".http_client")

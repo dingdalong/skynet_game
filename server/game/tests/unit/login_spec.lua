@@ -406,22 +406,45 @@ local function setup_login(opts)
                 end
                 assert.are.equal(".database", target)
                 if cmd == "find_and_modify" and col == "orders" then
-                    local d = orders[arg1.query._id]
-                    local want = arg1.query.status
-                    local matched_status = false
-                    if d then
-                        if type(want) == "table" and type(want["$in"]) == "table" then
-                            for _, item in ipairs(want["$in"]) do
-                                if d.status == item then
-                                    matched_status = true
-                                    break
+                    local function match_order_q(doc, q)
+                        if not doc then
+                            return false
+                        end
+                        if q._id ~= nil and doc._id ~= q._id then
+                            return false
+                        end
+                        if q["$or"] ~= nil then
+                            for _, br in ipairs(q["$or"]) do
+                                if match_order_q(doc, br) then
+                                    return true
                                 end
                             end
-                        else
-                            matched_status = (d.status == want)
+                            return false
                         end
+                        if q.status ~= nil then
+                            if type(q.status) == "table" and type(q.status["$in"]) == "table" then
+                                local ok_st = false
+                                for _, item in ipairs(q.status["$in"]) do
+                                    if doc.status == item then
+                                        ok_st = true
+                                        break
+                                    end
+                                end
+                                if not ok_st then return false end
+                            elseif doc.status ~= q.status then
+                                return false
+                            end
+                        end
+                        if q.claimed_at ~= nil and (doc.claimed_at or 0) > q.claimed_at["$lte"] then
+                            return false
+                        end
+                        if q.reissue_started_at ~= nil and (doc.reissue_started_at or 0) > q.reissue_started_at["$lte"] then
+                            return false
+                        end
+                        return true
                     end
-                    if d and matched_status and arg1.update and arg1.update["$set"] then
+                    local d = orders[arg1.query._id]
+                    if match_order_q(d, arg1.query) and arg1.update and arg1.update["$set"] then
                         for k, v in pairs(arg1.update["$set"]) do
                             d[k] = v
                         end
@@ -1379,7 +1402,7 @@ describe("login service", function()
         assert.are.equal(1704153600, server_meta.get_open_time())
     end)
 
-    it("GM orders_stuck 与 order_reissue 支持滞留支付订单查询与幂等邮件补发", function()
+    it("GM orders_stuck 与 order_reissue 支持滞留支付订单查询、未超时互斥拦截、空奖励拦截与幂等邮件补发", function()
         local env = setup_login({
             now_sec = 1710000500,
             orders = {
@@ -1390,6 +1413,26 @@ describe("login service", function()
                     product_id = "sku_60",
                     amount_cents = 600,
                     rewards = { { id = 1002, count = 60 } },
+                    status = "claimed",
+                    claimed_at = 1710000000,
+                },
+                ["ord-fresh-1"] = {
+                    _id = "ord-fresh-1",
+                    order_id = "ord-fresh-1",
+                    player_id = "100001",
+                    product_id = "sku_60",
+                    amount_cents = 600,
+                    rewards = { { id = 1002, count = 60 } },
+                    status = "claimed",
+                    claimed_at = 1710000495, -- 仅认领 5 秒，尚在首次发货窗口内
+                },
+                ["ord-empty-1"] = {
+                    _id = "ord-empty-1",
+                    order_id = "ord-empty-1",
+                    player_id = "100001",
+                    product_id = "sku_0",
+                    amount_cents = 600,
+                    rewards = {}, -- 空奖励不可发出空邮件并标完成
                     status = "claimed",
                     claimed_at = 1710000000,
                 },
@@ -1409,8 +1452,22 @@ describe("login service", function()
 
         local r_stuck = env.service:gm_execute({}, "orders_stuck", { stale_sec = 60 })
         assert.is_true(r_stuck.ok)
-        assert.are.equal(1, r_stuck.result.count)
-        assert.are.equal("ord-stuck-1", r_stuck.result.items[1].order_id)
+        assert.are.equal(2, r_stuck.result.count)
+
+        -- 故障测试 1：未超时 claimed 订单（可能正在首次发货中）拒绝补发
+        local r_fresh = env.service:gm_execute({}, "order_reissue", { order_id = "ord-fresh-1" })
+        assert.is_false(r_fresh.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_fresh.code)
+        assert.are.equal("order_not_stale", r_fresh.error)
+        assert.are.equal(0, #env.mail_sends)
+
+        -- 故障测试 2：rewards 为空时拒绝补发，订单保持 claimed 不被悄悄标 done
+        local r_empty = env.service:gm_execute({}, "order_reissue", { order_id = "ord-empty-1" })
+        assert.is_false(r_empty.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_empty.code)
+        assert.are.equal("empty_order_rewards", r_empty.error)
+        assert.are.equal("claimed", env.orders["ord-empty-1"].status)
+        assert.are.equal(0, #env.mail_sends)
 
         -- 对已完成的订单拒绝补发
         local r_done = env.service:gm_execute({}, "order_reissue", { order_id = "ord-done-1" })

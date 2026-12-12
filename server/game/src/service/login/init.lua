@@ -23,6 +23,7 @@ local server_meta = require("game.server_meta")
 local alert = require("game.alert")
 local push = require("game.push")
 local audit = require("game.audit")
+local alert = require("game.alert")
 local Gm = require("game.gm")
 local inbox = require("game.inbox")
 local payment = require("game.payment")
@@ -536,14 +537,15 @@ function Login:login(_, req)
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.BUSY, error = "login in progress" }
     elseif redis_lock_err ~= nil then
-        -- Redis 不可用时降级为本节点守卫 + MongoDB 唯一索引兜底，避免缓存抖动导致全服无法登录。
+        -- Redis 为节点启动必需依赖；此处仅针对运行期 Redis 短暂抖动/重启做降级兜底并上报去重告警，避免全服登录瘫痪。
         log.warn(
             "login",
             "redis_lock",
-            "全局登录锁获取失败，降级本节点守卫 account=%s err=%s",
+            "运行期全局登录锁获取失败，临时降级本节点守卫 account=%s err=%s",
             account,
             tostring(redis_lock_err)
         )
+        alert.emit("login", "redis_lock_degraded", tostring(redis_lock_err), { account = account })
     end
 
     local find_code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
@@ -1668,13 +1670,23 @@ function Login:_gm_order_reissue(args, ctx)
     if args.allow_reissuing ~= nil and type(args.allow_reissuing) ~= "boolean" then
         return { ok = false, code = game_error.BAD_REQUEST, error = "allow_reissuing must be a boolean" }
     end
+    local stale_sec
+    if args.stale_sec ~= nil then
+        stale_sec = to_exact_integer(args.stale_sec)
+        if stale_sec == nil or stale_sec < 1 then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "stale_sec must be a positive integer" }
+        end
+    end
 
     local ok_reissue, res_or_err = payment.reissue_stuck(order_id, function(order_doc)
+        if type(order_doc.rewards) ~= "table" or #order_doc.rewards == 0 then
+            return false, "empty_order_rewards"
+        end
         local code = network_rpc.call_no_timeout(".mail", "send", order_doc.player_id, {
             biz_key = "order:" .. order_doc.order_id,
             title = "充值补发邮件",
             content = "您的充值商品已补发，请查收附件。",
-            attachments = order_doc.rewards or {},
+            attachments = order_doc.rewards,
             source = "payment",
         })
         if code ~= base_error.succ then
@@ -1684,6 +1696,7 @@ function Login:_gm_order_reissue(args, ctx)
     end, {
         actor = (type(ctx) == "table" and ctx.actor) or "gm",
         now = self:_wall_time_sec(),
+        stale_sec = stale_sec,
         allow_reissuing = args.allow_reissuing == true,
     })
 
@@ -1692,7 +1705,11 @@ function Login:_gm_order_reissue(args, ctx)
         if err_str == "order_not_found" then
             return { ok = false, code = game_error.NOT_FOUND, error = err_str }
         end
-        if err_str:find("^order_not_claimed:") then
+        if
+            err_str == "order_not_stale"
+            or err_str == "empty_order_rewards"
+            or err_str:find("^order_not_claimed:")
+        then
             return { ok = false, code = game_error.BAD_REQUEST, error = err_str }
         end
         return { ok = false, code = game_error.INTERNAL_ERROR, error = err_str }

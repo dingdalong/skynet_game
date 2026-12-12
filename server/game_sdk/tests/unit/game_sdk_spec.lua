@@ -166,6 +166,24 @@ describe("game_sdk", function()
             })
         end, "http_client.egress_proxy_url")
 
+        -- 配置校验与 .http_client 启动校验一致：拒绝 localhost 等需 DNS 解析的域名，且 prod 禁止 allow_unsafe_direct
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                http_client = { egress_proxy_url = "http://localhost:18080/proxy" },
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "http_client.egress_proxy_url")
+
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                runtime = { env = "prod" },
+                http_client = { allow_unsafe_direct = true },
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "allow_unsafe_direct")
+
         assert.error_matches(function()
             game_config.build(defaults, {
                 data = { dir = "///" },

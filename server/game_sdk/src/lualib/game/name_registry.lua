@@ -79,22 +79,34 @@ function NameRegistry.rename(player_id, new_name, opts)
     local cache_key = opts.cache_key or DEFAULT_CACHE_KEY
     local players_col = opts.players_collection or DEFAULT_PLAYERS_COL
 
-    -- Step 2: Redis SADD 纯缓存占坑（不落盘，若后续异常仅留缓存等重启/清缓存自然恢复）
+    -- Step 2: Redis SADD 纯缓存占坑（不落盘；仅在非重名冲突失败时顺手 SREM 释放，异常崩溃后重启/清缓存自然恢复）
     local sadd_code, sadd_added
     if type(rpc.call_timeout) == "function" then
         sadd_code, sadd_added = rpc.call_timeout(redis_addr, DEFAULT_RPC_TIMEOUT_TICKS, "sadd", cache_key, new_name)
     else
         sadd_code, sadd_added = rpc.call(redis_addr, "sadd", cache_key, new_name)
     end
+    local claimed_in_redis = false
     if sadd_code == base_error.succ then
         if sadd_added == 0 then
             return false, "name_taken"
+        end
+        claimed_in_redis = true
+    end
+
+    local function release_claimed_in_redis()
+        if claimed_in_redis then
+            claimed_in_redis = false
+            if type(rpc.send) == "function" then
+                rpc.send(redis_addr, "srem", cache_key, new_name)
+            end
         end
     end
 
     -- Step 3: 缓存未命中或 Redis 抖动 -> 走 players.name 部分唯一索引点查 MongoDB（启动 0 全表扫描）
     local find_code, existing = rpc.call(db_addr, "find_one", players_col, { name = new_name }, { player_id = 1 })
     if find_code ~= base_error.succ then
+        release_claimed_in_redis()
         return false, "name_lookup_failed"
     end
     if type(existing) == "table" then
@@ -108,6 +120,7 @@ function NameRegistry.rename(player_id, new_name, opts)
     -- Step 4: 最后入队复检扣卡、改名并立即 $set 落盘 players.name（唯一索引终极兜底）
     local commit_ok, commit_err = opts.commit_fn(new_name)
     if not commit_ok then
+        release_claimed_in_redis()
         return false, tostring(commit_err or "commit_failed")
     end
 
@@ -125,8 +138,10 @@ function NameRegistry.rename(player_id, new_name, opts)
                 pcall(opts.rollback_fn)
             end
             if upd_code == base_error.call_fail then
+                -- 撞 MongoDB 唯一索引说明已被他人占用，保留在 Redis 缓存挡住后续请求。
                 return false, "name_taken"
             end
+            release_claimed_in_redis()
             return false, "persist_name_failed"
         end
     end

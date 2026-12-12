@@ -91,6 +91,15 @@ describe("game config and main", function()
                 game = { min_client_version = "release-2.0" },
             }, schema, nil)
         end, "min_client_version")
+
+        -- Redis 为 game 节点启动期必需依赖：缺失配置必须 fail-fast
+        local no_redis_common = table.deep_copy(common)
+        no_redis_common.redis = nil
+        assert.error_matches(function()
+            game_config.build(no_redis_common, {
+                auth = { secret = "test-secret" },
+            }, schema, nil)
+        end, "redis")
     end)
 
     it("Schema.env 支持游戏节点专属环境变量覆盖", function()
@@ -226,5 +235,20 @@ describe("game config and main", function()
             { "nodes.open",         19002 },
             { "launch",             "admin",         1, { gm_service = ".login" }, ".admin" },
         }, calls)
+
+        -- 故障测试：Redis 启动期不可用时（.redis 抛错），节点直接 fail-fast 中止后续 agent/login 拉起
+        local failing_node = {
+            launch = function(_, name)
+                if name == "redis.base" then
+                    error("redis connect refused")
+                end
+            end,
+            launch_indexed = function()
+                error("should not launch agents when redis failed")
+            end,
+        }
+        assert.error_matches(function()
+            start_cb(failing_node)
+        end, "redis connect refused")
     end)
 end)

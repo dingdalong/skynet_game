@@ -246,6 +246,34 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             return actual == expected
         end
 
+        local function match_query(doc, query)
+            if not doc then
+                return false
+            end
+            if query._id ~= nil and doc._id ~= query._id then
+                return false
+            end
+            if query["$or"] ~= nil then
+                for _, branch in ipairs(query["$or"]) do
+                    if match_query(doc, branch) then
+                        return true
+                    end
+                end
+                return false
+            end
+            if query.status ~= nil and not status_matches(doc.status, query.status) then
+                return false
+            end
+            if query.claimed_at ~= nil and (doc.claimed_at or 0) > query.claimed_at["$lte"] then
+                return false
+            end
+            if query.reissue_started_at ~= nil and (doc.reissue_started_at or 0) > query.reissue_started_at["$lte"] then
+                return false
+            end
+            return true
+        end
+
+        local force_mark_done_fail = false
         local fake_rpc = {
             call_no_timeout = function(_addr, cmd, _col, arg1, arg2)
                 if cmd == "find_and_modify" and arg1.upsert == true then
@@ -258,13 +286,16 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                 end
                 if cmd == "find_and_modify" and arg1.update["$set"] then
                     local d = orders[arg1.query._id]
-                    if d and status_matches(d.status, arg1.query.status) then
+                    if match_query(d, arg1.query) then
                         for k, v in pairs(arg1.update["$set"]) do d[k] = v end
                         return base_error.succ, table.deep_copy(d)
                     end
                     return base_error.succ, nil
                 end
                 if cmd == "update_fields" then
+                    if force_mark_done_fail and arg2 and arg2.status == "done" then
+                        return base_error.timeout, 0
+                    end
                     local d = orders[arg1._id]
                     if d and status_matches(d.status, arg1.status) then
                         for k, v in pairs(arg2) do d[k] = v end
@@ -291,8 +322,9 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             end,
         }
 
-        -- 正常发货 + 重复回调（绝不二次触发 deliver_fn）
+        -- 正常发货 + 故障测试：首次发货尚在进行中（未超 stale_sec）时 GM 并发触发补发必须被拦截，绝不双发
         local grant_count = 0
+        local mid_reissue_ok, mid_reissue_err
         local order1 = {
             order_id = "ord-ok-1",
             player_id = "100001",
@@ -303,11 +335,39 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         }
         local ok1, res1 = Payment.deliver_order(order1, function()
             grant_count = grant_count + 1
+            -- 首次发货刚认领 5 秒尚在执行期间，GM 调用补发必须因未超时被拦截
+            mid_reissue_ok, mid_reissue_err = Payment.reissue_stuck("ord-ok-1", function()
+                grant_count = grant_count + 100
+                return true
+            end, { rpc = fake_rpc, now = 1710000005, stale_sec = 60 })
             return true
         end, { rpc = fake_rpc, now = 1710000000 })
+        assert.is_false(mid_reissue_ok)
+        assert.are.equal("order_not_stale", mid_reissue_err)
         assert.is_true(ok1)
         assert.is_false(res1.duplicate)
+        assert.are.equal(1, grant_count)
         assert.are.equal("done", orders["ord-ok-1"].status)
+
+        -- 故障测试：首次发货成功但末尾 mark_done RPC 失败 -> 返回失败并上报 .alert，绝不静默假装 done
+        local alerts_before_md = #alerts_emitted
+        force_mark_done_fail = true
+        local ok_md, err_md = Payment.deliver_order({
+            order_id = "ord-md-fail",
+            player_id = "100001",
+            channel = "apple",
+            product_id = "gem_60",
+            amount_cents = 600,
+            rewards = { { id = 1002, count = 60 } },
+        }, function()
+            return true
+        end, { rpc = fake_rpc, now = 1710000000 })
+        force_mark_done_fail = false
+        assert.is_false(ok_md)
+        assert.matches("mark_done_failed", err_md)
+        assert.are.equal("claimed", orders["ord-md-fail"].status)
+        assert.is_true(#alerts_emitted > alerts_before_md)
+        orders["ord-md-fail"].status = "done" -- 清理不影响下方 stuck 断言
 
         local ok1_dup, res1_dup = Payment.deliver_order(order1, function()
             grant_count = grant_count + 1
@@ -543,7 +603,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.are.equal(2, cards)
         assert.is_true(redis_sets["names:used"]["TakenInDB"]) -- 缓存已自动预热
 
-        --    c) 占名中途失败（commit_fn 返回失败）-> 不扣改名卡，DB 仍为旧名；清 Redis 缓存后该名可恢复使用
+        --    c) 占名中途失败（commit_fn 返回失败）-> 不扣改名卡，DB 仍为旧名，且自动 SREM 释放占坑可立刻重试成功
         local ok_mid_fail, err_mid_fail = NameRegistry.rename("100001", "DragonOne", {
             precheck_fn = function() return cards >= 1, "no_card" end,
             commit_fn = function() return false, "transient_busy" end,
@@ -553,8 +613,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.are.equal("transient_busy", err_mid_fail)
         assert.are.equal(2, cards)
         assert.are.equal("OldHero", db_players["100001"].name)
-        -- 重启/清 Redis 缓存后自愈，可重新成功改名为 "DragonOne"
-        redis_sets["names:used"] = {}
+        assert.is_nil(redis_sets["names:used"]["DragonOne"]) -- 已自动 SREM 释放，无需等清缓存即可重试成功
         local ok_ok = NameRegistry.rename("100001", "DragonOne", {
             old_name = "OldHero",
             release_old_name = true,

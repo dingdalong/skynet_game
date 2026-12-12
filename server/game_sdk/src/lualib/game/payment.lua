@@ -298,7 +298,23 @@ function Payment.deliver_order(order, deliver_fn, opts)
         return false, reason
     end
 
-    Payment.mark_done(order.order_id, opts)
+    local ok_done, marked = pcall(Payment.mark_done, order.order_id, opts)
+    if not ok_done or marked ~= true then
+        local reason = not ok_done and tostring(marked) or "mark_done_not_matched"
+        local ok_log, log_mod = pcall(require, "log")
+        if ok_log and type(log_mod) == "table" and type(log_mod.failure) == "function" then
+            log_mod.failure(
+                "payment",
+                "mark_done",
+                string.format("order_id=%s player_id=%s err=%s", order.order_id, order.player_id, reason)
+            )
+        end
+        alert.emit("payment", "mark_done_failed", reason, {
+            order_id = order.order_id,
+            player_id = order.player_id,
+        })
+        return false, "mark_done_failed:" .. reason
+    end
     return true, {
         order_id = order.order_id,
         status = "done",
@@ -354,7 +370,8 @@ function Payment.list_stuck(opts)
     return out
 end
 
----GM 人工核实滞留订单后触发补发：先通过原子 `find_and_modify` 将 `claimed → reissuing` 抢占补发权（杜绝多 GM 并发双补），
+---GM 人工核实滞留订单后触发补发：仅允许对已超过 `stale_sec`（默认 60s）未完成的滞留订单执行（与在途首次发货互斥），
+---先通过原子 `find_and_modify` 将 `claimed → reissuing` 抢占补发权（杜绝多 GM 并发双补），
 ---再执行幂等 `deliver_fn` 并在成功后翻为 `done` + 留痕；若 `deliver_fn` 失败则自动回退 `claimed` 供修复后重试。
 ---@param order_id string
 ---@param deliver_fn fun(doc: table): boolean, any?
@@ -369,15 +386,29 @@ function Payment.reissue_stuck(order_id, deliver_fn, opts)
     local rpc = (opts and opts.rpc) or require("network.rpc")
     local now = (opts and opts.now) or os.time()
     local actor = (opts and opts.actor) or "gm"
+    local stale_sec = (opts and opts.stale_sec ~= nil) and opts.stale_sec or DEFAULT_STALE_SEC
+    assert(type(stale_sec) == "number" and math.type(stale_sec) == "integer" and stale_sec >= 0, "stale_sec 必须是非负整数")
+    local cutoff = now - stale_sec
 
-    local allowed_status = (opts and opts.allow_reissuing == true)
-        and { ["$in"] = { "claimed", "reissuing" } }
-        or "claimed"
-    local c_code, doc = rpc.call_no_timeout(db_addr, "find_and_modify", collection, {
+    local query
+    if opts and opts.allow_reissuing == true then
         query = {
             _id = order_id,
-            status = allowed_status,
-        },
+            ["$or"] = {
+                { status = "claimed",   claimed_at = { ["$lte"] = cutoff } },
+                { status = "reissuing", reissue_started_at = { ["$lte"] = cutoff } },
+            },
+        }
+    else
+        query = {
+            _id = order_id,
+            status = "claimed",
+            claimed_at = { ["$lte"] = cutoff },
+        }
+    end
+
+    local c_code, doc = rpc.call_no_timeout(db_addr, "find_and_modify", collection, {
+        query = query,
         update = {
             ["$set"] = {
                 status = "reissuing",
@@ -397,6 +428,17 @@ function Payment.reissue_stuck(order_id, deliver_fn, opts)
         end
         if type(existing) ~= "table" then
             return false, "order_not_found"
+        end
+        if existing.status == "claimed" and (existing.claimed_at or 0) > cutoff then
+            return false, "order_not_stale"
+        end
+        if
+            existing.status == "reissuing"
+            and opts
+            and opts.allow_reissuing == true
+            and (existing.reissue_started_at or 0) > cutoff
+        then
+            return false, "order_not_stale"
         end
         return false, "order_not_claimed:" .. tostring(existing.status)
     end

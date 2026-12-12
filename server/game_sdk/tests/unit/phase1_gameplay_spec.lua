@@ -389,6 +389,19 @@ return {
         assert.are.same({ "drop", "item" }, reloaded)
         local rolled = Drop.roll(datatable.get("drop")[1])
         assert.are.same({ { id = 1003, count = 2 } }, rolled)
+
+        -- 故障测试：只重载道具表并删掉 drop 仍在引用的道具 1003（即使跨 VM 清空本地依赖图，仍经 datacenter 联动校验下游 drop 并整批拒绝）
+        write_text(dir .. "/item.lua", [[
+return {
+    [1001] = { id = 1001, name = "Gold" },
+    [1002] = { id = 1002, name = "Gem" },
+}
+]])
+        datatable._state.deps_by_table = {}
+        local ok_del, err_del = datatable.reload(dir, { "item" }, { validators = validators })
+        assert.is_nil(ok_del)
+        assert.matches("1003", err_del)
+        assert.is_not_nil(datatable.get("item")[1003])
     end)
 
     it("game.condition：原生挂接 Player.events、add/load 强制 evaluate 达成已有状态并支持热修方法名回调", function()
@@ -441,6 +454,19 @@ return {
         bus:emit("monster_kill", { boss = true, delta = 2 })
         assert.is_true(tracker:is_completed("q_kill"))
         assert.are.equal(3, tracker:get("q_kill").progress)
+
+        -- 3. 跨天计数故障防护：7 日登录监听 new_day，无论是 { prev_day, cur_day, delta=1 } 还是裸数字日序号，每次跨天只加 1（绝不加 ~20000 刷满）
+        tracker:add("q_login_7d", {
+            type = "counter",
+            event = "new_day",
+            target = 7,
+        })
+        bus:emit("new_day", { prev_day = 20000, cur_day = 20001, delta = 1 })
+        assert.are.equal(1, tracker:get("q_login_7d").progress)
+        assert.is_false(tracker:is_completed("q_login_7d"))
+        bus:emit("new_day", 20001, 20002)
+        assert.are.equal(2, tracker:get("q_login_7d").progress)
+        assert.is_false(tracker:is_completed("q_login_7d"))
 
         -- dump / load 往返与 destroy 清理
         local dumped = tracker:dump()
@@ -587,7 +613,19 @@ return {
         assert.are.equal("bag_full", err_rej)
         assert.are.equal(100, balances[1])
 
-        -- overflow_mode = "mail"：直接入包 5 个，溢出 3 个挂入玩家待发邮件队列 + 写审计日志 + 发事件
+        -- 非法溢出邮件参数（如空标题）在 Phase 2 Validate 提前拦截，零扣费、零入队
+        local ok_bad_mail, err_bad_mail = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 10 } },
+            grants = { { id = 2, count = 8 } },
+            reason = "bad_mail_title",
+            mail_title = "",
+        }, { adapter = adapter, audit_mod = fake_audit })
+        assert.is_false(ok_bad_mail)
+        assert.are.equal("invalid_overflow_mail", err_bad_mail)
+        assert.are.equal(100, balances[1])
+        assert.are.equal(0, #queued_mails)
+
+        -- overflow_mode = "mail"：直接入包 5 个，溢出 3 个挂入玩家发件箱 + 写审计日志 + 发事件
         local ok_ov, res_ov = Economy.exchange(fake_player, {
             costs = { { id = 1, count = 20 } },
             grants = { { id = 2, count = 8 } },

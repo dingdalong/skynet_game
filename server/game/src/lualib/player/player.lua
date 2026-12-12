@@ -9,6 +9,8 @@ local game_error = require("game.error")
 local clock = require("game.clock")
 local calendar = require("game.calendar")
 local inbox = require("game.inbox")
+local mail = require("game.mail")
+local alert = require("game.alert")
 local audit = require("game.audit")
 local bson_util = require("game.bson_util")
 local Migrations = require("player.migrations")
@@ -28,7 +30,8 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field mod_revs table<string, integer>
 ---@field mod_copies table<string, table>?
 ---@field done_ids string[]
----@field pending_mails table[]
+---@field outbox_rev integer?
+---@field outbox_to_dispatch game.MailSpec[]
 ---@field dump_failed boolean
 ---@field dump_error string?
 
@@ -97,7 +100,9 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field resave_after_flight boolean
 ---@field save_waiters thread[]
 ---@field claimed_inbox_ids string[]
----@field pending_mails table[]
+---@field outbox game.MailSpec[] 持久化玩家发件箱（随玩家档同一次 `$set` 落盘，落盘后幂等投递 `.mail`）
+---@field outbox_dirty_rev integer
+---@field outbox_saved_rev integer
 ---@field need_immediate_save boolean
 ---@field mail_addr string
 ---@field last_saved_snapshots table<string, table>
@@ -224,7 +229,9 @@ function Player:ctor(opts)
     self.save_waiters = {}
 
     self.claimed_inbox_ids = {}
-    self.pending_mails = {}
+    self.outbox = {}
+    self.outbox_dirty_rev = 0
+    self.outbox_saved_rev = 0
     self.need_immediate_save = false
     self.last_saved_snapshots = {}
 
@@ -278,7 +285,7 @@ function Player:has_dirty()
             return true
         end
     end
-    return #self.claimed_inbox_ids > 0 or #self.pending_mails > 0
+    return self.outbox_dirty_rev > self.outbox_saved_rev or #self.claimed_inbox_ids > 0 or #self.outbox > 0
 end
 
 ---@return string[]
@@ -296,20 +303,39 @@ function Player:dirty_module_names()
     if #self.claimed_inbox_ids > 0 then
         names[#names + 1] = "_inbox"
     end
-    if #self.pending_mails > 0 then
-        names[#names + 1] = "_mails"
+    if self.outbox_dirty_rev > self.outbox_saved_rev or #self.outbox > 0 then
+        names[#names + 1] = "_outbox"
     end
     return names
 end
 
----将背包溢出待发邮件挂入内存队列并请求本轮结束后立刻异步落盘；
----真正发送个人邮件严格发生在 `commit_save_snapshot` 确认 `players` 存档写入成功之后，防止崩溃前提前发邮件刷物。
----@param mail_spec table
-function Player:queue_overflow_mail(mail_spec)
-    assert(type(mail_spec) == "table", "mail_spec 必须是 table")
-    assert(type(mail_spec.biz_key) == "string" and mail_spec.biz_key ~= "", "溢出邮件必须携带幂等 biz_key")
-    self.pending_mails[#self.pending_mails + 1] = table.deep_copy(mail_spec)
+---通用玩家发件箱入队（服务背包溢出及一切需要与玩家存档绑定的发信场景）：
+---1. 入队前强校验标题/正文/附件/BSON 合法性，非法参数立刻拒绝绝不污染存档；
+---2. 随本次玩家档原子写入 `players.outbox` 并立刻触发存盘，避免扣费未落盘先发信刷物；
+---3. 存档成功后幂等投递 `.mail`（按 `biz_key` 去重）并从内存移除、标脏待下次存盘清理 `players.outbox`；
+---4. 若存档后发信前进程崩溃，下次玩家登录加载时发现 `players.outbox` 非空会自动幂等补发。
+---@param mail_spec game.MailSpec
+---@return game.MailSpec normalized
+function Player:queue_outbox_mail(mail_spec)
+    local normalized, err = mail.validate_spec(mail_spec, { require_biz_key = true })
+    assert(normalized ~= nil, "player outbox mail 无效: " .. tostring(err))
+    for i = 1, #self.outbox do
+        if self.outbox[i].biz_key == normalized.biz_key then
+            self.need_immediate_save = true
+            return self.outbox[i]
+        end
+    end
+    self.outbox[#self.outbox + 1] = normalized
+    self.outbox_dirty_rev = self.outbox_dirty_rev + 1
     self.need_immediate_save = true
+    return normalized
+end
+
+---背包溢出邮件快捷入口（统一复用持久化玩家发件箱 `queue_outbox_mail`）。
+---@param mail_spec game.MailSpec
+---@return game.MailSpec
+function Player:queue_overflow_mail(mail_spec)
+    return self:queue_outbox_mail(mail_spec)
 end
 
 ---首次创角：按模块顺序执行 `on_create`，生成初始文档并写入 MongoDB（fail-closed）。
@@ -397,6 +423,7 @@ function Player:create_initial_doc()
         last_week_index = self.last_week_index,
         flags = table.deep_copy(self.flags),
         applied_migrations = table.deep_copy(self.applied_migrations),
+        outbox = {},
         modules = modules_doc,
     }
 
@@ -411,6 +438,7 @@ function Player:create_initial_doc()
     end
 
     self.meta_saved_rev = self.meta_dirty_rev
+    self.outbox_saved_rev = self.outbox_dirty_rev
     for i = 1, #self.registry.order do
         local name = self.registry.order[i].name
         self.module_saved_rev[name] = self.module_dirty_rev[name]
@@ -436,6 +464,39 @@ function Player:load(doc)
     self.last_week_index = doc.last_week_index or calendar.week_index(self.created_at, self.config.calendar)
     self.flags = type(doc.flags) == "table" and table.deep_copy(doc.flags) or {}
     self.applied_migrations = type(doc.applied_migrations) == "table" and table.deep_copy(doc.applied_migrations) or {}
+    self.outbox = {}
+    self.outbox_dirty_rev = 0
+    self.outbox_saved_rev = 0
+    if type(doc.outbox) == "table" then
+        local seen_keys = {}
+        local skipped_invalid = false
+        for i = 1, #doc.outbox do
+            local normalized, mail_err = mail.validate_spec(doc.outbox[i], { require_biz_key = true })
+            if normalized ~= nil then
+                if not seen_keys[normalized.biz_key] then
+                    seen_keys[normalized.biz_key] = true
+                    self.outbox[#self.outbox + 1] = normalized
+                end
+            else
+                skipped_invalid = true
+                local msg = string.format(
+                    "跳过非法历史 outbox 条目 player_id=%s index=%d err=%s",
+                    self.player_id,
+                    i,
+                    tostring(mail_err)
+                )
+                log.failure("player", "outbox_load", msg)
+                alert.emit("player", "outbox_load_invalid", msg, { player_id = self.player_id })
+            end
+        end
+        if skipped_invalid then
+            self.outbox_dirty_rev = self.outbox_dirty_rev + 1
+        end
+        if #self.outbox > 0 then
+            -- 存在上次崩溃未完成发信的残留 outbox：登录后立刻触发一次异步存盘并按 biz_key 幂等补发。
+            self.need_immediate_save = true
+        end
+    end
 
     local modules_doc = type(doc.modules) == "table" and doc.modules or {}
     for i = 1, #self.registry.order do
@@ -477,7 +538,8 @@ function Player:_build_save_snapshot()
         mod_revs = {},
         mod_copies = self:_save_check_enabled() and {} or nil,
         done_ids = {},
-        pending_mails = {},
+        outbox_rev = nil,
+        outbox_to_dispatch = {},
         dump_failed = false,
         dump_error = nil,
     }
@@ -536,11 +598,16 @@ function Player:_build_save_snapshot()
         end
     end
 
+    if self.outbox_dirty_rev > self.outbox_saved_rev then
+        snapshot.fields.outbox = table.deep_copy(self.outbox)
+        snapshot.outbox_rev = self.outbox_dirty_rev
+    end
+
     for i = 1, #self.claimed_inbox_ids do
         snapshot.done_ids[i] = self.claimed_inbox_ids[i]
     end
-    for i = 1, #self.pending_mails do
-        snapshot.pending_mails[i] = table.deep_copy(self.pending_mails[i])
+    for i = 1, #self.outbox do
+        snapshot.outbox_to_dispatch[i] = table.deep_copy(self.outbox[i])
     end
 
     return snapshot
@@ -602,6 +669,9 @@ function Player:commit_save_snapshot(snapshot)
     if snapshot.meta_rev ~= nil and snapshot.meta_rev > self.meta_saved_rev then
         self.meta_saved_rev = snapshot.meta_rev
     end
+    if snapshot.outbox_rev ~= nil and snapshot.outbox_rev > self.outbox_saved_rev then
+        self.outbox_saved_rev = snapshot.outbox_rev
+    end
     for name, rev in pairs(snapshot.mod_revs) do
         if rev > (self.module_saved_rev[name] or 0) then
             self.module_saved_rev[name] = rev
@@ -639,52 +709,53 @@ function Player:commit_save_snapshot(snapshot)
         end
     end
 
-    -- 玩家档成功落盘后，再投递背包溢出普通个人邮件（按 biz_key 幂等，落盘前崩溃绝不提前发邮件；投递失败告警+留审计可补发）。
-    local mail_dispatch_err = nil
-    if type(snapshot.pending_mails) == "table" and #snapshot.pending_mails > 0 then
+    -- 玩家档（含 players.outbox）成功落盘后，再幂等投递发件箱中的普通个人邮件（按 biz_key 去重）；
+    -- 落盘前崩溃绝不提前发信刷物；落盘后发信前崩溃则保留在 players.outbox，下次登录自动补发；
+    -- 单封邮件投递异常仅告警并保留在 outbox 重试，绝不卡死玩家后续存档与卸载。
+    local dispatched_any = false
+    if type(snapshot.outbox_to_dispatch) == "table" and #snapshot.outbox_to_dispatch > 0 then
         local sent_keys = {}
-        for i = 1, #snapshot.pending_mails do
-            local m = snapshot.pending_mails[i]
+        for i = 1, #snapshot.outbox_to_dispatch do
+            local m = snapshot.outbox_to_dispatch[i]
             local m_code, m_doc = network_rpc.call_no_timeout(self.mail_addr, "send", self.player_id, m)
             if m_code == base_error.succ then
                 sent_keys[m.biz_key] = true
-                audit.emit("overflow_mail_dispatched", {
+                dispatched_any = true
+                audit.emit("outbox_mail_dispatched", {
                     player_id = self.player_id,
                     biz_key = m.biz_key,
                     mail_id = type(m_doc) == "table" and m_doc._id or nil,
-                    source = m.source or "overflow",
+                    source = m.source or "system",
                 })
             else
-                mail_dispatch_err = string.format(
-                    "overflow mail send failed player_id=%s biz_key=%s code=%s",
+                local err_msg = string.format(
+                    "outbox mail send failed player_id=%s biz_key=%s code=%s",
                     self.player_id,
                     tostring(m.biz_key),
                     tostring(m_code)
                 )
-                log.failure("player", "overflow_mail", mail_dispatch_err)
+                log.failure("player", "outbox_mail", err_msg)
+                alert.emit("player", "outbox_mail_failed", err_msg, {
+                    player_id = self.player_id,
+                    biz_key = m.biz_key,
+                })
             end
         end
         if next(sent_keys) ~= nil then
             local remaining = {}
-            for i = 1, #self.pending_mails do
-                local item = self.pending_mails[i]
+            for i = 1, #self.outbox do
+                local item = self.outbox[i]
                 if not sent_keys[item.biz_key] then
                     remaining[#remaining + 1] = item
                 end
             end
-            self.pending_mails = remaining
+            self.outbox = remaining
+            self.outbox_dirty_rev = self.outbox_dirty_rev + 1
         end
-    end
-
-    if mail_dispatch_err ~= nil then
-        if self.agent and self.agent._record_save then
-            self.agent:_record_save(false)
-        end
-        return false, mail_dispatch_err
     end
 
     if
-        (wrote_fields or #snapshot.done_ids > 0 or (type(snapshot.pending_mails) == "table" and #snapshot.pending_mails > 0))
+        (wrote_fields or #snapshot.done_ids > 0 or dispatched_any)
         and self.agent
         and self.agent._record_save
     then
@@ -780,7 +851,7 @@ function Player:check_rollover()
         self:mark_meta_dirty()
         rolled_day = true
         self:call_hook("on_new_day", prev_day, cur_day)
-        self.events:emit("new_day", prev_day, cur_day)
+        self.events:emit("new_day", { prev_day = prev_day, cur_day = cur_day, delta = 1 })
         if not self.logged_out and (self.state == "online" or self.state == "grace") then
             self:send_push("NewDayPush", {
                 server_time = clock.now_ms(),
@@ -795,7 +866,7 @@ function Player:check_rollover()
         self:mark_meta_dirty()
         rolled_week = true
         self:call_hook("on_new_week", prev_week, cur_week)
-        self.events:emit("new_week", prev_week, cur_week)
+        self.events:emit("new_week", { prev_week = prev_week, cur_week = cur_week, delta = 1 })
     end
 
     return rolled_day, rolled_week

@@ -37,12 +37,87 @@ local Mail = {}
 ---@param val any
 ---@param label string
 ---@param allow_empty boolean?
-local function assert_safe_string(val, label, allow_empty)
-    assert(type(val) == "string", label .. " 必须是字符串")
-    if not allow_empty then
-        assert(val ~= "", label .. " 不能为空")
+---@return boolean ok
+---@return string? err
+local function check_safe_string(val, label, allow_empty)
+    if type(val) ~= "string" then
+        return false, label .. " 必须是字符串"
     end
-    assert(not val:find("%z") and utf8.len(val) ~= nil, label .. " 不能包含 NUL 或非法 UTF-8")
+    if not allow_empty and val == "" then
+        return false, label .. " 不能为空"
+    end
+    if val:find("%z") or utf8.len(val) == nil then
+        return false, label .. " 不能包含 NUL 或非法 UTF-8"
+    end
+    return true, nil
+end
+
+---@param val any
+---@param label string
+---@param allow_empty boolean?
+local function assert_safe_string(val, label, allow_empty)
+    local ok, err = check_safe_string(val, label, allow_empty)
+    assert(ok, err)
+end
+
+---校验并归一化一封个人邮件投递参数（供 `Mail.send`、`Economy` 与 `Player:queue_outbox_mail` 共用，前置拦截非法参数）。
+---@param spec any
+---@param opts { require_biz_key: boolean? }?
+---@return game.MailSpec? normalized
+---@return string? err
+function Mail.validate_spec(spec, opts)
+    if type(spec) ~= "table" then
+        return nil, "mail spec 必须是 table"
+    end
+    local ok_t, err_t = check_safe_string(spec.title, "mail title", false)
+    if not ok_t then
+        return nil, err_t
+    end
+    local ok_c, err_c = check_safe_string(spec.content, "mail content", true)
+    if not ok_c then
+        return nil, err_c
+    end
+    if opts and opts.require_biz_key == true then
+        local ok_b, err_b = check_safe_string(spec.biz_key, "mail biz_key", false)
+        if not ok_b then
+            return nil, err_b
+        end
+    elseif spec.biz_key ~= nil then
+        local ok_b, err_b = check_safe_string(spec.biz_key, "mail biz_key", false)
+        if not ok_b then
+            return nil, err_b
+        end
+    end
+    local source = spec.source == nil and "system" or spec.source
+    local ok_s, err_s = check_safe_string(source, "mail source", false)
+    if not ok_s then
+        return nil, err_s
+    end
+    local attachments, norm_err = ItemUtil.normalize(spec.attachments)
+    if attachments == nil then
+        return nil, "mail attachments 无效: " .. tostring(norm_err)
+    end
+    local ttl_sec = spec.ttl_sec
+    if ttl_sec ~= nil then
+        if type(ttl_sec) ~= "number" or math.type(ttl_sec) ~= "integer" or ttl_sec < 1 then
+            return nil, "ttl_sec 必须是正整数"
+        end
+    end
+
+    ---@type game.MailSpec
+    local normalized = {
+        biz_key = spec.biz_key,
+        title = spec.title,
+        content = spec.content,
+        attachments = attachments,
+        source = source,
+        ttl_sec = ttl_sec,
+    }
+    local ok_bson, bson_err = pcall(bson_util.assert_bson_safe, normalized, "mail")
+    if not ok_bson then
+        return nil, tostring(bson_err)
+    end
+    return normalized, nil
 end
 
 ---@param opts game.MailOptions?
@@ -67,20 +142,12 @@ end
 ---@return boolean created
 function Mail.send(player_id, spec, opts)
     assert_safe_string(player_id, "player_id")
-    assert(type(spec) == "table", "mail spec 必须是 table")
-    assert_safe_string(spec.title, "mail title")
-    assert_safe_string(spec.content, "mail content", true)
-    if spec.biz_key ~= nil then
-        assert_safe_string(spec.biz_key, "mail biz_key")
-    end
-    local source = spec.source or "system"
-    assert_safe_string(source, "mail source")
+    local normalized, spec_err = Mail.validate_spec(spec)
+    assert(normalized ~= nil, tostring(spec_err))
 
-    local attachments, norm_err = ItemUtil.normalize(spec.attachments)
-    assert(attachments ~= nil, "mail attachments 无效: " .. tostring(norm_err))
-
-    local ttl_sec = spec.ttl_sec or DEFAULT_TTL_SEC
-    assert(type(ttl_sec) == "number" and math.type(ttl_sec) == "integer" and ttl_sec >= 1, "ttl_sec 必须是正整数")
+    local source = assert(normalized.source)
+    local attachments = assert(normalized.attachments)
+    local ttl_sec = normalized.ttl_sec or DEFAULT_TTL_SEC
 
     local now = (opts and opts.now) or os.time()
     assert(type(now) == "number" and math.type(now) == "integer", "now 必须是整数时间戳")
@@ -102,9 +169,9 @@ function Mail.send(player_id, spec, opts)
     local doc_to_insert = {
         _id = mail_id,
         player_id = player_id,
-        biz_key = spec.biz_key,
-        title = spec.title,
-        content = spec.content,
+        biz_key = normalized.biz_key,
+        title = normalized.title,
+        content = normalized.content,
         attachments = attachments,
         source = source,
         read = false,
@@ -112,18 +179,12 @@ function Mail.send(player_id, spec, opts)
         created_at = now,
         expire_at = bson_mod.date(expire_ts),
     }
-    bson_util.assert_bson_safe({
-        title = doc_to_insert.title,
-        content = doc_to_insert.content,
-        attachments = doc_to_insert.attachments,
-        source = doc_to_insert.source,
-    }, "mail")
 
     local doc
     local created = false
-    if spec.biz_key ~= nil then
+    if normalized.biz_key ~= nil then
         local req = {
-            query = { biz_key = spec.biz_key },
+            query = { biz_key = normalized.biz_key },
             update = { ["$setOnInsert"] = doc_to_insert },
             fields = { expire_at = 0 },
             upsert = true,
@@ -133,7 +194,7 @@ function Mail.send(player_id, spec, opts)
         if code == base_error.call_fail then
             -- 多协程同 biz_key 并发撞唯一索引时回读既有文档。
             local r_code, existing =
-                rpc.call(db_addr, "find_one", collection, { biz_key = spec.biz_key }, { expire_at = 0 })
+                rpc.call(db_addr, "find_one", collection, { biz_key = normalized.biz_key }, { expire_at = 0 })
             if r_code == base_error.succ and type(existing) == "table" then
                 code, res_doc, last_err = base_error.succ, existing, { updatedExisting = true }
             end
@@ -143,7 +204,7 @@ function Mail.send(player_id, spec, opts)
             error(
                 string.format(
                     "mail biz_key 归属冲突 biz_key=%s existing=%s target=%s",
-                    spec.biz_key,
+                    normalized.biz_key,
                     tostring(res_doc.player_id),
                     player_id
                 )
@@ -164,7 +225,7 @@ function Mail.send(player_id, spec, opts)
         audit.emit("mail_sent", {
             player_id = player_id,
             mail_id = doc._id,
-            biz_key = spec.biz_key,
+            biz_key = normalized.biz_key,
             source = source,
             attachments = attachments,
         })

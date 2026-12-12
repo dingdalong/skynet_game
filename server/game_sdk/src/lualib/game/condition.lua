@@ -77,7 +77,14 @@ local function default_extract(payload, cfg, mode)
             raw = payload.value ~= nil and payload.value or 1
         end
     elseif type(payload) == "number" then
-        raw = payload
+        if mode == "counter" then
+            -- 裸数字事件（如跨天日序号、ID 等）在计数模式下只代表触发 1 次；多增量必须通过表字段 delta/count 或 extract_delta 显式提供。
+            raw = 1
+        elseif mode == "threshold" then
+            raw = payload
+        else
+            raw = payload > 0 and 1 or 0
+        end
     elseif type(payload) == "boolean" then
         raw = payload and 1 or 0
     else

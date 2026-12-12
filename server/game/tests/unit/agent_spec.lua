@@ -2251,8 +2251,9 @@ describe("agent service", function()
         env.fail_save_pids["100201"] = nil
     end)
 
-    it("背包溢出扣费在玩家档落盘前失败绝不提前发邮件，落盘成功后才发普通个人邮件并留审计；once_event 仅触发一次", function()
+    it("持久化玩家发件箱（players.outbox）：落盘前崩溃零刷物、落盘后发信前崩溃重登自动补发、单封失败不卡存档与跨天计数", function()
         local Economy = require("game.economy")
+        local Condition = require("game.condition")
         local Events = require("player.events")
         local once_hits = 0
 
@@ -2279,6 +2280,27 @@ describe("agent service", function()
         end
         p.modules.demo:once_event(Events.ECONOMY_CHANGED, "on_once_hit")
 
+        -- 故障测试 A：非法发件箱邮件（空标题）入队时直接拒绝，绝不污染玩家存档
+        assert.has_error(function()
+            p:queue_outbox_mail({
+                biz_key = "bad:1",
+                title = "",
+                content = "bad",
+                attachments = { { id = 2, count = 1 } },
+            })
+        end)
+        assert.are.equal(0, #p.outbox)
+
+        -- 故障测试 B：真实 Player:check_rollover() 跨天触发 7 日登录 counter 条件，仅 +1 绝不刷满
+        local tracker = Condition.new({ player = p, target = p.modules.demo })
+        tracker:add("login_7d", { type = "counter", event = Events.NEW_DAY, target = 7 })
+        clock.set_offset(86400, "dev")
+        local rolled_day = p:check_rollover()
+        assert.is_true(rolled_day)
+        assert.are.equal(1, tracker:get("login_7d").progress)
+        assert.is_false(tracker:is_completed("login_7d"))
+        tracker:destroy()
+
         local bal = { [1] = 100, [2] = 0 }
         local adapter = {
             get_balance = function(id) return bal[id] or 0 end,
@@ -2303,6 +2325,7 @@ describe("agent service", function()
         assert.are.equal("overflow:100301:box-1", res_ex.overflow_mail_biz_key)
         assert.is_true(p.need_immediate_save)
         assert.are.equal(0, #env.mail_sends) -- 未落盘前绝不发邮件
+        assert.are.equal(1, #p.outbox)
 
         -- once_event 仅在首次事件触发，再次触发不再响应
         p:emit(Events.ECONOMY_CHANGED, {})
@@ -2313,29 +2336,50 @@ describe("agent service", function()
         local ok_save1 = p:flush_save()
         assert.is_false(ok_save1)
         assert.are.equal(0, #env.mail_sends)
-        assert.are.equal(1, #p.pending_mails)
+        assert.are.equal(1, #p.outbox)
 
-        -- 故障 2：players 落盘成功，但 .mail:send 失败 -> 玩家档已落盘、待发队列保留等待幂等重试
+        -- 故障 2：players 落盘成功（含 players.outbox），但 .mail:send 失败（模拟落盘后发信前崩溃/邮件服务抖动）
+        -- -> 玩家档落盘成功不阻塞卸载，players.outbox 已安全持久化在 MongoDB
         env.fail_save_pids["100301"] = nil
         env.fail_mail_sends["overflow:100301:box-1"] = true
         local ok_save2 = p:flush_save()
-        assert.is_false(ok_save2)
+        assert.is_true(ok_save2)
         assert.are.equal(0, #env.mail_sends)
-        assert.are.equal(1, #p.pending_mails)
+        assert.are.equal(1, #p.outbox)
+        assert.are.equal(1, #env.db_players["100301"].outbox)
+        assert.are.equal("overflow:100301:box-1", env.db_players["100301"].outbox[1].biz_key)
 
-        -- 故障恢复后再次存盘：成功投递普通个人邮件、清空队列并写 overflow_mail_dispatched 审计
+        -- 故障 3：模拟进程崩溃重启后玩家重新登录加载存档 -> 自动从 players.outbox 恢复并触发补发，下一次存盘清掉 players.outbox
+        env.service:_unregister_player(p)
+        p:destroy()
         env.fail_mail_sends["overflow:100301:box-1"] = nil
-        local ok_save3 = p:flush_save()
-        assert.is_true(ok_save3)
+
+        assert.is_true(env.service:login({}, {
+            player_id = "100301",
+            account = "ov_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-2",
+            session_id = 2,
+            seq = 1,
+        }).ok)
+        local p2 = assert(env.service.players["100301"])
+        assert.are.equal(1, #p2.outbox)
+        -- 冲刷登录触发的异步存盘与发信补发任务
+        env.flush_forks()
         assert.are.equal(1, #env.mail_sends)
         assert.are.equal("100301", env.mail_sends[1].player_id)
         assert.are.equal("overflow:100301:box-1", env.mail_sends[1].spec.biz_key)
         assert.are.same({ { id = 2, count = 3 } }, env.mail_sends[1].spec.attachments)
-        assert.are.equal(0, #p.pending_mails)
+        assert.are.equal(0, #p2.outbox)
+
+        -- 下一次存盘将已发出的条目从 players.outbox 清理干净
+        assert.is_true(p2:flush_save())
+        assert.are.equal(0, #env.db_players["100301"].outbox)
 
         local found_dispatch_audit = false
         for _, a in ipairs(env.audits) do
-            if a.event == "overflow_mail_dispatched" and a.fields.biz_key == "overflow:100301:box-1" then
+            if a.event == "outbox_mail_dispatched" and a.fields.biz_key == "overflow:100301:box-1" then
                 found_dispatch_audit = true
             end
         end

@@ -1,5 +1,6 @@
 local DATACENTER_GROUP = "game"
 local DATACENTER_KEY = "datatable_channel"
+local DATACENTER_DEPS_KEY = "datatable_deps"
 local MAX_PACK_DEPTH = 31
 local MAX_GET_RETRIES = 8
 
@@ -27,6 +28,7 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@field pub_channel table?
 ---@field deps game.DataTableDeps?
 ---@field table_names table<string, boolean>
+---@field deps_by_table table<string, table<string, boolean>> 记录每张表在 datacheck 中调用 get_table 依赖过的上游表名
 ---@field reload_queue (fun(fn: function, ...): ...)?
 local state = (type(existing) == "table" and type(existing._state) == "table") and existing._state
     or {
@@ -38,10 +40,14 @@ local state = (type(existing) == "table" and type(existing._state) == "table") a
         pub_channel = nil,
         deps = nil,
         table_names = {},
+        deps_by_table = {},
         reload_queue = nil,
     }
 if type(state.versions) ~= "table" then
     state.versions = {}
+end
+if type(state.deps_by_table) ~= "table" then
+    state.deps_by_table = {}
 end
 
 ---@class game.DataTable
@@ -263,11 +269,13 @@ end
 
 ---两段式加载与校验（起服 `load_dir` 与局部热更 `reload` 共用同一套逻辑，零热更特判）：
 ---Pass 1 先把本批目标原始表全部读入 `raw_staged`；
----Pass 2 统一执行 `datacheck(data, get_table)`（其中 `get_table(other)` 优先取本批已校验/暂存表，否则读已上线 `DataTable.get(other)`）与 `validate_pack_value`。
+---Pass 2 统一执行 `datacheck(data, get_table)`（其中 `get_table(other)` 优先取本批已校验/暂存表，否则读已上线 `DataTable.get(other)`），
+---并自动记录每张表的跨表依赖边，供后续局部热更自动联动复检下游依赖表。
 ---@param clean_dir string
 ---@param target_names string[]
 ---@param opts game.DataTableOptions?
----@return table<string, table>
+---@return table<string, table> validated_staged
+---@return table<string, table<string, boolean>> recorded_deps
 local function stage_and_validate(clean_dir, target_names, opts)
     ---@type table<string, table>
     local raw_staged = {}
@@ -280,6 +288,8 @@ local function stage_and_validate(clean_dir, target_names, opts)
     local validated_staged = {}
     ---@type table<string, boolean>
     local validating = {}
+    ---@type table<string, table<string, boolean>>
+    local recorded_deps = {}
 
     local validate_one
     ---@param other string
@@ -306,10 +316,18 @@ local function stage_and_validate(clean_dir, target_names, opts)
             return validated_staged[name]
         end
         validating[name] = true
+        local deps_set = {}
+        recorded_deps[name] = deps_set
         local data = raw_staged[name]
         local validator = resolve_validator(name, opts)
         if validator then
-            local ok_v, transformed, val_err = pcall(validator, data, get_table)
+            local function get_table_for(other)
+                if type(other) == "string" and other ~= "" and other ~= name then
+                    deps_set[other] = true
+                end
+                return get_table(other)
+            end
+            local ok_v, transformed, val_err = pcall(validator, data, get_table_for)
             if not ok_v then
                 validating[name] = nil
                 fail(string.format("校验配表失败 name=%s: %s", name, tostring(transformed)))
@@ -340,7 +358,100 @@ local function stage_and_validate(clean_dir, target_names, opts)
         validate_one(target_names[index])
     end
 
-    return validated_staged
+    return validated_staged, recorded_deps
+end
+
+---从本 VM 与 datacenter 汇总最新跨表依赖图（解决 main 起服加载、.login 执行局部热更跨 VM 场景）。
+---@param datacenter table?
+---@return table<string, table<string, boolean>>
+local function load_deps_graph(datacenter)
+    ---@type table<string, table<string, boolean>>
+    local graph = {}
+    if type(datacenter) == "table" and type(datacenter.get) == "function" then
+        local ok_dc, remote = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_DEPS_KEY)
+        if ok_dc and type(remote) == "table" then
+            for tbl, deps in pairs(remote) do
+                if type(tbl) == "string" and type(deps) == "table" then
+                    graph[tbl] = {}
+                    for dep, flag in pairs(deps) do
+                        if flag then
+                            graph[tbl][dep] = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for tbl, deps in pairs(state.deps_by_table) do
+        graph[tbl] = {}
+        for dep, flag in pairs(deps) do
+            if flag then
+                graph[tbl][dep] = true
+            end
+        end
+    end
+    return graph
+end
+
+---@param datacenter table?
+local function publish_deps_graph(datacenter)
+    if type(datacenter) == "table" and type(datacenter.set) == "function" then
+        pcall(datacenter.set, DATACENTER_GROUP, DATACENTER_DEPS_KEY, state.deps_by_table)
+    end
+end
+
+---给定本次待局部重载的表名集合，按反向依赖图（BFS）补齐所有间接/直接依赖它们的下游配表名。
+---@param clean_dir string
+---@param target_names string[]
+---@param deps_graph table<string, table<string, boolean>>
+---@param lfs_mod table
+---@return string[]
+local function expand_with_dependents(clean_dir, target_names, deps_graph, lfs_mod)
+    ---@type table<string, string[]>
+    local reverse_deps = {}
+    for dependent, upstream_set in pairs(deps_graph) do
+        for upstream in pairs(upstream_set) do
+            local list = reverse_deps[upstream]
+            if not list then
+                list = {}
+                reverse_deps[upstream] = list
+            end
+            list[#list + 1] = dependent
+        end
+    end
+
+    local expanded = {}
+    local seen = {}
+    local queue = {}
+    for i = 1, #target_names do
+        local name = target_names[i]
+        seen[name] = true
+        expanded[#expanded + 1] = name
+        queue[#queue + 1] = name
+    end
+
+    local head = 1
+    while head <= #queue do
+        local cur = queue[head]
+        head = head + 1
+        local dependents = reverse_deps[cur]
+        if dependents then
+            for i = 1, #dependents do
+                local dep = dependents[i]
+                if not seen[dep] then
+                    local dep_path = clean_dir .. "/" .. dep .. ".lua"
+                    if lfs_mod.attributes(dep_path, "mode") == "file" then
+                        seen[dep] = true
+                        expanded[#expanded + 1] = dep
+                        queue[#queue + 1] = dep
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(expanded)
+    return expanded
 end
 
 ---配置默认依赖注入（主要供单元测试使用）。
@@ -362,7 +473,7 @@ function DataTable.load_dir(dir, opts)
     local datacenter = get_dep("datacenter", "skynet.datacenter", opts)
 
     local clean_dir, names = scan_lua_files(dir, lfs_mod)
-    local staged = stage_and_validate(clean_dir, names, opts)
+    local staged, recorded_deps = stage_and_validate(clean_dir, names, opts)
 
     for index = 1, #names do
         local name = names[index]
@@ -371,12 +482,18 @@ function DataTable.load_dir(dir, opts)
         invalidate_table(name)
     end
 
+    clear_table(state.deps_by_table)
+    for name, deps in pairs(recorded_deps) do
+        state.deps_by_table[name] = deps
+    end
+
     if state.pub_channel == nil then
         local ch = multicast.new()
         state.pub_channel = ch
         state.channel_id = ch.channel
     end
     datacenter.set(DATACENTER_GROUP, DATACENTER_KEY, state.pub_channel.channel)
+    publish_deps_graph(datacenter)
     return names
 end
 
@@ -434,9 +551,12 @@ local function reload_impl(dir, names, opts)
             end
         end
         table.sort(target_names)
+        -- 局部重载时沿反向依赖图自动补齐引用了目标表的下游依赖表，确保跨表引用与二次处理表一致校验。
+        local deps_graph = load_deps_graph(datacenter)
+        target_names = expand_with_dependents(clean_dir, target_names, deps_graph, lfs_mod)
     end
 
-    local staged = stage_and_validate(clean_dir, target_names, opts)
+    local staged, recorded_deps = stage_and_validate(clean_dir, target_names, opts)
 
     for index = 1, #target_names do
         local name = target_names[index]
@@ -444,6 +564,21 @@ local function reload_impl(dir, names, opts)
         state.table_names[name] = true
         invalidate_table(name)
     end
+
+    if names == nil then
+        clear_table(state.deps_by_table)
+    else
+        -- 局部重载前先同步远程依赖图，避免在 .login VM 覆盖掉 main VM 记录的其他表依赖边。
+        local merged = load_deps_graph(datacenter)
+        clear_table(state.deps_by_table)
+        for tbl, deps in pairs(merged) do
+            state.deps_by_table[tbl] = deps
+        end
+    end
+    for name, deps in pairs(recorded_deps) do
+        state.deps_by_table[name] = deps
+    end
+    publish_deps_graph(datacenter)
 
     if state.pub_channel == nil then
         local ch_id = datacenter.get(DATACENTER_GROUP, DATACENTER_KEY) or state.channel_id
@@ -585,6 +720,7 @@ function DataTable.reset()
     state.reload_queue = nil
     clear_table(state.versions)
     clear_table(state.table_names)
+    clear_table(state.deps_by_table)
 end
 
 return DataTable

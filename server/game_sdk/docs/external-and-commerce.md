@@ -20,7 +20,7 @@
 
 - **SB-005 路由约束**：
   - **内网/回环 IP HTTP**（`127.0.0.1` / `10.x` / `172.16-31.x` / `192.168.x` / `::1`）：可直连（例如内部风控中台、支付网关内网接口）；
-  - **公网 HTTPS 或域名请求**：默认拒绝直连（规避 Skynet `ltls.c` 不校证书与 `socket_server.c` 网络线程同步 DNS 阻塞），通过配置 `http_client.egress_proxy_url = "http://127.0.0.1:18080/..."`（支持环境变量 `HTTP_CLIENT_EGRESS_PROXY_URL` / `HTTP_CLIENT_MAX_CONCURRENCY` / `HTTP_CLIENT_TIMEOUT_SEC`）转交本机 Sidecar 出口代理（透传 `x-target-url` 请求头）负责 TLS 证书校验、HTTP/2 连接池与异步 DNS。
+  - **公网 HTTPS 或域名请求**：默认拒绝直连（规避 Skynet `ltls.c` 不校证书与 `socket_server.c` 网络线程同步 DNS 阻塞），通过配置 `http_client.egress_proxy_url = "http://127.0.0.1:18080/..."`（配置校验与服务启动共用内网/回环字面 IP 规则，拒绝 `localhost` 等域名；支持环境变量 `HTTP_CLIENT_EGRESS_PROXY_URL` / `HTTP_CLIENT_MAX_CONCURRENCY` / `HTTP_CLIENT_TIMEOUT_SEC`）转交本机 Sidecar 出口代理（透传 `x-target-url` 请求头）负责 TLS 证书校验、HTTP/2 连接池与异步 DNS；**`prod` 环境配置校验强制禁止 `http_client.allow_unsafe_direct = true`**。
 - **稳定性保护**：信号量限制最大在途并发（默认 `32`，Lua 5.5 `<close>` 守卫确保异常不泄漏许可，关服 `close()` 唤醒等待协程并快速失败）、每次请求独立超时、仅对显式幂等请求（`GET`/`HEAD` 或 `idempotent = true`）在网络错/`429`/`5xx` 时做有界退避重试（`POST` 支付等非幂等调用绝不自动重试）。
 
 ---
@@ -35,11 +35,11 @@
 2. **三态防重状态机（`paid → claimed → done`）**：
    - `record_paid` 通过 `$setOnInsert` 以渠道 `order_id` 为主键幂等落账 `status = "paid"`（金额强整数 `amount_cents`，严禁浮点）；
    - `claim_for_delivery` 通过原子 `find_and_modify` 将 `paid → claimed`，全集群至多仅一次能抢占发货权；重复回调直接返回 `duplicate = true`；
-   - 发货（推荐调 `.mail:send` 带 `biz_key = "order:" .. order_id`）成功后 `mark_done` 翻为终态 `done`；
+   - 发货（推荐调 `.mail:send` 带 `biz_key = "order:" .. order_id`）成功后 `mark_done` 翻为终态 `done`（若 `mark_done` 失败或未命中，必须记错误并向 `.alert` 告警，绝不静默报成功）；
    - 若发货中途抛错或进程被杀，订单留在 `claimed` 绝不回退 `paid`、绝不重发，并立即上报 `.alert`。
 3. **滞留对账与 GM 补发**：
    - 运维可定期调用签名接口 `POST /gm/orders_stuck`（走 `orders` 集合 `(status, claimed_at)` 索引）发现超时滞留 `claimed`（或崩溃卡在 `reissuing`）订单；
-   - 人工核实未到账后调用 `POST /gm/order_reissue`，先通过原子 `find_and_modify` 将 `claimed → reissuing` 抢占补发权（杜绝多 GM 并发双补），再通过幂等 `biz_key = "order:" .. order_id` 个人邮件补发并翻为 `done`（写 `payment_reissued` 审计；发货 RPC 失败自动回退 `claimed` 供修复后重试）。
+   - 人工核实未到账后调用 `POST /gm/order_reissue`：强制校验订单已超过 `stale_sec`（默认 60s，与在途首次发货互斥）且 `rewards` 非空（杜绝空邮件补发掩盖少发），再原子抢占 `claimed → reissuing`（杜绝多 GM 并发双补）并通过幂等 `biz_key = "order:" .. order_id` 个人邮件补发后翻为 `done`（写 `payment_reissued` 审计；发货 RPC 失败自动回退 `claimed` 供修复后重试）。
 
 ---
 
@@ -52,7 +52,7 @@
   1. 合规校验、只读前置验卡（不扣费）与外部敏感词审核全放最前（队列外）；
   2. Redis `SADD names:used <new_name>` 纯缓存占坑（挡多节点并发重名）；
   3. 缓存未命中或 Redis 抖动时，走 MongoDB `players.name` 部分唯一索引（`partialFilterExpression = { name = { ["$type"] = "string" } }`）做 O(log N) 点查——既免去启动期全表扫描，又在 Redis 清库后自然按需回源预热缓存；
-  4. 最后入玩家 `keyed_queue` 复检扣改名卡、改 `player.name` 并立即 `$set` 落盘 `players.name`（若撞 MongoDB 唯一索引则调用 `rollback_fn` 退卡）；若占坑后异常中断，不扣改名卡不写脏库，缓存中的临时占名在重启或清缓存后自然恢复。
+  4. 最后入玩家 `keyed_queue` 复检扣改名卡、改 `player.name` 并立即 `$set` 落盘 `players.name`（若撞 MongoDB 唯一索引则调用 `rollback_fn` 退卡并保留缓存；非重名冲突失败则顺手 `SREM` 释放刚占的缓存坑位）。
 
 ---
 

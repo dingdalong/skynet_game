@@ -90,6 +90,58 @@ local function non_negative_finite_number(value, field)
     return value
 end
 
+---判断主机名是否为内网或回环字面 IP（拒绝 `localhost` 等需经 DNS 解析的域名，规避 SB-005）。
+---@param host string
+---@return boolean
+function GameConfig.is_private_or_loopback_ip(host)
+    if type(host) ~= "string" then
+        return false
+    end
+    if host == "::1" or host == "[::1]" then
+        return true
+    end
+    local a, b, c, d = host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then
+        return false
+    end
+    local n1, n2, n3, n4 = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+    if not (n1 and n2 and n3 and n4) or n1 > 255 or n2 > 255 or n3 > 255 or n4 > 255 then
+        return false
+    end
+    if n1 == 127 or n1 == 10 then
+        return true
+    end
+    if n1 == 172 and n2 >= 16 and n2 <= 31 then
+        return true
+    end
+    if n1 == 192 and n2 == 168 then
+        return true
+    end
+    return false
+end
+
+---判断出口代理 URL 是否为合法的内网/回环字面 IP HTTP 地址（与 `.http_client` 启动校验共用同一规则）。
+---@param url any
+---@return boolean
+function GameConfig.is_safe_egress_proxy_url(url)
+    if type(url) ~= "string" then
+        return false
+    end
+    local rest = url:match("^http://(.+)$")
+    if not rest then
+        return false
+    end
+    local host_port = rest:match("^([^/]+)")
+    if not host_port or host_port == "" then
+        return false
+    end
+    local host_only = host_port:match("^%[([^%]]+)%]") or host_port:match("^([^:]+)")
+    if not host_only or host_only == "" then
+        return false
+    end
+    return GameConfig.is_private_or_loopback_ip(host_only)
+end
+
 ---解析布尔环境变量（支持 `true`/`1`/`false`/`0`，大小写不敏感；非法值原样返回交由校验报错）。
 ---@param name string
 ---@return boolean|string|nil
@@ -339,7 +391,8 @@ local function validate_admin(admin)
 end
 
 ---@param hc table
-local function validate_http_client(hc)
+---@param env_name string
+local function validate_http_client(hc, env_name)
     if hc.max_concurrency ~= nil then
         Loader.integer_field(hc.max_concurrency, "http_client.max_concurrency", 1)
     end
@@ -350,12 +403,15 @@ local function validate_http_client(hc)
     if hc.egress_proxy_url ~= nil then
         local url = Loader.string_field(hc.egress_proxy_url, "http_client.egress_proxy_url")
         assert(
-            url:match("^http://") ~= nil,
-            "服务器配置 http_client.egress_proxy_url 必须是内网 HTTP 地址（如 http://127.0.0.1:18080）"
+            GameConfig.is_safe_egress_proxy_url(url),
+            "服务器配置 http_client.egress_proxy_url 必须是内网/回环 IP HTTP 地址（禁止域名如 localhost，示例 http://127.0.0.1:18080）"
         )
     end
     if hc.allow_unsafe_direct ~= nil then
         Loader.boolean_field(hc.allow_unsafe_direct, "http_client.allow_unsafe_direct")
+        if env_name == "prod" and hc.allow_unsafe_direct == true then
+            error("生产环境禁止开启 http_client.allow_unsafe_direct")
+        end
     end
 end
 
@@ -416,7 +472,7 @@ function GameConfig.validate_game(config)
         validate_admin(Loader.table_field(config.admin, "admin"))
     end
     if config.http_client ~= nil then
-        validate_http_client(Loader.table_field(config.http_client, "http_client"))
+        validate_http_client(Loader.table_field(config.http_client, "http_client"), env_name)
     end
 end
 

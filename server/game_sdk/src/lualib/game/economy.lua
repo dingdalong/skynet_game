@@ -1,5 +1,6 @@
 local crypto = require("helper.crypto")
 local ItemUtil = require("game.item_util")
+local Mail = require("game.mail")
 local audit = require("game.audit")
 local uuid = require("game.uuid")
 
@@ -179,8 +180,25 @@ function Economy.exchange(player, spec, opts)
     if #overflow_grants > 0 and overflow_mode == "reject" then
         return false, "bag_full", { overflow = overflow_grants }
     end
-    if #overflow_grants > 0 and type(player.queue_overflow_mail) ~= "function" then
-        return false, "overflow_mail_unsupported", "player 缺少 queue_overflow_mail 方法"
+    local enqueue_mail_fn = type(player.queue_outbox_mail) == "function" and player.queue_outbox_mail
+        or (type(player.queue_overflow_mail) == "function" and player.queue_overflow_mail or nil)
+    local overflow_mail_spec = nil
+    if #overflow_grants > 0 then
+        if enqueue_mail_fn == nil then
+            return false, "overflow_mail_unsupported", "player 缺少 queue_outbox_mail / queue_overflow_mail 方法"
+        end
+        local overflow_biz_key_preview = build_overflow_biz_key(spec, player.player_id)
+        local validated_mail, mail_err = Mail.validate_spec({
+            biz_key = overflow_biz_key_preview,
+            title = spec.mail_title ~= nil and spec.mail_title or DEFAULT_OVERFLOW_TITLE,
+            content = spec.mail_content ~= nil and spec.mail_content or DEFAULT_OVERFLOW_CONTENT,
+            attachments = overflow_grants,
+            source = "overflow",
+        }, { require_biz_key = true })
+        if not validated_mail then
+            return false, "invalid_overflow_mail", tostring(mail_err)
+        end
+        overflow_mail_spec = validated_mail
     end
 
     -- Phase 3: Apply（带异常回滚保护，零半扣半发）
@@ -224,16 +242,9 @@ function Economy.exchange(player, spec, opts)
     end
 
     local overflow_biz_key = nil
-    if #overflow_grants > 0 then
-        overflow_biz_key = build_overflow_biz_key(spec, player.player_id)
-        player:queue_overflow_mail({
-            biz_key = overflow_biz_key,
-            title = spec.mail_title or DEFAULT_OVERFLOW_TITLE,
-            content = spec.mail_content or DEFAULT_OVERFLOW_CONTENT,
-            attachments = overflow_grants,
-            source = "overflow",
-            reason = spec.reason,
-        })
+    if overflow_mail_spec ~= nil then
+        overflow_biz_key = overflow_mail_spec.biz_key
+        enqueue_mail_fn(player, overflow_mail_spec)
     end
 
     local audit_mod = opts.audit_mod or audit

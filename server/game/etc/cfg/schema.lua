@@ -90,6 +90,8 @@ end
 ---@param loader table
 function Schema.validate(config, loader)
     loader.table_field(config.database, "database")
+    -- Redis 为 game 节点启动期必需依赖（连不上直接启动失败，防止漏配无锁运行）；运行期短暂闪断由调用侧降级兜底。
+    loader.table_field(config.redis, "redis")
 
     local cluster = loader.table_field(config.cluster, "cluster")
     if cluster.port ~= nil then

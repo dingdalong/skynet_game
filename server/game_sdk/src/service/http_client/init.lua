@@ -3,6 +3,7 @@ local class = require("class")
 local cjson = require("cjson.safe")
 local log = require("log")
 local Metrics = require("helper.metrics")
+local game_config = require("game.config")
 
 local DEFAULT_MAX_CONCURRENCY = 32
 local DEFAULT_TIMEOUT_SEC = 5
@@ -73,27 +74,7 @@ local PERMIT_GUARD_MT = {
 ---@param host string
 ---@return boolean
 local function is_private_or_loopback_ip(host)
-    if host == "::1" or host == "[::1]" then
-        return true
-    end
-    local a, b, c, d = host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
-    if not a then
-        return false
-    end
-    local n1, n2, n3, n4 = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
-    if not (n1 and n2 and n3 and n4) or n1 > 255 or n2 > 255 or n3 > 255 or n4 > 255 then
-        return false
-    end
-    if n1 == 127 or n1 == 10 then
-        return true
-    end
-    if n1 == 172 and n2 >= 16 and n2 <= 31 then
-        return true
-    end
-    if n1 == 192 and n2 == 168 then
-        return true
-    end
-    return false
+    return game_config.is_private_or_loopback_ip(host)
 end
 
 ---@param url string
@@ -165,11 +146,18 @@ function HttpClient:init(params)
         "http_client.max_concurrency 必须是正整数"
     )
     if self.egress_proxy_url ~= nil then
-        local p_scheme, _, p_host = parse_url(self.egress_proxy_url)
         assert(
-            p_scheme == "http" and p_host ~= nil and is_private_or_loopback_ip(p_host),
-            "http_client.egress_proxy_url 必须是内网/回环 IP HTTP 地址（如 http://127.0.0.1:18080）"
+            game_config.is_safe_egress_proxy_url(self.egress_proxy_url),
+            "http_client.egress_proxy_url 必须是内网/回环 IP HTTP 地址（禁止域名如 localhost，示例 http://127.0.0.1:18080）"
         )
+    end
+    if
+        self.allow_unsafe_direct
+        and type(cfg_root) == "table"
+        and type(cfg_root.runtime) == "table"
+        and cfg_root.runtime.env == "prod"
+    then
+        error("生产环境禁止开启 http_client.allow_unsafe_direct")
     end
     log.info(
         "http_client",
