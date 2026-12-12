@@ -516,17 +516,6 @@ function Gate:_handle_violation(session, detail)
     end
 end
 
----@return table<string, string>
-function Gate:_snapshot_game_boots()
-    local boots = {}
-    for node_name, state in pairs(self.game_liveness) do
-        if type(state.game_boot) == "string" and state.game_boot ~= "" then
-            boots[node_name] = state.game_boot
-        end
-    end
-    return boots
-end
-
 ---@return string?
 function Gate:_pick_game_node()
     local game_nodes = self.topology and self.topology.game_nodes
@@ -582,7 +571,7 @@ end
 ---@param game_node string
 ---@param rpc_code base_error
 ---@param res any
----@param auth_ctx { session_id: integer, game_boots: table<string, string>?, player_id: string?, target_node: string?, target_agent: string? }?
+---@param auth_ctx { session_id: integer, player_id: string?, target_node: string?, target_agent: string? }?
 function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
     local auth_session_id = (auth_ctx and auth_ctx.session_id) or session.session_id
     if rpc_code ~= base_error.succ then
@@ -598,8 +587,7 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
             self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "login service unavailable")
         end
         if
-            rpc_code == base_error.timeout
-            and auth_ctx ~= nil
+            auth_ctx ~= nil
             and type(auth_ctx.player_id) == "string"
             and auth_ctx.player_id ~= ""
             and type(auth_ctx.target_node) == "string"
@@ -607,6 +595,7 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
             and type(auth_ctx.target_agent) == "string"
             and auth_ctx.target_agent ~= ""
         then
+            -- timeout 与 call_fail 均可能发生在 agent 已提交绑定之后，统一四元组幂等清理。
             self:_send_disconnect(auth_ctx.target_node, auth_ctx.target_agent, auth_ctx.player_id, auth_session_id)
         end
         if rpc_code == base_error.call_fail then
@@ -658,6 +647,17 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
         return
     end
 
+    local returned_boot = res.game_boot
+    if type(returned_boot) ~= "string" or returned_boot == "" then
+        log.failure("ws_gate", "auth", "login 返回缺少有效的目标节点 game_boot")
+        if session:cancel_auth(self:_now()) then
+            self:_rotate_session_id(session)
+            self:_send_error(session.fd, game_error.INTERNAL_ERROR, seq, 0, "invalid login response game_boot")
+        end
+        self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
+        return
+    end
+
     local target_liveness = self.game_liveness[target_game_node]
     if target_liveness ~= nil and target_liveness.topology_mismatch then
         log.warn(
@@ -676,18 +676,8 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
         return
     end
 
-    local expected_boot = auth_ctx ~= nil
-        and auth_ctx.game_boots ~= nil
-        and auth_ctx.game_boots[target_game_node]
-        or nil
     local current_boot = target_liveness ~= nil and target_liveness.game_boot or nil
-    local returned_boot = (type(res.game_boot) == "string" and res.game_boot ~= "") and res.game_boot or nil
-    -- 若结果携带目标 agent 实际绑定时的 game_boot，以它与当前探活 boot 比对为准；缺失时再回退到发起前快照。
-    local target_restarted = current_boot ~= nil
-        and (
-            (returned_boot ~= nil and returned_boot ~= current_boot)
-            or (returned_boot == nil and expected_boot ~= nil and expected_boot ~= current_boot)
-        )
+    local target_restarted = current_boot ~= nil and returned_boot ~= current_boot
 
     local session_stale = self.closing
         or session.closed
@@ -718,6 +708,11 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
         -- 尽力解绑（若目标节点已重启，旧会话已消失，新节点收到 disconnect 为安全空操作；
         -- 若探活滞后而实际绑定在新实例，可避免新实例残留空会话直至租约过期）。
         self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
+        -- 立即触发单飞异步探活刷新 target_game_node 的 game_boot，把重启后反复误踢窗口缩至单次 RPC。
+        local service = self
+        skynet.fork(function()
+            service:_probe_game_node(target_game_node)
+        end)
         return
     end
 
@@ -765,7 +760,6 @@ function Gate:_handle_login(session, seq, payload, now)
     end
 
     local session_id = session.session_id
-    local game_boots = self:_snapshot_game_boots()
     local timeout_ticks = self:_auth_rpc_timeout_ticks()
     local req = {
         gate_node = self.node_name,
@@ -787,7 +781,6 @@ function Gate:_handle_login(session, seq, payload, now)
     )
     self:_finish_auth(session, seq, game_node, rpc_code, res, {
         session_id = session_id,
-        game_boots = game_boots,
     })
 end
 
@@ -829,7 +822,6 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     end
 
     local session_id = session.session_id
-    local game_boots = self:_snapshot_game_boots()
     local timeout_ticks = self:_auth_rpc_timeout_ticks()
     local req = {
         gate_node = self.node_name,
@@ -851,7 +843,6 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     )
     self:_finish_auth(session, seq, game_node, rpc_code, res, {
         session_id = session_id,
-        game_boots = game_boots,
         player_id = player_id,
         target_node = game_node,
         target_agent = agent_service,

@@ -114,7 +114,9 @@ local function setup_login(opts)
     local inbox_stuck_calls = {}
     local reload_calls = {}
     local db_find_hook = opts.db_find_hook
+    local db_upsert_hook = opts.db_upsert_hook
     local agent_login_hook = opts.agent_login_hook
+    local agent_reconnect_hook = opts.agent_reconnect_hook
     local reload_hook = opts.reload_hook
     local inbox_hook = opts.inbox_hook
     local inbox_stuck_hook = opts.inbox_stuck_hook
@@ -330,6 +332,12 @@ local function setup_login(opts)
                 if target == ".database" and cmd == "find_and_modify" then
                     local col, arg1 = ...
                     if col == "accounts" then
+                        if db_upsert_hook then
+                            local hook_code, hook_val = db_upsert_hook(arg1, timeout_ticks)
+                            if hook_code ~= nil then
+                                return hook_code, hook_val
+                            end
+                        end
                         local acc_name = arg1.query.account
                         if not accounts[acc_name] then
                             accounts[acc_name] = table.deep_copy(arg1.update["$setOnInsert"])
@@ -373,6 +381,9 @@ local function setup_login(opts)
                 if cmd == "login" and agent_login_hook then
                     return agent_login_hook(target, ..., timeout_ticks)
                 end
+                if cmd == "reconnect" and agent_reconnect_hook then
+                    return agent_reconnect_hook(target, ..., timeout_ticks)
+                end
                 if cmd == "login" then
                     local req = ...
                     local frame = protocol.encode_response("LoginRes", {
@@ -382,7 +393,12 @@ local function setup_login(opts)
                         server_time = now_sec * 1000,
                         maintain_at = 0,
                     }, req.seq or 0, 0)
-                    return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
+                    return base_error.succ, {
+                        ok = true,
+                        player_id = req.player_id,
+                        game_boot = server_meta.get_boot_id() or "test-node-boot",
+                        frames = { frame },
+                    }
                 end
                 if cmd == "reconnect" then
                     local req = ...
@@ -392,7 +408,12 @@ local function setup_login(opts)
                         server_time = now_sec * 1000,
                         head_sid = req.last_sid or 0,
                     }, req.seq or 0, 0)
-                    return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
+                    return base_error.succ, {
+                        ok = true,
+                        player_id = req.player_id,
+                        game_boot = server_meta.get_boot_id() or "test-node-boot",
+                        frames = { frame },
+                    }
                 end
                 return base_error.succ, true
             end,
@@ -586,12 +607,20 @@ local function setup_login(opts)
         login = false,
     })
 
+    if opts.skip_boot_id ~= true and server_meta.get_boot_id() == nil then
+        server_meta._state.boot_id = opts.boot_id or "test-node-boot"
+    end
+
     local Login = require("login")
     local service = Login:new()
     service.wall_time_fn = function()
         return now_sec
     end
-    service:init()
+    local ok_init, err_init = pcall(service.init, service)
+    if not ok_init then
+        scope:restore()
+        error(err_init, 0)
+    end
 
     return {
         scope = scope,
@@ -657,6 +686,7 @@ describe("login service", function()
             gate_boot = "gboot-1",
             session_id = 1,
             seq = 1,
+            budget_ticks = 1000,
             token = token,
             ip = "10.0.0.1",
             client_version = "1.0.0",
@@ -680,6 +710,7 @@ describe("login service", function()
             gate_boot = "gboot-1",
             session_id = 2,
             seq = 2,
+            budget_ticks = 1000,
             token = token,
             ip = "10.0.0.2",
         })
@@ -710,6 +741,7 @@ describe("login service", function()
                 gate_boot = "gboot-1",
                 session_id = 1,
                 seq = 1,
+                budget_ticks = 1000,
                 token = token_override or auth.sign_hmac(account, 1700000300, AUTH_SECRET),
                 client_version = ver or "1.2.0",
             }
@@ -789,6 +821,7 @@ describe("login service", function()
             gate_boot = "gboot-1",
             session_id = 1,
             seq = 1,
+            budget_ticks = 1000,
             token = auth.sign_hmac("alice", 1700000300, AUTH_SECRET),
         }
 
@@ -851,6 +884,7 @@ describe("login service", function()
             gate_boot = "boot-B",
             session_id = 1,
             seq = 1,
+            budget_ticks = 1000,
         })
         assert.is_true(rec.ok)
         assert.are.equal("100001", rec.player_id)
@@ -1194,6 +1228,7 @@ describe("login service", function()
             gate_boot = "gboot-1",
             session_id = 1,
             seq = 1,
+            budget_ticks = 1000,
             token = auth.sign_hmac("alice_edge", 1700000300, AUTH_SECRET),
         }
 
@@ -1315,6 +1350,7 @@ describe("login service", function()
                 gate_boot = "b1",
                 session_id = i,
                 seq = i,
+                budget_ticks = 1000,
                 token = "attacker:1700000300:" .. string.rep("0", 64),
             })
             assert.is_false(bad.ok)
@@ -1331,6 +1367,7 @@ describe("login service", function()
             gate_boot = "b1",
             session_id = 100,
             seq = 1,
+            budget_ticks = 1000,
             token = auth.sign_hmac("gm_vip", 1700000300, AUTH_SECRET),
         })
         assert.is_true(gm_ok.ok)
@@ -1346,6 +1383,7 @@ describe("login service", function()
             gate_boot = "b1",
             session_id = 101,
             seq = 1,
+            budget_ticks = 1000,
             token = t1,
         }).ok)
         local sel_after_u1 = #env.select_calls
@@ -1355,6 +1393,7 @@ describe("login service", function()
             gate_boot = "b1",
             session_id = 102,
             seq = 1,
+            budget_ticks = 1000,
             token = t2,
         }).ok)
         assert.are.equal(sel_after_u1, #env.select_calls)
@@ -1369,6 +1408,7 @@ describe("login service", function()
             gate_boot = "b1",
             session_id = 103,
             seq = 1,
+            budget_ticks = 1000,
             token = auth.sign_hmac("race_victim", 1700000300, AUTH_SECRET),
         })
         assert.is_false(r_race.ok)
@@ -1390,6 +1430,7 @@ describe("login service", function()
             gate_boot = "b1",
             session_id = 104,
             seq = 1,
+            budget_ticks = 1000,
             resume_token = "rt",
             last_sid = 0,
         })
@@ -1406,6 +1447,7 @@ describe("login service", function()
             gate_boot = "b1",
             session_id = 105,
             seq = 1,
+            budget_ticks = 1000,
             token = auth.sign_hmac("u3", 1700000300, AUTH_SECRET),
         }).ok)
         assert.are.equal(sel_before_stale, #env.select_calls)
@@ -1451,13 +1493,14 @@ describe("login service", function()
             env.scope:restore()
         end)
 
-        local function make_req(acc)
+        local function make_req(acc, budget)
             return {
                 gate_node = "gate",
                 gate_service = "gate",
                 gate_boot = "b1",
                 session_id = 1,
                 seq = 1,
+                budget_ticks = budget or 1000,
                 token = auth.sign_hmac(acc, 1700000300, AUTH_SECRET),
             }
         end
@@ -1499,6 +1542,41 @@ describe("login service", function()
         assert.are.equal(1, #env.alerts)
         assert.are.equal("redis_lock_degraded", env.alerts[1].action)
         assert.are.equal("rpc_failed", env.alerts[1].message)
+
+        -- 5. Redis 解锁耗时耗尽剩余预算 -> 显式解锁后即在 rem_after 感知超时，立即清理刚绑定的 agent 会话防幽灵在线
+        redis_fail = false
+        local slow_unlock_env
+        slow_unlock_env = setup_login({
+            redis = { host = "127.0.0.1", port = 6379 },
+            redis_hook = function(cmd, key, token)
+                if cmd == "lock" then
+                    return base_error.succ, true
+                end
+                if cmd == "unlock" then
+                    slow_unlock_env.set_monotonic_ticks(1360) -- 消耗 360 ticks，超过 400 - 50 = 350 可用预算
+                    return base_error.timeout
+                end
+                return base_error.succ, true
+            end,
+        })
+        finally(function()
+            slow_unlock_env.service:close()
+            slow_unlock_env.scope:restore()
+        end)
+        local r_slow_unlock = slow_unlock_env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b-slow",
+            session_id = 77,
+            seq = 1,
+            budget_ticks = 400,
+            token = auth.sign_hmac("slow_unlock_user", 1700000300, AUTH_SECRET),
+        })
+        assert.is_false(r_slow_unlock.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_slow_unlock.code)
+        assert.are.equal(1, #slow_unlock_env.sends)
+        assert.are.equal("disconnect", slow_unlock_env.sends[1].cmd)
+        assert.are.equal(77, slow_unlock_env.sends[1].args[5])
     end)
 
     it("GM clock_offset 支持 add_sec / target_time / reset，GM set_open_time 动态设置并在 prod 已开服时要求 force=true", function()
@@ -1628,7 +1706,7 @@ describe("login service", function()
         assert.are.equal("order:ord-stuck-1", env.mail_sends[1].spec.biz_key)
     end)
 
-    it("登录/重连沿全链路透传剩余时间预算，超时、缺少 frames 或复检失败时按四元组清理迟到绑定", function()
+    it("登录/重连沿全链路透传剩余时间预算，超时、call_fail、缺少 frames 或复检失败时按四元组清理迟到绑定", function()
         local mode = "ok"
         local db_calls = 0
         local env
@@ -1636,8 +1714,11 @@ describe("login service", function()
             accounts = {
                 budget_user = { account = "budget_user", player_id = "100801", ban_until = 0, is_gm = false },
             },
-            db_find_hook = function(_filter)
+            db_find_hook = function(filter)
                 db_calls = db_calls + 1
+                if mode == "upsert_conflict_reread_timeout" and filter.account == "new_conflict" and db_calls == 2 then
+                    return base_error.timeout
+                end
                 if mode == "slow_recheck" and db_calls == 2 then
                     return base_error.timeout
                 end
@@ -1645,9 +1726,17 @@ describe("login service", function()
                     env.set_monotonic_ticks(1350)
                 end
             end,
+            db_upsert_hook = function(arg1)
+                if mode == "upsert_conflict_reread_timeout" and arg1.query.account == "new_conflict" then
+                    return base_error.call_fail
+                end
+            end,
             agent_login_hook = function(_target, req)
                 if mode == "agent_timeout" then
                     return base_error.timeout
+                end
+                if mode == "agent_call_fail" then
+                    return base_error.call_fail
                 end
                 if mode == "missing_frames" then
                     return base_error.succ, { ok = true, player_id = req.player_id }
@@ -1659,7 +1748,18 @@ describe("login service", function()
                     server_time = 1700000000000,
                     maintain_at = 0,
                 }, req.seq or 0, 0)
-                return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
+                return base_error.succ, {
+                    ok = true,
+                    player_id = req.player_id,
+                    game_boot = "test-node-boot",
+                    frames = { frame },
+                }
+            end,
+            agent_reconnect_hook = function(_target, _req)
+                if mode == "reconnect_call_fail" then
+                    return base_error.call_fail
+                end
+                return base_error.succ, { ok = true, frames = { "f" }, game_boot = "test-node-boot" }
             end,
         })
         finally(function()
@@ -1757,9 +1857,76 @@ describe("login service", function()
         assert.are.equal("kick", env.sends[#env.sends].cmd)
         assert.are.equal("100801", env.sends[#env.sends].args[1])
         assert.are.equal(game_error.KICK_BANNED, env.sends[#env.sends].args[2])
+
+        -- 7. agent 登录与重连返回 call_fail 同样发送四元组 disconnect 清理可能的迟到绑定
+        mode = "agent_call_fail"
+        db_calls = 0
+        local sends_before_cf = #env.sends
+        local r_cf = env.service:login({}, make_login_req(17, 400))
+        assert.is_false(r_cf.ok)
+        assert.are.equal(game_error.INTERNAL_ERROR, r_cf.code)
+        assert.are.equal(sends_before_cf + 1, #env.sends)
+        assert.are.equal("disconnect", env.sends[#env.sends].cmd)
+        assert.are.equal(17, env.sends[#env.sends].args[5])
+
+        mode = "reconnect_call_fail"
+        local r_rcf = env.service:reconnect({}, {
+            player_id = "100801",
+            resume_token = "rt",
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gboot-9",
+            session_id = 18,
+            seq = 1,
+            budget_ticks = 400,
+        })
+        assert.is_false(r_rcf.ok)
+        assert.are.equal(game_error.INTERNAL_ERROR, r_rcf.code)
+        assert.are.equal(sends_before_cf + 2, #env.sends)
+        assert.are.equal("disconnect", env.sends[#env.sends].cmd)
+        assert.are.equal(18, env.sends[#env.sends].args[5])
+
+        -- 8. 建号冲突回读超时返回可重试的 SERVER_BUSY（不误报 INTERNAL_ERROR）
+        mode = "upsert_conflict_reread_timeout"
+        db_calls = 0
+        local r_upsert_to = env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gboot-9",
+            session_id = 19,
+            seq = 1,
+            budget_ticks = 400,
+            token = auth.sign_hmac("new_conflict", 1700000300, AUTH_SECRET),
+        })
+        assert.is_false(r_upsert_to.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_upsert_to.code)
+
+        -- 9. 缺少 budget_ticks 的非法请求直接返回 BAD_REQUEST
+        local r_no_budget_login = env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gboot-9",
+            session_id = 20,
+            seq = 1,
+            token = auth.sign_hmac("budget_user", 1700000300, AUTH_SECRET),
+        })
+        assert.is_false(r_no_budget_login.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_no_budget_login.code)
+
+        local r_no_budget_rec = env.service:reconnect({}, {
+            player_id = "100801",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gboot-9",
+            session_id = 20,
+            seq = 1,
+        })
+        assert.is_false(r_no_budget_rec.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_no_budget_rec.code)
     end)
 
-    it("在线人数查询超时保留各 agent 最近有效值不归零，首次失败或长期过期触发告警并保守限流普通登录", function()
+    it("在线人数查询超时保留各 agent 最近有效值不归零并上报指标告警，单节点失联不放大为全服拒登", function()
         local select_mode = "ok"
         local env = setup_login({
             max_online = 10,
@@ -1820,15 +1987,15 @@ describe("login service", function()
                 gate_boot = "gboot-1",
                 session_id = 1,
                 seq = 1,
+                budget_ticks = 1000,
                 token = auth.sign_hmac(acc, 1700000300, AUTH_SECRET),
             }
         end
 
-        -- 1. 冷启动首次查询全超时 -> 拒绝普通登录（503）、放行 GM、上报降级告警与缺失指标
+        -- 1. 冷启动首次查询全超时 -> 无样本按 0 计并上报降级告警与缺失指标，但不放大为全服拒登
         select_mode = "all_timeout"
         local r_cold = env.service:login({}, make_req("cold_user"))
-        assert.is_false(r_cold.ok)
-        assert.are.equal(game_error.SERVER_BUSY, r_cold.code)
+        assert.is_true(r_cold.ok)
         assert.are.equal(2, env.service.online_stats_missing_agents)
         assert.is_true(#env.alerts >= 1)
         assert.is_true(env.service:login({}, make_req("gm_vip")).ok)
@@ -1862,15 +2029,14 @@ describe("login service", function()
         assert.are.equal(1, env.service.online_stats_missing_agents)
         assert.is_true(env.service:login({}, make_req("normal_3")).ok)
 
-        -- 5. agent_1 持续超时超过 15s（stale）-> 即使缓存总数 < max_online 也保守拒普通登录并告警，GM 仍豁免
+        -- 5. agent_1 持续超时超过 15s（stale）-> 沿用最后样本并触发告警，不阻断健康节点的普通玩家登录
         local alerts_before_stale = #env.alerts
         env.set_monotonic_ticks(1000 + 2000) -- +20s > 15s
         env.service:_refresh_online_cache()
         assert.is_true(env.service.cached_online_stats.degraded)
         assert.is_true(#env.alerts > alerts_before_stale)
         local r_stale = env.service:login({}, make_req("normal_4"))
-        assert.is_false(r_stale.ok)
-        assert.are.equal(game_error.SERVER_BUSY, r_stale.code)
+        assert.is_true(r_stale.ok)
         assert.is_true(env.service:login({}, make_req("gm_vip")).ok)
 
         -- 6. 节点恢复低负载 -> 缺失指标清零并恢复放行普通登录
@@ -1955,10 +2121,17 @@ describe("login service", function()
             gate_boot = "gboot-1",
             session_id = 1,
             seq = 1,
+            budget_ticks = 1000,
             token = auth.sign_hmac("boot_user", 1700000300, AUTH_SECRET),
         })
         assert.is_true(r.ok)
         assert.are.equal(route.topology_hash(env.cfg.topology), observed_topo)
         assert.are.equal("target-agent-boot-002", r.game_boot)
+
+        -- 未初始化 server_meta boot_id 时启动必须 fail-fast 抛错，绝不静默回退随机值
+        server_meta.reset()
+        assert.error_matches(function()
+            setup_login({ skip_boot_id = true })
+        end, "server_meta")
     end)
 end)

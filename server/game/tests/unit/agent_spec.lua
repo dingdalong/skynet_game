@@ -6,6 +6,7 @@ local Metrics = require("helper.metrics")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
 local clock = require("game.clock")
+local server_meta = require("game.server_meta")
 local datatable = require("game.datatable")
 local player_call = require("game.player_call")
 local PlayerModule = require("player.module")
@@ -408,10 +409,18 @@ local function setup_agent(opts)
         overrides["player.modules"] = opts.modules
     end
 
+    if opts.skip_boot_id ~= true and server_meta.get_boot_id() == nil then
+        server_meta._state.boot_id = opts.boot_id or "test-agent-boot"
+    end
+
     local scope = Scope.new(overrides)
     local Agent = require("agent")
     local service = Agent:new()
-    service:init({ index = 1 })
+    local ok_init, err_init = pcall(service.init, service, { index = 1 })
+    if not ok_init then
+        scope:restore()
+        error(err_init, 0)
+    end
 
     local function collect_delivered_frames()
         local out = {}
@@ -512,6 +521,7 @@ describe("agent service", function()
     after_each(function()
         clock.set_offset(0, "dev")
         datatable.reset()
+        server_meta.reset()
         player_call.clear_current_player(nil)
     end)
 
@@ -556,6 +566,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 11,
             seq = 7,
             ip = "127.0.0.1",
@@ -645,6 +656,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         })
@@ -672,6 +684,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 1,
         }
@@ -723,6 +736,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 10,
             seq = 1,
         }).ok)
@@ -738,6 +752,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 11,
             seq = 2,
         }).ok)
@@ -775,6 +790,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 12,
             seq = 3,
         })
@@ -790,6 +806,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 12,
             seq = 3,
         })
@@ -815,6 +832,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 13,
             seq = 4,
         })
@@ -835,6 +853,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 14,
             seq = 5,
         })
@@ -891,6 +910,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         }).ok)
@@ -907,6 +927,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 1,
         }).ok)
@@ -955,6 +976,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 4,
             seq = 1,
         }).ok)
@@ -964,6 +986,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-2",
+            budget_ticks = 1000,
             session_id = 3,
             seq = 1,
         }).ok)
@@ -1005,6 +1028,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
             is_gm = false,
@@ -1015,6 +1039,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 1,
             is_gm = false,
@@ -1107,6 +1132,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         }).ok)
@@ -1116,6 +1142,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 1,
         }).ok)
@@ -1288,6 +1315,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         }
@@ -1323,6 +1351,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 2,
         })
@@ -1338,6 +1367,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 3,
         }).ok)
@@ -1365,6 +1395,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 3,
             seq = 4,
         }).ok)
@@ -1395,6 +1426,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         }).ok)
@@ -1421,6 +1453,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 2,
         })
@@ -1450,6 +1483,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 3,
             seq = 3,
         }).ok)
@@ -1500,6 +1534,7 @@ describe("agent service", function()
                 gate_node = "gate",
                 gate_service = "gate",
                 gate_boot = "boot-1",
+                budget_ticks = 1000,
                 session_id = 1,
                 seq = 1,
             })
@@ -1539,6 +1574,7 @@ describe("agent service", function()
                 gate_node = "gate",
                 gate_service = "gate",
                 gate_boot = "boot-1",
+                budget_ticks = 1000,
                 session_id = 2,
                 seq = 2,
             })
@@ -1578,6 +1614,7 @@ describe("agent service", function()
                 gate_node = "gate",
                 gate_service = "gate",
                 gate_boot = "boot-1",
+                budget_ticks = 1000,
                 session_id = 3,
                 seq = 3,
             })
@@ -1624,6 +1661,7 @@ describe("agent service", function()
                 gate_node = "gate",
                 gate_service = "gate",
                 gate_boot = "boot-1",
+                budget_ticks = 1000,
                 session_id = 9,
                 seq = 1,
             })
@@ -1665,6 +1703,7 @@ describe("agent service", function()
                 gate_node = "gate",
                 gate_service = "gate",
                 gate_boot = "boot-1",
+                budget_ticks = 1000,
                 session_id = 4,
                 seq = 4,
             })
@@ -1736,6 +1775,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         })
@@ -1754,6 +1794,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 2,
         })
@@ -1869,6 +1910,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         }).ok)
@@ -1899,6 +1941,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 1,
         }).ok)
@@ -1986,6 +2029,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         }).ok)
@@ -2116,6 +2160,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 1,
         }).ok)
@@ -2134,6 +2179,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 3,
             seq = 1,
         }).ok)
@@ -2169,6 +2215,7 @@ describe("agent service", function()
                 gate_node = "gate",
                 gate_service = "gate",
                 gate_boot = "boot-1",
+                budget_ticks = 1000,
                 session_id = 11,
                 seq = 1,
             })
@@ -2217,6 +2264,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 13,
             seq = 1,
         })
@@ -2240,6 +2288,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         }).ok)
@@ -2315,6 +2364,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
         }).ok)
@@ -2404,6 +2454,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-2",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 1,
         }).ok)
@@ -2461,6 +2512,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-3",
+            budget_ticks = 1000,
             session_id = 3,
             seq = 1,
         }).ok
@@ -2514,6 +2566,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-4",
+            budget_ticks = 1000,
             session_id = 4,
             seq = 1,
         }).ok
@@ -2683,6 +2736,7 @@ describe("agent service", function()
                 gate_node = "gate",
                 gate_service = "gate",
                 gate_boot = "boot-1",
+                budget_ticks = 1000,
                 session_id = sid,
                 seq = 1,
             })
@@ -2780,6 +2834,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 30,
             seq = 2,
         })
@@ -2812,6 +2867,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 40,
             seq = 3,
         })
@@ -2860,6 +2916,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
             topology_hash = "deadbeef",
@@ -2875,6 +2932,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 1,
             seq = 1,
             topology_hash = env.service.topology_hash,
@@ -2891,6 +2949,7 @@ describe("agent service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "boot-1",
+            budget_ticks = 1000,
             session_id = 2,
             seq = 2,
             topology_hash = "deadbeef",
@@ -2907,9 +2966,42 @@ describe("agent service", function()
             gate_boot = "boot-1",
             session_id = 2,
             seq = 2,
+            budget_ticks = 1000,
             topology_hash = env.service.topology_hash,
         })
         assert.is_true(ok_rec.ok)
         assert.are.equal("agent-shared-boot-xyz", ok_rec.game_boot)
+
+        -- 4. 缺少 budget_ticks 的登录与重连请求直接返回 BAD_REQUEST
+        local no_budget_login = env.service:login({}, {
+            player_id = "300001",
+            account = "topo_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 3,
+            seq = 3,
+        })
+        assert.is_false(no_budget_login.ok)
+        assert.are.equal(game_error.BAD_REQUEST, no_budget_login.code)
+
+        local no_budget_rec = env.service:reconnect({}, {
+            player_id = "300001",
+            resume_token = p.resume_token,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 3,
+            seq = 3,
+        })
+        assert.is_false(no_budget_rec.ok)
+        assert.are.equal(game_error.BAD_REQUEST, no_budget_rec.code)
+
+        -- 5. 未初始化 server_meta boot_id 时 agent 启动必须 fail-fast 抛错
+        server_meta.reset()
+        assert.error_matches(function()
+            setup_agent({ skip_boot_id = true })
+        end, "server_meta")
     end)
 end)

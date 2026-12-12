@@ -89,7 +89,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 
 - 每个连接建连时分配进程内单调递增的 `session_id`（`Session._state.next_session_id` 热修保活），**绝不直接拿操作系统会复用的 `fd` 当会话标识**，彻底消除 fd ABA 串流风险。
 - 状态转换：`connected` → `authing`（`begin_auth`）→ `online`（`bind_online`）→ `closed`（幂等 `mark_closed`）；任何认证失败回退到 `connected` 时均轮换 `session_id`（`cancel_auth` 保留原 `connected_at`），防止迟到帧串号或同连接重试自踢。
-- **`authing` 暂存与唯一结果返回路径**：`agent` 在登录/重连 RPC 返回值内直接携带控制帧（`LoginRes` / `ReconnectRes`）及有上限的初始/回放帧（超限溢流走 `deliver`）；网关在 `authing` 态收到 `deliver` 仅入有上限的 `pending_deliver` 暂存队列而不直接写套接字，待鉴权 RPC 确认成功后先切换 `online` 并按“控制帧/初始帧 → 暂存推送”顺序写出，失败或超时则丢弃暂存队列并轮换 `session_id`，确保同一登录请求绝不产生成功帧与错误帧矛盾。
+- **`authing` 暂存与唯一结果返回路径**：`agent` 在登录/重连 RPC 返回值内直接携带控制帧（`LoginRes` / `ReconnectRes`）及有上限的初始/回放帧（默认 512 KiB，超限溢流走 `deliver`）；网关在 `authing` 态收到 `deliver` 仅入有上限的 `pending_deliver` 暂存队列（默认 256 KiB，超限锁存溢出位维持严格 FIFO 前缀）而不直接写套接字，待鉴权 RPC 确认成功后先切换 `online` 并按“控制帧/初始帧 → 暂存推送”顺序写出，失败或超时则丢弃暂存队列并轮换 `session_id`，确保同一登录请求绝不产生成功帧与错误帧矛盾。**业务约束**：`on_login` 同步首推总量应控制在 RPC 采集上限（512 KiB）以内，海量列表数据（如大背包、邮件列表、排行榜）应改为客户端登录后按需分页拉取，避免超过网关暂存与回放环容量导致反复丢帧重登。
 - **写出失败主动断连**：`ws_gate` 在 `deliver` 或鉴权成功写出帧时若 `websocket.write` 返回失败，立即清理会话、通知 `agent` 解绑并异步关闭套接字，避免静默丢帧后继续写出后续帧造成客户端状态失步。
 - **在线心跳透传**：未登录连接的 `PingReq` 由 `ws_gate` 本地回复（`head_sid = 0`）；进入 `online` 态后，`PingReq` 直接转发给目标 `agent`，由 `agent` 刷新玩家活跃租约并返回携带 `head_sid = player.head_sid` 的 `PingRes(sid=0)`，供客户端及时发现尾帧丢失。
 - **断线通知仅为可选优化**：客户端关闭连接或鉴权中段断连时，`ws_gate` 尽力向目标 `agent` 发送 `disconnect` 以便尽快解绑会话；即使通知因网络故障或进程崩溃丢失，`agent` 侧单一活动租约也会在 `session_timeout_sec` 后自动回收，不依赖断线通知必达。
@@ -108,7 +108,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 
 ### 5.3 `gate_boot` 隔离与 `gate ↔ game` 健康探测
 
-- `ws_gate` 启动时用 CSPRNG 生成进程唯一 `boot_id`（`crypto.random_hex(16)`）；`game` 节点由 `game.server_meta.init()` 生成进程级共享 `game_boot` 写入 `datacenter`，供 `login` 与所有 `agent` 同源读取。`ws_gate` 鉴权完成时严格按**实际归属节点**比对 `game_boot`（支持多 `game` 节点健康转交登录而不误踢）。
+- `ws_gate` 启动时用 CSPRNG 生成进程唯一 `boot_id`（`crypto.random_hex(16)`）；`game` 节点由 `game.server_meta.init()` 生成进程级共享 `game_boot` 写入 `datacenter`，`login` 与所有 `agent` 启动时强断言同源读取。`ws_gate` 鉴权完成时强校验返回的 `game_boot` 并严格按**实际归属节点**比对（支持多 `game` 节点健康转交登录而不误踢）；若发现与本地探活缓存不一致，踢出本次会话并立即异步单飞探活刷新目标节点的 `game_boot`，缩短重启后的过渡窗口。
 - `ws_gate` 发给 `game` 的所有消息（`login`、`reconnect`、`client`、`disconnect`、`ping`）均携带 `(gate_node, gate_service, gate_boot, session_id)`；`agent` 回传的 `deliver`/`kick` 必须携带对应 `gate_boot`。
 - **重启隔离与集群重连（SB-002）**：若 `gate` 崩溃重启，`session_id` 从 `1` 重新计数，但新实例拥有全新 `boot_id`：
   - 旧 `agent` 在途延迟发往旧 `gate_boot` 的 `deliver`/`kick` 会被新 `ws_gate` 因 `gate_boot ~= self.boot_id` 直接静默丢弃，**绝不会串流到新玩家连接**。

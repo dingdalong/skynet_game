@@ -285,7 +285,7 @@ function Agent:init(params)
         self.server_version = ver
     end
 
-    self.game_boot = server_meta.get_boot_id() or crypto.random_hex(16)
+    self.game_boot = assert(server_meta.get_boot_id(), "agent 启动前必须先执行 server_meta.init()")
     self.topology_hash = route.topology_hash(self.config.topology)
 
     self.queue = KeyedQueue:new()
@@ -395,13 +395,10 @@ function Agent:_monotonic_sec()
     return skynet.now() / 100
 end
 
----@param budget_ticks integer?
+---@param budget_ticks integer
 ---@param started_at integer
----@return integer?
+---@return integer
 function Agent:_remaining_budget_ticks(budget_ticks, started_at)
-    if type(budget_ticks) ~= "number" then
-        return nil
-    end
     local elapsed = skynet.now() - started_at
     if elapsed < 0 then
         elapsed = 0
@@ -1069,8 +1066,15 @@ end
 ---@param req table
 ---@return table
 function Agent:login(_, req)
-    if type(req) ~= "table" or type(req.player_id) ~= "string" or req.player_id == "" then
-        return { ok = false, code = game_error.BAD_REQUEST, error = "invalid player_id" }
+    if
+        type(req) ~= "table"
+        or type(req.player_id) ~= "string"
+        or req.player_id == ""
+        or type(req.budget_ticks) ~= "number"
+        or math.type(req.budget_ticks) ~= "integer"
+        or req.budget_ticks < 1
+    then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "invalid login request" }
     end
     local pid = req.player_id
     if self.closing then
@@ -1085,8 +1089,7 @@ function Agent:login(_, req)
 
     local started_at = skynet.now()
     local budget_ticks = req.budget_ticks
-    local rem_initial = self:_remaining_budget_ticks(budget_ticks, started_at)
-    if rem_initial ~= nil and rem_initial <= 0 then
+    if self:_remaining_budget_ticks(budget_ticks, started_at) <= 0 then
         return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
     end
 
@@ -1103,8 +1106,7 @@ function Agent:login(_, req)
         if self.busy[pid] then
             return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
         end
-        local rem_enter = self:_remaining_budget_ticks(budget_ticks, started_at)
-        if rem_enter ~= nil and rem_enter <= 0 then
+        if self:_remaining_budget_ticks(budget_ticks, started_at) <= 0 then
             return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
         end
         self.busy[pid] = "logging_in"
@@ -1125,21 +1127,16 @@ function Agent:login(_, req)
 
         if is_new_loaded then
             local rem_db = self:_remaining_budget_ticks(budget_ticks, started_at)
-            if rem_db ~= nil and rem_db <= 0 then
+            if rem_db <= 0 then
                 return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
             end
-            local find_code, doc
-            if rem_db ~= nil and type(network_rpc.call_timeout) == "function" then
-                find_code, doc = network_rpc.call_timeout(
-                    ".database",
-                    math.min(DB_LOAD_TIMEOUT_TICKS, rem_db),
-                    "find_one",
-                    "players",
-                    { player_id = pid }
-                )
-            else
-                find_code, doc = network_rpc.call(".database", "find_one", "players", { player_id = pid })
-            end
+            local find_code, doc = network_rpc.call_timeout(
+                ".database",
+                math.min(DB_LOAD_TIMEOUT_TICKS, rem_db),
+                "find_one",
+                "players",
+                { player_id = pid }
+            )
             if find_code == base_error.timeout then
                 return { ok = false, code = game_error.SERVER_BUSY, error = "load player db timeout" }
             end
@@ -1190,8 +1187,7 @@ function Agent:login(_, req)
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
 
-        local rem_before_inbox = self:_remaining_budget_ticks(budget_ticks, started_at)
-        if rem_before_inbox ~= nil and rem_before_inbox <= 0 then
+        if self:_remaining_budget_ticks(budget_ticks, started_at) <= 0 then
             abort_new_player()
             return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
         end
@@ -1199,8 +1195,7 @@ function Agent:login(_, req)
         -- 先完成收件箱原子认领，再踢旧会话、绑定新会话并采集 LoginRes，避免让出期间产生副作用或提前发帧。
         local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
 
-        local rem_before_commit = self:_remaining_budget_ticks(budget_ticks, started_at)
-        if self.closing or (rem_before_commit ~= nil and rem_before_commit <= 0) then
+        if self.closing or self:_remaining_budget_ticks(budget_ticks, started_at) <= 0 then
             if is_new_loaded or self.players[pid] == player then
                 self:_settle_claimed_ops_on_abort(player, inbox_ops)
             end
@@ -1288,8 +1283,15 @@ end
 ---@param req table
 ---@return table
 function Agent:reconnect(_, req)
-    if type(req) ~= "table" or type(req.player_id) ~= "string" or req.player_id == "" then
-        return { ok = false, code = game_error.BAD_REQUEST, error = "invalid player_id" }
+    if
+        type(req) ~= "table"
+        or type(req.player_id) ~= "string"
+        or req.player_id == ""
+        or type(req.budget_ticks) ~= "number"
+        or math.type(req.budget_ticks) ~= "integer"
+        or req.budget_ticks < 1
+    then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "invalid reconnect request" }
     end
     local pid = req.player_id
     if self.closing then
@@ -1304,8 +1306,7 @@ function Agent:reconnect(_, req)
 
     local started_at = skynet.now()
     local budget_ticks = req.budget_ticks
-    local rem_initial = self:_remaining_budget_ticks(budget_ticks, started_at)
-    if rem_initial ~= nil and rem_initial <= 0 then
+    if self:_remaining_budget_ticks(budget_ticks, started_at) <= 0 then
         return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect timeout" }
     end
 
@@ -1322,8 +1323,7 @@ function Agent:reconnect(_, req)
         if self.busy[pid] then
             return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
         end
-        local rem_enter = self:_remaining_budget_ticks(budget_ticks, started_at)
-        if rem_enter ~= nil and rem_enter <= 0 then
+        if self:_remaining_budget_ticks(budget_ticks, started_at) <= 0 then
             return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect timeout" }
         end
         self.busy[pid] = "reconnecting"
@@ -1347,8 +1347,7 @@ function Agent:reconnect(_, req)
         -- 先完成收件箱原子认领，再复检前置条件、单调时钟租约、剩余预算并采集 ReconnectRes，避免让出期间产生副作用。
         local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
 
-        local rem_before_commit = self:_remaining_budget_ticks(budget_ticks, started_at)
-        if self.closing or (rem_before_commit ~= nil and rem_before_commit <= 0) then
+        if self.closing or self:_remaining_budget_ticks(budget_ticks, started_at) <= 0 then
             if self.players[pid] == player and player.state ~= "unloaded" then
                 self:_settle_claimed_ops_on_abort(player, inbox_ops)
             end

@@ -607,6 +607,7 @@ describe("gate node", function()
                     player_id = "100001",
                     game_node = "game",
                     agent_service = "agent_1",
+                    game_boot = "boot-game",
                     frames = { login_res },
                 }
             end,
@@ -677,6 +678,7 @@ describe("gate node", function()
                     player_id = "100002",
                     game_node = "game",
                     agent_service = "agent_2",
+                    game_boot = "boot-game",
                     frames = {
                         protocol.encode_response("LoginRes", {
                             player_id = "100002",
@@ -736,6 +738,7 @@ describe("gate node", function()
                     player_id = req.player_id,
                     game_node = target.node,
                     agent_service = "agent_1",
+                    game_boot = "boot-" .. target.node,
                     frames = {
                         protocol.encode_response("ReconnectRes", {
                             player_id = req.player_id,
@@ -1139,6 +1142,7 @@ describe("gate node", function()
                         player_id = req.player_id,
                         game_node = "game",
                         agent_service = "agent_1",
+                        game_boot = "boot-game",
                         frames = {
                             protocol.encode_response("ReconnectRes", {
                                 player_id = req.player_id,
@@ -1159,6 +1163,7 @@ describe("gate node", function()
                         player_id = "100042",
                         game_node = "game",
                         agent_service = "agent_2",
+                        game_boot = "boot-game",
                         frames = {
                             protocol.encode_response("LoginRes", {
                                 player_id = "100042",
@@ -1449,6 +1454,7 @@ describe("gate node", function()
                     player_id = "100201",
                     game_node = "game",
                     agent_service = "agent_1",
+                    game_boot = "boot-game",
                     frames = {
                         protocol.encode_response("LoginRes", {
                             player_id = "100201",
@@ -1721,7 +1727,27 @@ describe("gate node", function()
                         player_id = "100001",
                         game_node = "game",
                         agent_service = "agent_1",
+                        game_boot = "boot-game",
                     }
+                end
+                if mode == "missing_boot" then
+                    local frame = protocol.encode_response("LoginRes", {
+                        player_id = "100001",
+                        resume_token = "tok-noboot",
+                        server_version = "0.1.0",
+                        server_time = 1000,
+                        maintain_at = 0,
+                    }, req.seq, 0)
+                    return base_error.succ, {
+                        ok = true,
+                        player_id = "100001",
+                        game_node = "game",
+                        agent_service = "agent_1",
+                        frames = { frame },
+                    }
+                end
+                if mode == "reconnect_call_fail" then
+                    return base_error.call_fail
                 end
                 return base_error.succ, { ok = false, code = game_error.INTERNAL_ERROR }
             end,
@@ -1794,6 +1820,43 @@ describe("gate node", function()
         local taken = s4:take_pending_deliver()
         assert.are.same({ "1234" }, taken)
         assert.is_false(s4.pending_deliver_overflowed)
+
+        -- 5. RPC 返回 ok=true 但缺少 game_boot -> 拒绝绑定 online 并发送补偿 disconnect
+        mode = "missing_boot"
+        local s5 = h.connect_client(405)
+        local s5_old_id = s5.session_id
+        local sends_before_nb = #h.state.rpc_sends
+        h.service:_on_message(405, protocol.encode_request("LoginReq", { token = "t5" }, 11), "binary")
+        assert.are.equal("connected", s5.state)
+        assert.is_true(s5.session_id > s5_old_id)
+        local f_nb = protocol.decode_frame(h.state.sent_frames[#h.state.sent_frames].frame)
+        assert.are.equal(11, f_nb.seq)
+        assert.are.equal(game_error.INTERNAL_ERROR, f_nb.code)
+        assert.are.equal(sends_before_nb + 1, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[#h.state.rpc_sends].method)
+        assert.are.equal(s5_old_id, h.state.rpc_sends[#h.state.rpc_sends].args[5])
+
+        -- 6. ReconnectReq 遇 call_fail 同样发送四元组补偿 disconnect（覆盖 agent 提交后断链场景）
+        mode = "reconnect_call_fail"
+        local s6 = h.connect_client(406)
+        local s6_old_id = s6.session_id
+        local sends_before_rcf = #h.state.rpc_sends
+        h.service:_on_message(
+            406,
+            protocol.encode_request("ReconnectReq", {
+                player_id = "100006",
+                resume_token = "rt-6",
+                last_sid = 1,
+            }, 12),
+            "binary"
+        )
+        assert.are.equal("connected", s6.state)
+        assert.is_true(s6.session_id > s6_old_id)
+        assert.are.equal(sends_before_rcf + 1, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[#h.state.rpc_sends].method)
+        assert.are.equal("100006", h.state.rpc_sends[#h.state.rpc_sends].args[1])
+        assert.are.equal(s6_old_id, h.state.rpc_sends[#h.state.rpc_sends].args[5])
+        h.flush_forks()
     end)
 
     it("多 game 节点健康转交登录不误踢、仅同节点重启踢出，拓扑不一致完整隔离转发与跨节点新绑定", function()
@@ -1842,6 +1905,11 @@ describe("gate node", function()
                     -- 目标节点在 agent 绑定前已完成重启且探活已同步新 boot，returned_boot == current_boot 应正常放行
                     boot_by_node.game2 = "boot-game2-fresh"
                     h.service:_probe_game_node("game2")
+                    returned_boot = boot_by_node.game2
+                elseif auth_scenario == "restart_before_probe" then
+                    chosen_pid, chosen_node, chosen_svc = pid_on_game2, "game2", svc_on_game2
+                    -- 目标节点已重启为新 boot，但网关探活缓存仍滞留在旧 boot
+                    boot_by_node.game2 = "boot-game2-fast"
                     returned_boot = boot_by_node.game2
                 elseif auth_scenario == "route_to_mismatched" then
                     chosen_pid, chosen_node, chosen_svc = pid_on_game2, "game2", svc_on_game2
@@ -1930,6 +1998,20 @@ describe("gate node", function()
         assert.are.equal("game2", s_fresh.game_node)
         assert.are.equal(3, h.service.kicks_total.KICK_SERVER_RESTARTED)
         h.service:_cleanup_session(508, s_fresh, false)
+
+        -- 4.6. 节点重启且网关尚未到下次定时探活 -> 首次登录发现 boot 失配立即异步探活刷新，下一次登录立刻成功
+        auth_scenario = "restart_before_probe"
+        h.service.rr_cursor = 0
+        local s_fast1 = h.connect_client(509)
+        h.service:_on_message(509, protocol.encode_request("LoginReq", { token = "t" }, 1), "binary")
+        assert.are.equal("closed", s_fast1.state)
+        assert.are.equal("boot-game2-fast", h.service.game_liveness.game2.game_boot)
+        assert.are.equal(4, h.service.kicks_total.KICK_SERVER_RESTARTED)
+        local s_fast2 = h.connect_client(510)
+        h.service:_on_message(510, protocol.encode_request("LoginReq", { token = "t" }, 1), "binary")
+        assert.are.equal("online", s_fast2.state)
+        assert.are.equal("game2", s_fast2.game_node)
+        h.service:_cleanup_session(510, s_fast2, false)
 
         -- 5. 拓扑不一致（且伴随重启）-> 立即踢出既有会话、阻断残留在线转发，并拦截经健康入口 A 转交至异常节点 B 的新绑定
         local s_on_b = h.connect_client(505)
