@@ -25,6 +25,7 @@ local push = require("game.push")
 local audit = require("game.audit")
 local Gm = require("game.gm")
 local inbox = require("game.inbox")
+local payment = require("game.payment")
 
 local GATE_RECONNECT_GAP_SEC = 20
 local ONLINE_CACHE_REFRESH_SEC = 1
@@ -875,6 +876,8 @@ function Login:_register_gm_commands()
         { name = "player_cmd",    method = "_gm_player_cmd",    desc = "Invoke a registered module.gm command on a player" },
         { name = "inbox_enqueue", method = "_gm_inbox_enqueue", desc = "Enqueue an idempotent pending_ops item" },
         { name = "inbox_stuck",   method = "_gm_inbox_stuck",   desc = "List stuck claimed or failed pending_ops items" },
+        { name = "orders_stuck",  method = "_gm_orders_stuck",  desc = "List stuck claimed payment orders" },
+        { name = "order_reissue", method = "_gm_order_reissue", desc = "Reissue a stuck claimed payment order via mail" },
     }
     for i = 1, #specs do
         local spec = specs[i]
@@ -1608,6 +1611,92 @@ function Login:_gm_inbox_stuck(args)
             count = #items,
             items = items,
         },
+    }
+end
+
+---@param args table
+---@return table
+function Login:_gm_orders_stuck(args)
+    local stale_sec
+    if args.stale_sec ~= nil then
+        stale_sec = to_exact_integer(args.stale_sec)
+        if stale_sec == nil or stale_sec < 0 then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "stale_sec must be a non-negative integer" }
+        end
+    end
+    local limit
+    if args.limit ~= nil then
+        limit = to_exact_integer(args.limit)
+        if limit == nil or limit < 1 or limit > 200 then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "limit must be an integer in 1..200" }
+        end
+    end
+    local player_id = args.player_id
+    if player_id ~= nil and (type(player_id) ~= "string" or player_id == "") then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "player_id must be a non-empty string" }
+    end
+
+    local ok_list, rows_or_err = pcall(payment.list_stuck, {
+        stale_sec = stale_sec,
+        limit = limit,
+        player_id = player_id,
+        now = self:_wall_time_sec(),
+    })
+    if not ok_list then
+        log.failure("login", "gm_orders_stuck", tostring(rows_or_err))
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = tostring(rows_or_err) }
+    end
+
+    local rows = type(rows_or_err) == "table" and rows_or_err or {}
+    return {
+        ok = true,
+        result = {
+            count = #rows,
+            items = rows,
+        },
+    }
+end
+
+---@param args table
+---@param ctx table?
+---@return table
+function Login:_gm_order_reissue(args, ctx)
+    local order_id = args.order_id
+    if type(order_id) ~= "string" or order_id == "" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "order_id required" }
+    end
+
+    local ok_reissue, res_or_err = payment.reissue_stuck(order_id, function(order_doc)
+        local code = network_rpc.call_no_timeout(".mail", "send", order_doc.player_id, {
+            biz_key = "order:" .. order_doc.order_id,
+            title = "充值补发邮件",
+            content = "您的充值商品已补发，请查收附件。",
+            attachments = order_doc.rewards or {},
+            source = "payment",
+        })
+        if code ~= base_error.succ then
+            return false, "mail_send_failed:" .. tostring(code)
+        end
+        return true
+    end, {
+        actor = (type(ctx) == "table" and ctx.actor) or "gm",
+        now = self:_wall_time_sec(),
+    })
+
+    if not ok_reissue then
+        local err_str = tostring(res_or_err)
+        if err_str == "order_not_found" then
+            return { ok = false, code = game_error.NOT_FOUND, error = err_str }
+        end
+        if err_str:find("^order_not_claimed:") then
+            return { ok = false, code = game_error.BAD_REQUEST, error = err_str }
+        end
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = err_str }
+    end
+
+    return {
+        ok = true,
+        result = res_or_err,
     }
 end
 

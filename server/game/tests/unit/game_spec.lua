@@ -220,6 +220,7 @@ describe("game config and main", function()
             { "launch",             "redis.base",    1, nil,                       ".redis" },
             { "server_meta.init" },
             { "launch",             "mail",          1, nil,                       ".mail" },
+            { "launch",             "http_client",   1, nil,                       ".http_client" },
             { "launch_indexed",     "agent",         2, nil },
             { "launch",             "login",         1, nil,                       ".login" },
             { "nodes.open",         19002 },

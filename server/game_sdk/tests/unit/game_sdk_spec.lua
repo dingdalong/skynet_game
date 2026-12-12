@@ -211,12 +211,13 @@ describe("game_sdk", function()
         assert.is_true(GameDB.known_collections.pending_ops)
         assert.is_true(GameDB.known_collections.server_meta)
         assert.is_true(GameDB.known_collections.mails)
+        assert.is_true(GameDB.known_collections.orders)
 
         local instance = GameDB:new()
         instance:init()
         assert.is_true(instance.enforce_known_collections)
 
-        -- 6 次 create + 4 次 createIndexes（players, accounts, pending_ops, mails）
+        -- 7 次 create + 5 次 createIndexes（players, accounts, pending_ops, mails, orders）
         local created_collections = {}
         local indexed_collections = {}
         for _, call in ipairs(commands_called) do
@@ -232,9 +233,14 @@ describe("game_sdk", function()
         assert.is_true(created_collections.pending_ops)
         assert.is_true(created_collections.server_meta)
         assert.is_true(created_collections.mails)
+        assert.is_true(created_collections.orders)
 
+        assert.are.equal(2, #indexed_collections.players)
         assert.are.equal("player_id", indexed_collections.players[1].name)
         assert.is_true(indexed_collections.players[1].unique)
+        assert.are.equal("name_partial_unique", indexed_collections.players[2].name)
+        assert.is_true(indexed_collections.players[2].unique)
+        assert.are.same({ name = { ["$type"] = "string" } }, indexed_collections.players[2].partialFilterExpression)
         assert.are.equal(2, #indexed_collections.accounts)
         assert.are.equal("account", indexed_collections.accounts[1].name)
         assert.is_true(indexed_collections.accounts[1].unique)
@@ -261,6 +267,10 @@ describe("game_sdk", function()
         assert.are.equal("biz_key_unique", indexed_collections.mails[3].name)
         assert.is_true(indexed_collections.mails[3].unique)
         assert.are.same({ biz_key = { ["$type"] = "string" } }, indexed_collections.mails[3].partialFilterExpression)
+
+        assert.are.equal(2, #indexed_collections.orders)
+        assert.are.equal("player_created", indexed_collections.orders[1].name)
+        assert.are.equal("status_claimed_at", indexed_collections.orders[2].name)
 
         assert.is_nil(GameDB.commands.delete_many)
         assert.is_true(GameDB.commands.update_many_fields)

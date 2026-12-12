@@ -19,6 +19,7 @@ node.init(function(instance)
     end
     server_meta.init()
     instance:launch("mail", 1, nil, ".mail")
+    instance:launch("http_client", 1, nil, ".http_client")
     instance:launch_indexed("agent", config.topology.agents_per_game)
     instance:launch("login", 1, nil, ".login")
     nodes.open(config.cluster.port)

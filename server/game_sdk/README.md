@@ -12,6 +12,7 @@
 | GM、管理 HTTP、审计与指标 | `admin` HTTP、`game.signed_request`、13 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](docs/gm-admin-and-metrics.md) |
 | 配表热载与离线收件箱 | `game.datatable`（两段式跨表 `datacheck` + `sharetable` + `multicast`）与 `game.inbox`（`pending_ops` 至多一次原子认领与滞留对账） | [datatable-and-inbox.md](docs/datatable-and-inbox.md) |
 | 玩法核心基础包 | `game.uuid` / `quota` / `cooldown` / `server_meta` / `condition` / `item_util` / `drop` / `mail` / `economy` / `alert` 与 `.mail` / `.alert` 服务 | [gameplay-core.md](docs/gameplay-core.md) |
+| 出站 HTTP、商业化与风控 | `.http_client`（SB-005 Sidecar 代理）、`game.payment`（验签与防重订单账本）、`game.text`（`lua-utf8` + 外部敏感词）、`game.name_registry` 与 `game.profile_cache` | [external-and-commerce.md](docs/external-and-commerce.md) |
 
 ## 能力与源码入口
 
@@ -36,6 +37,10 @@
 | 个人邮件逻辑库（`biz_key` 幂等发送与原子防重领奖） | `require("game.mail")` | [mail.lua](src/lualib/game/mail.lua) |
 | 三段式事务经济门面（合并 → 校验 → 执行 + 审计 + 溢出邮发） | `require("game.economy")` | [economy.lua](src/lualib/game/economy.lua) |
 | 节点级去重告警钩子安装与主动上报 | `require("game.alert")` | [alert.lua](src/lualib/game/alert.lua) |
+| 支付验签（HMAC/RSA/ECDSA）、AES-GCM 解密与防重订单账本 | `require("game.payment")` | [payment.lua](src/lualib/game/payment.lua) |
+| `lua-utf8` 文本宽度/控制符校验与外部 HTTP 敏感词审核 | `require("game.text")` | [text.lua](src/lualib/game/text.lua) |
+| Redis 缓存占坑 + `players.name` 部分唯一索引四步改名 | `require("game.name_registry")` | [name_registry.lua](src/lualib/game/name_registry.lua) |
+| Redis `MGET`/`MSETEX` 离线玩家名片缓存与索引回源 | `require("game.profile_cache")` | [profile_cache.lua](src/lualib/game/profile_cache.lua) |
 | 服级与玩家级 GM 命令注册表（自带审计） | `require("game.gm")` | [gm.lua](src/lualib/game/gm.lua) |
 | 逻辑时钟与 `datacenter + multicast` 全服务偏移同步 | `require("game.clock")` | [clock.lua](src/lualib/game/clock.lua) |
 | 纯整数日历（日/周/月、开服天数、跨期起点与显式时区日期解析） | `require("game.calendar")` | [calendar.lua](src/lualib/game/calendar.lua) |
@@ -44,9 +49,10 @@
 | 离线/延迟操作幂等投递箱（`pending_ops`） | `require("game.inbox")` | [inbox.lua](src/lualib/game/inbox.lua) |
 | 结构化 JSON 审计日志门面 | `require("game.audit")` | [audit.lua](src/lualib/game/audit.lua) |
 | BSON 键转换与安全存档结构校验 | `require("game.bson_util")` | [bson_util.lua](src/lualib/game/bson_util.lua) |
-| MongoDB 游戏库子类（预建 `players`/`accounts`/`counters`/`pending_ops`/`server_meta`/`mails` 索引与 dev 集合守卫） | `database.game` | [game.lua](src/service/database/game.lua) |
+| MongoDB 游戏库子类（预建 `players`/`accounts`/`counters`/`pending_ops`/`server_meta`/`mails`/`orders` 索引与 dev 集合守卫） | `database.game` | [game.lua](src/service/database/game.lua) |
 | 节点个人邮件服务（`.mail`） | `mail` | [init.lua](src/service/mail/init.lua) |
 | 节点去重限流告警服务（`.alert`） | `alert` | [init.lua](src/service/alert/init.lua) |
+| 节点出站 HTTP 服务（`.http_client`，限并发、幂等重试与 SB-005 Sidecar 代理） | `http_client` | [init.lua](src/service/http_client/init.lua) |
 | 节点管理 HTTP 服务（`/healthz`、`/metrics` 单飞缓存与签名 `POST /gm/:command`） | `admin` | [init.lua](src/service/admin/init.lua) |
 
 ## 构建与测试

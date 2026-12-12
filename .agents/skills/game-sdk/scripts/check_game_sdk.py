@@ -25,6 +25,8 @@ GETENV_ALLOWED = {"server/game_sdk/src/lualib/game/config.lua"}
 
 WEBSOCKET_RE = re.compile(r"\bhttp\.websocket\b")
 WEBSOCKET_ALLOWED_PREFIXES = ("server/gate/src/",)
+HTTPC_RE = re.compile(r"\bhttp\.httpc\b")
+HTTPC_ALLOWED_PREFIXES = ("server/game_sdk/src/service/http_client/",)
 
 GATE_DELIVER_KICK_ALLOWED_PREFIXES = (
     "server/game/src/service/agent/",
@@ -48,6 +50,7 @@ SKYNET_SLEEP_RE = re.compile(r"\bskynet\.sleep\s*\(")
 PRINT_CALL_RE = re.compile(r"(?:^|[^.\w:]|\b_G\.)print\s*\(")
 DATABASE_ADDR_RE = re.compile(r"""["']\.database["']""")
 REDIS_ADDR_RE = re.compile(r"""["']\.redis["']""")
+HTTP_CLIENT_ADDR_RE = re.compile(r"""["']\.http_client["']""")
 OS_TIME_RE = re.compile(r"\bos\.time\s*\(")
 
 
@@ -252,6 +255,7 @@ def check_redlines(errors: list[str]) -> int:
             code_lines = code_text.splitlines()
 
             allow_ws = rel_repo.startswith(WEBSOCKET_ALLOWED_PREFIXES)
+            allow_httpc = rel_repo.startswith(HTTPC_ALLOWED_PREFIXES)
             in_player_module = rel_repo.startswith(PLAYER_MODULES_PREFIX)
             allow_gate_direct = rel_repo.startswith(GATE_DELIVER_KICK_ALLOWED_PREFIXES) and not in_player_module
             rpc_calls = iter_rpc_calls(code_text) if not allow_gate_direct else []
@@ -269,6 +273,10 @@ def check_redlines(errors: list[str]) -> int:
                 if not allow_ws and WEBSOCKET_RE.search(code_line):
                     errors.append(
                         f"禁止在 server/gate/src/ 之外引用 http.websocket: {rel_repo}:{lineno}: {raw_line}"
+                    )
+                if not allow_httpc and HTTPC_RE.search(code_line):
+                    errors.append(
+                        f"禁止绕过 .http_client 直接调用 http.httpc（规避 SB-005 证书与同步 DNS 风险）: {rel_repo}:{lineno}: {raw_line}"
                     )
                 if not allow_gate_direct and AT_GATE_RE.search(code_line):
                     errors.append(
@@ -295,6 +303,10 @@ def check_redlines(errors: list[str]) -> int:
                     if REDIS_ADDR_RE.search(code_line):
                         errors.append(
                             f"禁止在玩家模块内直接访问 .redis（请经公共门面或在非队列服务调用）: {rel_repo}:{lineno}: {raw_line}"
+                        )
+                    if HTTP_CLIENT_ADDR_RE.search(code_line):
+                        errors.append(
+                            f"禁止在玩家模块内同步访问 .http_client（外部 HTTP 须放 keyed_queue 外调用）: {rel_repo}:{lineno}: {raw_line}"
                         )
                     if OS_TIME_RE.search(code_line):
                         errors.append(

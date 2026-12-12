@@ -97,6 +97,8 @@ local function setup_login(opts)
     local now_sec = opts.now_sec or 1700000000
     local monotonic_ticks = 1000
     local accounts = opts.accounts or {}
+    local orders = opts.orders or {}
+    local mail_sends = {}
     local next_pid_num = 100000
     local online_total = opts.online_total or 0
     local agent_calls = {}
@@ -285,6 +287,22 @@ local function setup_login(opts)
                     end
                     return base_error.succ, true
                 end
+                if target == ".database" and cmd == "find" then
+                    local col, filter = ...
+                    if col == "orders" then
+                        local rows = {}
+                        for _, doc in pairs(orders) do
+                            if
+                                doc.status == filter.status
+                                and (doc.claimed_at or 0) <= filter.claimed_at["$lte"]
+                                and (filter.player_id == nil or doc.player_id == filter.player_id)
+                            then
+                                rows[#rows + 1] = table.deep_copy(doc)
+                            end
+                        end
+                        return base_error.succ, rows
+                    end
+                end
                 agent_calls[#agent_calls + 1] = { target = target, cmd = cmd, args = table.pack(...) }
                 if cmd == "login" and agent_login_hook then
                     return agent_login_hook(target, ...)
@@ -306,6 +324,9 @@ local function setup_login(opts)
                 end
                 if target == ".database" and cmd == "find_one" then
                     local col, filter = ...
+                    if col == "orders" then
+                        return base_error.succ, orders[filter._id] and table.deep_copy(orders[filter._id]) or nil
+                    end
                     assert.are.equal("accounts", col)
                     if db_find_hook then
                         db_find_hook(filter)
@@ -319,6 +340,22 @@ local function setup_login(opts)
                         end
                     end
                     return base_error.succ, nil
+                end
+                if target == ".database" and cmd == "find" then
+                    local col, filter = ...
+                    if col == "orders" then
+                        local rows = {}
+                        for _, doc in pairs(orders) do
+                            if
+                                doc.status == filter.status
+                                and (doc.claimed_at or 0) <= filter.claimed_at["$lte"]
+                                and (filter.player_id == nil or doc.player_id == filter.player_id)
+                            then
+                                rows[#rows + 1] = table.deep_copy(doc)
+                            end
+                        end
+                        return base_error.succ, rows
+                    end
                 end
                 agent_calls[#agent_calls + 1] = { target = target, cmd = cmd, args = table.pack(...) }
                 if cmd == "login" and agent_login_hook then
@@ -341,7 +378,21 @@ local function setup_login(opts)
                 return base_error.succ, true
             end,
             call_no_timeout = function(target, cmd, col, arg1, arg2)
+                if target == ".mail" and cmd == "send" then
+                    mail_sends[#mail_sends + 1] = { player_id = col, spec = table.deep_copy(arg1) }
+                    return base_error.succ, { _id = "m-" .. #mail_sends }
+                end
                 assert.are.equal(".database", target)
+                if cmd == "update_fields" and col == "orders" then
+                    local d = orders[arg1._id]
+                    if d and d.status == arg1.status then
+                        for k, v in pairs(arg2) do
+                            d[k] = v
+                        end
+                        return base_error.succ, 1
+                    end
+                    return base_error.succ, 0
+                end
                 if cmd == "find_and_modify" and col == "counters" then
                     local inc = (arg1 and arg1.update and arg1.update["$inc"] and arg1.update["$inc"].next_id) or 100
                     next_pid_num = next_pid_num + inc
@@ -403,6 +454,8 @@ local function setup_login(opts)
         reload_calls = reload_calls,
         redis_locks = redis_locks,
         redis_calls = redis_calls,
+        orders = orders,
+        mail_sends = mail_sends,
         set_now = function(ts)
             now_sec = ts
         end,
@@ -1278,5 +1331,51 @@ describe("login service", function()
         local r_prod_force = env.service:gm_execute({}, "set_open_time", { open_time = 1704153600, force = true })
         assert.is_true(r_prod_force.ok)
         assert.are.equal(1704153600, server_meta.get_open_time())
+    end)
+
+    it("GM orders_stuck 与 order_reissue 支持滞留支付订单查询与幂等邮件补发", function()
+        local env = setup_login({
+            now_sec = 1710000500,
+            orders = {
+                ["ord-stuck-1"] = {
+                    _id = "ord-stuck-1",
+                    order_id = "ord-stuck-1",
+                    player_id = "100001",
+                    product_id = "sku_60",
+                    amount_cents = 600,
+                    rewards = { { id = 1002, count = 60 } },
+                    status = "claimed",
+                    claimed_at = 1710000000,
+                },
+                ["ord-done-1"] = {
+                    _id = "ord-done-1",
+                    order_id = "ord-done-1",
+                    player_id = "100001",
+                    status = "done",
+                    claimed_at = 1710000000,
+                },
+            },
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        local r_stuck = env.service:gm_execute({}, "orders_stuck", { stale_sec = 60 })
+        assert.is_true(r_stuck.ok)
+        assert.are.equal(1, r_stuck.result.count)
+        assert.are.equal("ord-stuck-1", r_stuck.result.items[1].order_id)
+
+        -- 对已完成的订单拒绝补发
+        local r_done = env.service:gm_execute({}, "order_reissue", { order_id = "ord-done-1" })
+        assert.is_false(r_done.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_done.code)
+
+        -- 对滞留 claimed 订单触发幂等邮件补发（biz_key = "order:ord-stuck-1"）并翻 done
+        local r_reissue = env.service:gm_execute({}, "order_reissue", { order_id = "ord-stuck-1" })
+        assert.is_true(r_reissue.ok)
+        assert.are.equal("done", env.orders["ord-stuck-1"].status)
+        assert.are.equal(1, #env.mail_sends)
+        assert.are.equal("order:ord-stuck-1", env.mail_sends[1].spec.biz_key)
     end)
 end)

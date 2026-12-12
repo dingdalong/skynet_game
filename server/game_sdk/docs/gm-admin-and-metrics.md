@@ -68,9 +68,9 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 
 ---
 
-## 三、13 条内置服级 GM 命令清单
+## 三、15 条内置服级 GM 命令清单
 
-`game` 节点的 `.login` 服务在启动期通过 `game.gm` 注册了全部 13 条服级命令，经 `POST /gm/<command>` 调用，每次执行无论成功或失败均由 `game.gm:execute_server` 自动记录 `audit` 审计事件：
+`game` 节点的 `.login` 服务在启动期通过 `game.gm` 注册了全部 15 条服级命令，经 `POST /gm/<command>` 调用，每次执行无论成功或失败均由 `game.gm:execute_server` 自动记录 `audit` 审计事件：
 
 | # | 命令名 | 请求体 JSON 参数 | 行为与结果 |
 | --- | --- | --- | --- |
@@ -87,6 +87,8 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | 11 | `player_cmd` | `{ player_id, command, args? }` | 路由到目标 `agent:player_gm` 对在线/宽限期玩家执行模块注册的 `module.gm` 命令（支持 `"cmd"` 或 `"<mod>.<cmd>"`） |
 | 12 | `inbox_enqueue` | `{ player_id, kind, id?, payload?, ttl_sec? }` | 调用 `game.inbox.enqueue` 幂等写入 `pending_ops`（`$setOnInsert` 置 `status="pending"`，未传 `id` 时自动生成 `"gm-" .. random_hex(16)`），仅首次创建或仍为 `pending` 时唤醒目标 `agent`，返回 `{ id, player_id, kind, created, status }` |
 | 13 | `inbox_stuck` | `{ stale_sec?, limit?, player_id?, status? }` | 只读调用 `game.inbox.list_stuck` 排查滞留 `claimed`（默认超过 60s）或 `failed` 的收件箱条目（`limit` 默认 50、上限 200），返回 `{ count, items }` 供对账与人工补发 |
+| 14 | `orders_stuck` | `{ stale_sec?, limit?, player_id? }` | 只读调用 `game.payment.list_stuck` 排查滞留 `claimed` 的支付订单（走 `(status, claimed_at)` 索引），返回 `{ count, items }` 供对账 |
+| 15 | `order_reissue` | `{ order_id }` | 人工核实滞留 `claimed` 订单后调用 `game.payment.reissue_stuck` 通过幂等 `biz_key = "order:" .. order_id` 个人邮件补发并翻为终态 `done` |
 
 ---
 
@@ -119,6 +121,8 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 - `inbox_done`：玩家档落盘成功后收件箱条目批量翻为终态 `done`（`player_id`、`op_ids`、`count`）
 - `economy_change`：三段式经济事务扣费/发奖/溢出记录（`player_id`、`reason`、`biz_id`、`costs`、`grants`、`overflow`、`overflow_mail_biz_key`）
 - `mail_sent` / `mail_claimed` / `overflow_mail_dispatched`：个人邮件发送、原子领取与玩家档落盘后溢出补发全链路留痕
+- `payment_paid` / `payment_claimed` / `payment_done` / `payment_reissued`：支付订单入账、原子认领、发货完成与 GM 补发全链路留痕
+- `player_rename`：玩家唯一改名成功留痕（`player_id`、`old_name`、`new_name`）
 
 ---
 
@@ -153,3 +157,4 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | `agent` | `agent_saves_total` | counter | `service`, `status` | 玩家存盘尝试次数（`status` 仅 `"ok"` / `"fail"`） |
 | `mail` | `mail_sent_total` / `mail_claimed_total` | counter | `service` | 个人邮件累计创建数与原子领取数 |
 | `alert` | `alert_received_total` / `alert_sent_total` / `alert_suppressed_total` | counter | `service`, `reason` | 告警接收、去重发送与按 `dedup`/`rate` 抑制计数 |
+| `http_client` | `http_client_inflight` / `http_client_requests_total` / `http_client_errors_total` | gauge / counter | `service` | 出站 HTTP 当前并发在途数、累计请求数与失败数 |

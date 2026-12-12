@@ -15,6 +15,7 @@ Database.known_collections = {
     pending_ops = true,
     server_meta = true,
     mails = true,
+    orders = true,
 }
 
 Database.collection_order = {
@@ -24,6 +25,7 @@ Database.collection_order = {
     "pending_ops",
     "server_meta",
     "mails",
+    "orders",
 }
 
 Database.commands = setmetatable({
@@ -52,6 +54,12 @@ function Database:init()
 
     self:ensure_indexes("players", {
         { key = { { "player_id", 1 } }, name = "player_id", unique = true },
+        {
+            key = { { "name", 1 } },
+            name = "name_partial_unique",
+            unique = true,
+            partialFilterExpression = { name = { ["$type"] = "string" } },
+        },
     })
     self:ensure_indexes("accounts", {
         { key = { { "account", 1 } },   name = "account",   unique = true },
@@ -77,6 +85,10 @@ function Database:init()
             unique = true,
             partialFilterExpression = { biz_key = { ["$type"] = "string" } },
         },
+    })
+    self:ensure_indexes("orders", {
+        { key = { { "player_id", 1 }, { "created_at", -1 } }, name = "player_created" },
+        { key = { { "status", 1 }, { "claimed_at", 1 } },     name = "status_claimed_at" },
     })
 end
 

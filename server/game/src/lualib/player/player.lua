@@ -40,6 +40,7 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@class game.PlayerOptions
 ---@field player_id string
 ---@field account string
+---@field name string?
 ---@field is_gm boolean?
 ---@field registry game.PlayerRegistry
 ---@field agent table?
@@ -53,6 +54,7 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field new fun(self: game.Player, opts: game.PlayerOptions): game.Player
 ---@field player_id string
 ---@field account string
+---@field name string?
 ---@field is_gm boolean
 ---@field registry game.PlayerRegistry
 ---@field agent table?
@@ -162,6 +164,7 @@ function Player:ctor(opts)
 
     self.player_id = opts.player_id
     self.account = opts.account or ""
+    self.name = nil
     self.is_gm = opts.is_gm == true
     self.registry = opts.registry
     self.agent = opts.agent
@@ -426,6 +429,7 @@ function Player:load(doc)
     assert(type(doc) == "table", "玩家存档文档必须是 table")
     local now = clock.now()
     self.account = doc.account or self.account
+    self.name = type(doc.name) == "string" and doc.name or nil
     self.created_at = doc.created_at or now
     self.last_login_at = doc.last_login_at or 0
     self.last_day_index = doc.last_day_index or calendar.day_index(self.created_at, self.config.calendar)

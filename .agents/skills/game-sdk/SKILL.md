@@ -19,9 +19,10 @@ metadata:
 | 客户端协议契约（16B 帧头、FNV-1a ID、`ErrorCode` 真源、重连补帧、上行幂等、WS 子协议怪癖） | [proto/README.md](../../../proto/README.md) · [proto/schema.proto](../../../proto/schema.proto) |
 | 协议编解码、路由（`game.route`）、推送（`game.push`）、跨玩家调用（`game.player_call`）与 `ws_gate` | [protocol-and-push.md](../../../server/game_sdk/docs/protocol-and-push.md) |
 | 配置红线、鉴权/发号、`login` + `agent×N`、玩家模块生命周期、`<close>` 忙守卫、增量存盘、BSON 与跨天 | [player-and-modules.md](../../../server/game_sdk/docs/player-and-modules.md) |
-| `admin` HTTP（`19201`/`19202`）、HMAC 签名、13 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](../../../server/game_sdk/docs/gm-admin-and-metrics.md) |
+| `admin` HTTP（`19201`/`19202`）、HMAC 签名、15 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](../../../server/game_sdk/docs/gm-admin-and-metrics.md) |
 | 配表热重载（两段式 `game.datatable` + `datacheck`）与离线收件箱（`game.inbox` + `pending_ops`） | [datatable-and-inbox.md](../../../server/game_sdk/docs/datatable-and-inbox.md) |
 | 玩法核心基础包（`game.uuid`/`quota`/`cooldown`/`server_meta`/`condition`/`item_util`/`drop`/`mail`/`economy`/`alert`） | [gameplay-core.md](../../../server/game_sdk/docs/gameplay-core.md) |
+| 出站 HTTP（`.http_client`）、支付防重账本（`game.payment`）、外部审核与缓存式改名（`game.text`/`name_registry`）、名片缓存（`game.profile_cache`） | [external-and-commerce.md](../../../server/game_sdk/docs/external-and-commerce.md) |
 | `game_sdk` 全部模块清单、构建测试与预制环境离线打包 | [server/game_sdk/README.md](../../../server/game_sdk/README.md) · [README.md](../../../README.md) |
 
 ## 2. 放业务节点、`game_sdk` 还是回流 `skynet_base`？
@@ -34,8 +35,8 @@ metadata:
 
 - **零联网业务构建**：`game_sdk` 与全部游戏节点 Dockerfile 严禁外网下载（`BUILD_NETWORK=none`）；专属系统依赖统一沉入 `server/env/Dockerfile`。
 - **配置与管道**：除 `etc/cfg/` 与 `game/config.lua` 外禁用 `os.getenv` / `skynet.getenv`；全仓禁用 `socket.bind`（SB-004）。
-- **网关与推送隔离**：`http.websocket` 仅限 `server/gate/src/`；直接向 `@gate` 发送 `deliver` / `kick` 仅限 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/`。
-- **玩家模块禁令（`server/game/src/lualib/player/modules/`）**：禁用裸 `skynet.call`、裸 `skynet.sleep(`、`print(`、直接访问 `".database"` / `".redis"` 与 `os.time(`（业务时间一律走 `game.clock.now()`）；配表必须即时 `datatable.get()` 严禁缓存；严禁对自身同步调用 `player_call.call`；整数键映射落盘前须走 `bson_util.to_string_keys`。
+- **网关、出站 HTTP 与推送隔离**：`http.websocket` 仅限 `server/gate/src/`；`http.httpc` 仅限 `server/game_sdk/src/service/http_client/`（公网 HTTPS/域名须走 Sidecar 代理规避 SB-005）；直接向 `@gate` 发送 `deliver` / `kick` 仅限 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/`。
+- **玩家模块禁令（`server/game/src/lualib/player/modules/`）**：禁用裸 `skynet.call`、裸 `skynet.sleep(`、`print(`、直接访问 `".database"` / `".redis"` / `".http_client"` 与 `os.time(`（业务时间一律走 `game.clock.now()`）；配表必须即时 `datatable.get()` 严禁缓存；严禁对自身同步调用 `player_call.call`；整数键映射落盘前须走 `bson_util.to_string_keys`。
 
 ---
 
@@ -267,6 +268,62 @@ self.tracker:add("quest_spend", {
     filter = { item_id = 1 },
     target = 500,
 })
+```
+
+### 配方 9：外部 HTTP 敏感词审核与四步缓存式唯一改名（放 `keyed_queue` 外）
+
+```lua
+-- 在非玩家队列服务或 agent 队列外调用，绝不在玩家模块内同步调 .http_client
+local NameRegistry = require("game.name_registry")
+
+local ok, err = NameRegistry.rename(player_id, new_name, {
+    old_name = old_name,
+    censor_opts = { url = "http://127.0.0.1:18080/censor", fail_policy = "open" },
+    precheck_fn = function()
+        -- 只读检查改名卡是否足够（先不扣费）
+        return has_rename_card(player_id), "no_rename_card"
+    end,
+    commit_fn = function(final_name)
+        -- 最后进入玩家 keyed_queue 复检扣卡并更新内存 player.name
+        return commit_rename_in_queue(player_id, final_name)
+    end,
+    rollback_fn = function()
+        -- 极端 DB 唯一索引冲突时退回改名卡与旧名
+        rollback_rename_in_queue(player_id, old_name)
+    end,
+})
+```
+
+### 配方 10：支付回调防重发货与离线名片缓存
+
+```lua
+-- A. 支付回调服务：先验签 -> deliver_order 原子防重发货（经 .mail 幂等发奖）
+local Payment = require("game.payment")
+local network_rpc = require("network.rpc")
+
+local sig_ok = Payment.verify_callback({
+    alg = "rsa_sha256",
+    key = channel_pub_pem,
+    payload = raw_body,
+    signature = sig_b64,
+    signature_encoding = "base64",
+})
+if sig_ok then
+    Payment.deliver_order(order_spec, function(order_doc)
+        local code = network_rpc.call_no_timeout(".mail", "send", order_doc.player_id, {
+            biz_key = "order:" .. order_doc.order_id,
+            title = "充值到账",
+            content = "感谢支持，请查收附件。",
+            attachments = order_doc.rewards,
+            source = "payment",
+        })
+        return code == 0
+    end)
+end
+
+-- B. 批量离线玩家名片（Redis MGET 命中直返，未命中按 player_id 索引回源并 MSETEX）
+local ProfileCache = require("game.profile_cache")
+local profiles = ProfileCache.get_many({ "100001", "100002" })
 ```
 
 ---
