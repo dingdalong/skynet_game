@@ -565,40 +565,49 @@ describe("gate node", function()
         assert.is_nil(h.service.sessions_by_fd[22])
     end)
 
-    it("authing 期间放行 deliver、校验 gate_boot、拦截并发请求，成功后转发业务包", function()
+    it("authing 期间暂存 deliver、校验 gate_boot、拦截并发请求，确认成功后按序释放并转发业务包", function()
         local h
+        local login_res
+        local push_during_auth
         h = setup_gate({
             rpc_call_handler = function(target, method, req)
                 assert.are.equal("game", target.node)
                 assert.are.equal("@login", target.service)
                 assert.are.equal("login", method)
+                assert.are.equal(1000, req.budget_ticks)
 
                 -- authing 期间收到并发业务请求 -> 立即返回 BUSY
                 local concurrent = protocol.encode_request("EchoReq", { message = "early" }, 2)
                 h.service:_on_message(30, concurrent, "binary")
 
                 -- 错误 gate_boot 的 deliver 必须被静默丢弃
-                local login_res = protocol.encode_response("LoginRes", {
+                login_res = protocol.encode_response("LoginRes", {
                     player_id = "100001",
                     resume_token = "rtok",
                     server_version = "0.1.0",
                     server_time = 1000,
                     maintain_at = 0,
                 }, req.seq, 0)
+                push_during_auth = protocol.encode_push("NoticePush", {
+                    from_player_id = "sys",
+                    message = "after-login",
+                }, 1)
                 assert.is_false(h.service:deliver({}, "wrong-boot", {
-                    { session_id = req.session_id, frame = login_res },
+                    { session_id = req.session_id, frame = push_during_auth },
                 }))
 
-                -- 正确 gate_boot 在 authing 窗口投递 LoginRes 必须成功下发
+                -- 正确 gate_boot 在 authing 窗口投递的推送必须先暂存，确认 RPC 成功后才按序下发
                 assert.is_true(h.service:deliver({}, h.service.boot_id, {
-                    { session_id = req.session_id, frame = login_res },
+                    { session_id = req.session_id, frame = push_during_auth },
                 }))
+                assert.are.equal(1, #h.state.sent_frames) -- 仅有并发 BUSY 错误帧，推送尚未写出
 
                 return base_error.succ, {
                     ok = true,
                     player_id = "100001",
                     game_node = "game",
                     agent_service = "agent_1",
+                    frames = { login_res },
                 }
             end,
         })
@@ -613,8 +622,8 @@ describe("gate node", function()
         }, 1)
         h.service:_on_message(session.fd, login_frame, "binary")
 
-        -- 并发 EchoReq 收到 BUSY，随后 authing 期间下发的 LoginRes 完整送达
-        assert.are.equal(2, #h.state.sent_frames)
+        -- 并发 EchoReq 收到 BUSY，确认成功后先发 LoginRes 再按序释放 authing 期间暂存的推送
+        assert.are.equal(3, #h.state.sent_frames)
         local busy_frame = protocol.decode_frame(h.state.sent_frames[1].frame)
         assert.are.equal(game_error.BUSY, busy_frame.code)
         assert.are.equal(2, busy_frame.seq)
@@ -622,6 +631,10 @@ describe("gate node", function()
         local res_frame = protocol.decode_frame(h.state.sent_frames[2].frame)
         assert.are.equal("LoginRes", protocol.name_of(res_frame.id))
         assert.are.equal(1, res_frame.seq)
+
+        local push_frame = protocol.decode_frame(h.state.sent_frames[3].frame)
+        assert.are.equal("NoticePush", protocol.name_of(push_frame.id))
+        assert.are.equal(1, push_frame.sid)
         assert.are.equal("online", session.state)
         assert.are.equal("100001", session.player_id)
         assert.are.equal("agent_1", session.agent_service)
@@ -664,6 +677,15 @@ describe("gate node", function()
                     player_id = "100002",
                     game_node = "game",
                     agent_service = "agent_2",
+                    frames = {
+                        protocol.encode_response("LoginRes", {
+                            player_id = "100002",
+                            resume_token = "rt",
+                            server_version = "0.1.0",
+                            server_time = 1000,
+                            maintain_at = 0,
+                        }, req.seq, 0),
+                    },
                 }
             end,
         })
@@ -714,6 +736,14 @@ describe("gate node", function()
                     player_id = req.player_id,
                     game_node = target.node,
                     agent_service = "agent_1",
+                    frames = {
+                        protocol.encode_response("ReconnectRes", {
+                            player_id = req.player_id,
+                            resume_token = "resume-new",
+                            server_time = 1000,
+                            head_sid = 42,
+                        }, req.seq, 0),
+                    },
                 }
             end,
         })
@@ -1105,6 +1135,14 @@ describe("gate node", function()
                         player_id = req.player_id,
                         game_node = "game",
                         agent_service = "agent_1",
+                        frames = {
+                            protocol.encode_response("ReconnectRes", {
+                                player_id = req.player_id,
+                                resume_token = "tok-2",
+                                server_time = 1000,
+                                head_sid = 2,
+                            }, req.seq, 0),
+                        },
                     }
                 end
                 if mode == "login_rpc_timeout" then
@@ -1117,6 +1155,15 @@ describe("gate node", function()
                         player_id = "100042",
                         game_node = "game",
                         agent_service = "agent_2",
+                        frames = {
+                            protocol.encode_response("LoginRes", {
+                                player_id = "100042",
+                                resume_token = "tok-3",
+                                server_version = "0.1.0",
+                                server_time = 1000,
+                                maintain_at = 0,
+                            }, req.seq, 0),
+                        },
                     }
                 end
                 return base_error.succ, { ok = true }
@@ -1398,6 +1445,15 @@ describe("gate node", function()
                     player_id = "100201",
                     game_node = "game",
                     agent_service = "agent_1",
+                    frames = {
+                        protocol.encode_response("LoginRes", {
+                            player_id = "100201",
+                            resume_token = "rt-201",
+                            server_version = "0.1.0",
+                            server_time = 1000,
+                            maintain_at = 0,
+                        }, req.seq, 0),
+                    },
                 }
             end,
         })
@@ -1425,7 +1481,11 @@ describe("gate node", function()
         assert.are.same({}, h.state.reconnects)
         assert.are.same({}, h.state.invalidates)
         assert.are.equal(0, #h.state.deferred_forks)
-        assert.are.equal(0, #h.state.rpc_sends)
+        -- ReconnectReq 超时已知目标玩家与 agent，主动发送四元组补偿 disconnect 清理可能迟到的绑定
+        assert.are.equal(1, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[1].method)
+        assert.are.equal("100200", h.state.rpc_sends[1].args[1])
+        assert.are.equal(s1_old_id, h.state.rpc_sends[1].args[5])
 
         -- 2. ReconnectReq 超时且客户端在途断连时会话正常关闭
         rpc_mode = "reconnect_timeout_closed"
@@ -1631,5 +1691,93 @@ describe("gate node", function()
             "launch:ws_gate:1:.ws_gate",
             "launch:admin:1:.admin",
         }, events)
+    end)
+
+    it("鉴权超时丢弃暂存帧不发矛盾响应、缺少 frames 拒绝绑定、下行写失败立即断连停发", function()
+        local mode = "timeout_with_deliver"
+        local h
+        h = setup_gate({
+            defer_forks = true,
+            rpc_call_handler = function(_target, _method, req)
+                if mode == "timeout_with_deliver" then
+                    -- authing 期间若收到 deliver 帧但最终 RPC 超时，暂存帧必须丢弃，客户端只收到一条 503
+                    local early_frame = protocol.encode_response("LoginRes", {
+                        player_id = "100001",
+                        resume_token = "tok-early",
+                        server_version = "0.1.0",
+                        server_time = 1000,
+                        maintain_at = 0,
+                    }, req.seq, 0)
+                    h.service:deliver({}, req.gate_boot, { { session_id = req.session_id, frame = early_frame } })
+                    return base_error.timeout
+                end
+                if mode == "missing_frames" then
+                    return base_error.succ, {
+                        ok = true,
+                        player_id = "100001",
+                        game_node = "game",
+                        agent_service = "agent_1",
+                    }
+                end
+                return base_error.succ, { ok = false, code = game_error.INTERNAL_ERROR }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        -- 1. authing 收到 deliver 后 RPC 超时 -> 仅有一条 503 错误帧，绝不出现成功+503 矛盾
+        local s1 = h.connect_client(401)
+        h.service:_on_message(401, protocol.encode_request("LoginReq", { token = "t1" }, 9), "binary")
+        assert.are.equal("connected", s1.state)
+        assert.is_nil(s1.pending_deliver)
+        assert.are.equal(1, #h.state.sent_frames)
+        local f1 = protocol.decode_frame(h.state.sent_frames[1].frame)
+        assert.are.equal(9, f1.seq)
+        assert.are.equal(game_error.SERVER_BUSY, f1.code)
+
+        -- 2. RPC 返回 ok=true 但缺少 frames -> 拒绝绑定 online，回退 connected 并发送补偿 disconnect
+        mode = "missing_frames"
+        local s2 = h.connect_client(402)
+        local s2_old_id = s2.session_id
+        h.service:_on_message(402, protocol.encode_request("LoginReq", { token = "t2" }, 10), "binary")
+        assert.are.equal("connected", s2.state)
+        assert.is_true(s2.session_id > s2_old_id)
+        local f2 = protocol.decode_frame(h.state.sent_frames[2].frame)
+        assert.are.equal(10, f2.seq)
+        assert.are.equal(game_error.INTERNAL_ERROR, f2.code)
+        assert.are.equal(1, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[1].method)
+        assert.are.equal(s2_old_id, h.state.rpc_sends[1].args[5])
+
+        -- 3. online deliver 写出第一帧失败时立即断开会话、通知 agent 并停止向该会话写出后续帧
+        local s3 = h.connect_client(403)
+        s3:begin_auth(100)
+        s3:bind_online("100003", "game", "agent_1", 100)
+        local write_attempts = 0
+        local orig_write = require("http.websocket").write
+        require("http.websocket").write = function(fd, frame, msgtype)
+            if fd == 403 then
+                write_attempts = write_attempts + 1
+                error("broken pipe")
+            end
+            return orig_write(fd, frame, msgtype)
+        end
+        local p1 = protocol.encode_push("NoticePush", { from_player_id = "sys", message = "m1" }, 1)
+        local p2 = protocol.encode_push("NoticePush", { from_player_id = "sys", message = "m2" }, 2)
+        h.service:deliver({}, h.service.boot_id, {
+            { session_id = s3.session_id, frame = p1 },
+            { session_id = s3.session_id, frame = p2 },
+        })
+        require("http.websocket").write = orig_write
+        assert.are.equal(1, write_attempts)
+        assert.is_true(s3.closed)
+        assert.is_nil(h.service.sessions_by_id[s3.session_id])
+        assert.are.equal(2, #h.state.rpc_sends)
+        assert.are.equal("disconnect", h.state.rpc_sends[2].method)
+        assert.are.equal("100003", h.state.rpc_sends[2].args[1])
+        assert.are.equal(1, #h.state.deferred_forks)
+        h.flush_forks()
+        assert.are.equal(1, #h.state.ws_closes)
     end)
 end)

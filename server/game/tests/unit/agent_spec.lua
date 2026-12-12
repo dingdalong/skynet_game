@@ -253,6 +253,23 @@ local function setup_agent(opts)
         },
         ["helper.timer"] = FakeTimer,
         ["network.rpc"] = {
+            call_timeout = function(target, timeout_ticks, cmd, col, filter)
+                rpc_calls[#rpc_calls + 1] = {
+                    target = target,
+                    timeout_ticks = timeout_ticks,
+                    cmd = cmd,
+                    arg1 = col,
+                    arg2 = filter,
+                }
+                if target == ".database" and cmd == "find_one" and col == "players" then
+                    if db_find_hook then
+                        db_find_hook(filter.player_id)
+                    end
+                    local doc = db_players[filter.player_id]
+                    return base_error.succ, doc and table.deep_copy(doc) or nil
+                end
+                return base_error.succ, { ok = true }
+            end,
             call = function(target, cmd, col, filter)
                 rpc_calls[#rpc_calls + 1] = { target = target, cmd = cmd, arg1 = col, arg2 = filter }
                 if target == ".database" and cmd == "find_one" and col == "players" then
@@ -416,6 +433,18 @@ local function setup_agent(opts)
         return out
     end
 
+    local function decode_raw_frames(raw_frames)
+        local out = {}
+        for i = 1, #(raw_frames or {}) do
+            local frame = assert(protocol.decode_frame(raw_frames[i]))
+            out[#out + 1] = {
+                frame = frame,
+                name = protocol.name_of(frame.id),
+            }
+        end
+        return out
+    end
+
     return {
         scope = scope,
         service = service,
@@ -438,6 +467,10 @@ local function setup_agent(opts)
             return nil
         end,
         collect_delivered_frames = collect_delivered_frames,
+        decode_raw_frames = decode_raw_frames,
+        set_mono_sec = function(sec)
+            mono_sec = sec
+        end,
         publish_datatable_reload = function(names)
             for _, list in pairs(multicast_subs) do
                 for i = 1, #list do
@@ -530,8 +563,9 @@ describe("agent service", function()
             is_gm = false,
         })
         assert.is_true(login_res.ok)
+        assert.are.equal(0, #env.collect_delivered_frames())
 
-        local frames = env.collect_delivered_frames()
+        local frames = env.decode_raw_frames(login_res.frames)
         assert.are.equal(3, #frames)
         assert.are.equal("LoginRes", frames[1].name)
         assert.are.equal(0, frames[1].frame.sid)
@@ -747,7 +781,7 @@ describe("agent service", function()
         assert.is_false(bad_rec.ok)
         assert.are.equal(game_error.SESSION_EXPIRED, bad_rec.code)
 
-        -- 正确重连：先发 ReconnectRes(sid=0, head_sid=1)，再补发 NoticePush(sid=1)
+        -- 正确重连：RPC 返回 ReconnectRes(sid=0, head_sid=1) 与补发 NoticePush(sid=1)
         env.clear_events()
         local ok_rec = env.service:reconnect({}, {
             player_id = "100001",
@@ -763,7 +797,8 @@ describe("agent service", function()
         assert.are.equal("online", p.state)
         local tok3 = p.resume_token
         assert.are_not.equal(tok2, tok3)
-        local rec_frames = env.collect_delivered_frames()
+        assert.are.equal(0, #env.collect_delivered_frames())
+        local rec_frames = env.decode_raw_frames(ok_rec.frames)
         assert.are.equal(2, #rec_frames)
         assert.are.equal("ReconnectRes", rec_frames[1].name)
         assert.are.equal(0, rec_frames[1].frame.sid)
@@ -897,6 +932,7 @@ describe("agent service", function()
         assert.are.equal(0, ping_frames[1].frame.sid)
         local ping_res = protocol.decode_payload("PingRes", ping_frames[1].frame.payload)
         assert.are.equal(555666, ping_res.client_time)
+        assert.are.equal(0, ping_res.head_sid)
         env.service.timer:advance(5) -- 距上次心跳 5s < 10s，仍存活
         assert.is_not_nil(env.service.players["100001"])
         env.clear_events()
@@ -1474,7 +1510,8 @@ describe("agent service", function()
         local ok2, login_res = coroutine.resume(co_login)
         assert.is_true(ok2)
         assert.is_true(login_res.ok)
-        local frames = env.collect_delivered_frames()
+        assert.are.equal(0, #env.collect_delivered_frames())
+        local frames = env.decode_raw_frames(login_res.frames)
         assert.are.equal(2, #frames)
         assert.are.equal("LoginRes", frames[1].name)
         assert.are.equal(0, frames[1].frame.sid)
@@ -1637,7 +1674,8 @@ describe("agent service", function()
         local ok_ro2, rec_ok_res = coroutine.resume(co_rec_ok)
         assert.is_true(ok_ro2)
         assert.is_true(rec_ok_res.ok)
-        local rec_frames = env.collect_delivered_frames()
+        assert.are.equal(0, #env.collect_delivered_frames())
+        local rec_frames = env.decode_raw_frames(rec_ok_res.frames)
         assert.are.equal(3, #rec_frames)
         assert.are.equal("ReconnectRes", rec_frames[1].name)
         assert.are.equal(0, rec_frames[1].frame.sid)
@@ -2496,5 +2534,105 @@ describe("agent service", function()
             end
         end
         assert.is_true(found_nan_raw_log)
+    end)
+
+    it("在线 PingRes 携带 head_sid、登录/重连预算耗尽不产生副作用、RPC 返回帧超限按 FIFO 溢流 deliver", function()
+        local BulkPushMod = setmetatable(class(), { __index = PlayerModule })
+        BulkPushMod.name = "bulk_push"
+        function BulkPushMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function BulkPushMod:on_login()
+            for i = 1, 3 do
+                self:send("NoticePush", { from_player_id = "sys", message = "msg-" .. i .. "-" .. string.rep("x", 60) })
+            end
+        end
+
+        local demo_mod = require("player.modules.demo")
+        local advance_on_inbox = false
+        local env
+        env = setup_agent({
+            modules = { demo_mod, BulkPushMod },
+            inbox_claim_hook = function()
+                if advance_on_inbox then
+                    env.set_mono_sec(1020) -- 超过 budget_ticks=100 (1s)
+                end
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. RPC 帧字节上限溢流：控制帧与预算内首帧随 RPC 返回，后续帧严格按 FIFO 溢流至 deliver
+        env.service.max_auth_rpc_frames_bytes = 220
+        local r_ov = env.service:login({}, {
+            player_id = "100901",
+            account = "ov",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+            budget_ticks = 500,
+        })
+        assert.is_true(r_ov.ok)
+        local rpc_frames = env.decode_raw_frames(r_ov.frames)
+        local delivered_frames = env.collect_delivered_frames()
+        assert.are.equal("LoginRes", rpc_frames[1].name)
+        assert.is_true(#rpc_frames >= 2)
+        assert.is_true(#delivered_frames >= 1)
+        assert.are.equal(4, #rpc_frames + #delivered_frames)
+        -- 校验拼接后的 sid 严格连续 0, 1, 2, 3
+        local combined_sids = {}
+        for i = 1, #rpc_frames do
+            combined_sids[#combined_sids + 1] = rpc_frames[i].frame.sid
+        end
+        for i = 1, #delivered_frames do
+            combined_sids[#combined_sids + 1] = delivered_frames[i].frame.sid
+        end
+        assert.are.same({ 0, 1, 2, 3 }, combined_sids)
+
+        -- 2. 在线 PingRes 返回当前 player.head_sid = 3，用于客户端发现尾帧丢失
+        env.clear_events()
+        env.service:client(
+            {},
+            "100901",
+            "gate",
+            "gate",
+            "boot-1",
+            1,
+            protocol.id_of("PingReq"),
+            2,
+            protocol.encode_payload("PingReq", { client_time = 999 })
+        )
+        local ping_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #ping_frames)
+        local ping_body = protocol.decode_payload("PingRes", ping_frames[1].frame.payload)
+        assert.are.equal(3, ping_body.head_sid)
+
+        -- 3. 登录在 claim_inbox 后剩余预算耗尽 -> 提前中止，绝不踢掉已有会话或轮换 resume_token
+        local p = assert(env.service.players["100901"])
+        local orig_tok = p.resume_token
+        env.clear_events()
+        env.set_mono_sec(1000)
+        advance_on_inbox = true
+        local r_exp = env.service:login({}, {
+            player_id = "100901",
+            account = "ov",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 2,
+            seq = 3,
+            budget_ticks = 100,
+        })
+        advance_on_inbox = false
+        assert.is_false(r_exp.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_exp.code)
+        assert.are.equal(1, p.session_id)
+        assert.are.equal(orig_tok, p.resume_token)
+        assert.are.equal(0, #env.gate_events)
     end)
 end)

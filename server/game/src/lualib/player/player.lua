@@ -108,6 +108,7 @@ local MAX_RAW_LOG_DEPTH = 6
 ---@field need_immediate_save boolean
 ---@field mail_addr string
 ---@field last_saved_snapshots table<string, table>
+---@field _auth_frame_collector { frames: string[], bytes: integer, max_bytes: integer, overflowed: boolean }?
 local Player = class()
 
 local SAVE_GUARD_MT = {
@@ -292,6 +293,7 @@ function Player:ctor(opts)
     self.outbox_saved_rev = 0
     self.need_immediate_save = false
     self.last_saved_snapshots = {}
+    self._auth_frame_collector = nil
 
     for i = 1, #self.registry.order do
         local entry = self.registry.order[i]
@@ -1194,9 +1196,30 @@ function Player:_record_replay_frame(sid, frame)
     end
 end
 
+---挂载或卸载登录/重连提交期的帧采集器（预算内帧随 RPC 返回，超限溢流至 outbox）。
+---@param collector { frames: string[], bytes: integer, max_bytes: integer, overflowed: boolean }?
+function Player:set_auth_frame_collector(collector)
+    self._auth_frame_collector = collector
+end
+
 ---@param frame string
 function Player:_deliver_if_online(frame)
-    if self:has_session() and self.agent then
+    if not self:has_session() then
+        return
+    end
+    local collector = self._auth_frame_collector
+    if collector ~= nil then
+        if
+            not collector.overflowed
+            and (#collector.frames == 0 or (collector.bytes + #frame) <= collector.max_bytes)
+        then
+            collector.frames[#collector.frames + 1] = frame
+            collector.bytes = collector.bytes + #frame
+            return
+        end
+        collector.overflowed = true
+    end
+    if self.agent then
         self.agent:enqueue_frame(self.gate_node, self.gate_service, self.gate_boot, self.session_id, frame)
     end
 end

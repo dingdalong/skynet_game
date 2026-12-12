@@ -27,6 +27,8 @@ local Modules = require("player.modules")
 local Migrations = require("player.migrations")
 
 local OUTBOX_FLUSH_BYTES = 32768
+local MAX_AUTH_RPC_FRAMES_BYTES = 524288
+local DB_LOAD_TIMEOUT_TICKS = 300
 local SHUTDOWN_RETRY_SLEEP_TICKS = 50
 local LEASE_CHECK_INTERVAL_SEC = 1
 local SAVE_RETRY_SEC = 5
@@ -47,6 +49,12 @@ local TIMER_CLOSE_WAIT_SEC = 5
 ---@field bytes integer
 ---@field flush_scheduled boolean
 
+---@class game.AuthFrameCollector
+---@field frames string[]
+---@field bytes integer
+---@field max_bytes integer
+---@field overflowed boolean
+
 ---@class game.AgentRequestMetric
 ---@field count integer
 ---@field duration_seconds number
@@ -66,6 +74,7 @@ local TIMER_CLOSE_WAIT_SEC = 5
 ---@field ping_req_id integer?
 ---@field gm_req_id integer?
 ---@field outbox table<string, game.OutboxBucket>
+---@field max_auth_rpc_frames_bytes integer
 ---@field closing boolean
 ---@field online_count integer
 ---@field loaded_count integer
@@ -106,6 +115,12 @@ local BUSY_GUARD_MT = {
 local PLAYER_CALL_GUARD_MT = {
     __close = function(guard)
         player_call.clear_current_player(guard.prev)
+    end,
+}
+
+local AUTH_COLLECTOR_GUARD_MT = {
+    __close = function(guard)
+        guard.player:set_auth_frame_collector(nil)
     end,
 }
 
@@ -190,6 +205,7 @@ function Agent:ctor()
     self.ping_req_id = nil
     self.gm_req_id = nil
     self.outbox = {}
+    self.max_auth_rpc_frames_bytes = MAX_AUTH_RPC_FRAMES_BYTES
     self.closing = false
     self.online_count = 0
     self.loaded_count = 0
@@ -331,6 +347,56 @@ end
 ---@return number
 function Agent:_monotonic_sec()
     return skynet.now() / 100
+end
+
+---@param budget_ticks integer?
+---@param started_at integer
+---@return integer?
+function Agent:_remaining_budget_ticks(budget_ticks, started_at)
+    if type(budget_ticks) ~= "number" then
+        return nil
+    end
+    local elapsed = skynet.now() - started_at
+    if elapsed < 0 then
+        elapsed = 0
+    end
+    return math.floor(budget_ticks - elapsed)
+end
+
+---@return game.AuthFrameCollector
+function Agent:_new_auth_collector()
+    return {
+        frames = {},
+        bytes = 0,
+        max_bytes = self.max_auth_rpc_frames_bytes,
+        overflowed = false,
+    }
+end
+
+---@param collector game.AuthFrameCollector
+---@param req table
+---@param frame string
+function Agent:_collect_or_enqueue(collector, req, frame)
+    if
+        not collector.overflowed
+        and (#collector.frames == 0 or (collector.bytes + #frame) <= collector.max_bytes)
+    then
+        collector.frames[#collector.frames + 1] = frame
+        collector.bytes = collector.bytes + #frame
+        return
+    end
+    collector.overflowed = true
+    self:enqueue_frame(req.gate_node, req.gate_service, req.gate_boot, req.session_id, frame)
+end
+
+---@param collector game.AuthFrameCollector
+---@param req table
+---@return string[]
+function Agent:_flush_auth_collector(collector, req)
+    if collector.overflowed then
+        self:_flush_outbox_key(outbox_key(req.gate_node, req.gate_service, req.gate_boot))
+    end
+    return collector.frames
 end
 
 ---@return boolean
@@ -889,6 +955,13 @@ function Agent:login(_, req)
         return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
     end
 
+    local started_at = skynet.now()
+    local budget_ticks = req.budget_ticks
+    local rem_initial = self:_remaining_budget_ticks(budget_ticks, started_at)
+    if rem_initial ~= nil and rem_initial <= 0 then
+        return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
+    end
+
     local post_player = nil
     local post_db_addr = nil
     local post_failed_ops = nil
@@ -901,6 +974,10 @@ function Agent:login(_, req)
         end
         if self.busy[pid] then
             return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
+        end
+        local rem_enter = self:_remaining_budget_ticks(budget_ticks, started_at)
+        if rem_enter ~= nil and rem_enter <= 0 then
+            return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
         end
         self.busy[pid] = "logging_in"
         local _busy_guard <close> = setmetatable({ owner = self, pid = pid, state = "logging_in" }, BUSY_GUARD_MT)
@@ -919,7 +996,25 @@ function Agent:login(_, req)
         end
 
         if is_new_loaded then
-            local find_code, doc = network_rpc.call(".database", "find_one", "players", { player_id = pid })
+            local rem_db = self:_remaining_budget_ticks(budget_ticks, started_at)
+            if rem_db ~= nil and rem_db <= 0 then
+                return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
+            end
+            local find_code, doc
+            if rem_db ~= nil and type(network_rpc.call_timeout) == "function" then
+                find_code, doc = network_rpc.call_timeout(
+                    ".database",
+                    math.min(DB_LOAD_TIMEOUT_TICKS, rem_db),
+                    "find_one",
+                    "players",
+                    { player_id = pid }
+                )
+            else
+                find_code, doc = network_rpc.call(".database", "find_one", "players", { player_id = pid })
+            end
+            if find_code == base_error.timeout then
+                return { ok = false, code = game_error.SERVER_BUSY, error = "load player db timeout" }
+            end
             if find_code ~= base_error.succ then
                 return { ok = false, code = game_error.INTERNAL_ERROR, error = "load player db failed" }
             end
@@ -967,15 +1062,26 @@ function Agent:login(_, req)
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
 
-        -- 先完成收件箱原子认领，再踢旧会话、绑定新会话并发送 LoginRes，避免让出期间提前冲刷 LoginRes。
+        local rem_before_inbox = self:_remaining_budget_ticks(budget_ticks, started_at)
+        if rem_before_inbox ~= nil and rem_before_inbox <= 0 then
+            abort_new_player()
+            return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
+        end
+
+        -- 先完成收件箱原子认领，再踢旧会话、绑定新会话并采集 LoginRes，避免让出期间产生副作用或提前发帧。
         local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
 
-        if self.closing then
+        local rem_before_commit = self:_remaining_budget_ticks(budget_ticks, started_at)
+        if self.closing or (rem_before_commit ~= nil and rem_before_commit <= 0) then
             if is_new_loaded or self.players[pid] == player then
                 self:_settle_claimed_ops_on_abort(player, inbox_ops)
             end
             abort_new_player()
-            return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
+            return {
+                ok = false,
+                code = game_error.SERVER_BUSY,
+                error = self.closing and "agent closing" or "login timeout",
+            }
         end
         if not is_new_loaded and self.players[pid] ~= player then
             return { ok = false, code = game_error.BUSY, error = "player state changed" }
@@ -1010,7 +1116,12 @@ function Agent:login(_, req)
         player:clear_replay_ring()
         player.resume_token = crypto.random_hex(32)
 
-        -- 顺序硬约束：先发 LoginRes(sid=0)，再同步跨天检查(NewDayPush)、消费已认领收件箱、触发 on_login 推送(sid=1..N)。
+        local collector = self:_new_auth_collector()
+        player:set_auth_frame_collector(collector)
+        local _col_guard <close> = setmetatable({ player = player }, AUTH_COLLECTOR_GUARD_MT)
+        local _ = _col_guard
+
+        -- 顺序硬约束：先采集 LoginRes(sid=0)，再同步跨天检查(NewDayPush)、消费已认领收件箱、触发 on_login 推送(sid=1..N)。
         player:send_response("LoginRes", {
             player_id = pid,
             resume_token = player.resume_token,
@@ -1036,9 +1147,9 @@ function Agent:login(_, req)
 
         self:_schedule_periodic_save(player)
         self:_sync_online_route(pid, true)
-        self:_flush_outbox_key(outbox_key(req.gate_node, req.gate_service, req.gate_boot))
+        local auth_frames = self:_flush_auth_collector(collector, req)
 
-        return { ok = true, player_id = pid }
+        return { ok = true, player_id = pid, frames = auth_frames }
     end)
 
     self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)
@@ -1060,6 +1171,13 @@ function Agent:reconnect(_, req)
         return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
     end
 
+    local started_at = skynet.now()
+    local budget_ticks = req.budget_ticks
+    local rem_initial = self:_remaining_budget_ticks(budget_ticks, started_at)
+    if rem_initial ~= nil and rem_initial <= 0 then
+        return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect timeout" }
+    end
+
     local post_player = nil
     local post_db_addr = nil
     local post_failed_ops = nil
@@ -1072,6 +1190,10 @@ function Agent:reconnect(_, req)
         end
         if self.busy[pid] then
             return { ok = false, code = game_error.BUSY, error = "player transition in progress" }
+        end
+        local rem_enter = self:_remaining_budget_ticks(budget_ticks, started_at)
+        if rem_enter ~= nil and rem_enter <= 0 then
+            return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect timeout" }
         end
         self.busy[pid] = "reconnecting"
         local _busy_guard <close> = setmetatable({ owner = self, pid = pid, state = "reconnecting" }, BUSY_GUARD_MT)
@@ -1090,14 +1212,19 @@ function Agent:reconnect(_, req)
             return { ok = false, code = game_error.SESSION_EXPIRED, error = "session expired" }
         end
 
-        -- 先完成收件箱原子认领，再复检前置条件并发送 ReconnectRes，避免让出期间提前冲刷 ReconnectRes。
+        -- 先完成收件箱原子认领，再复检前置条件、剩余预算并采集 ReconnectRes，避免让出期间产生副作用。
         local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
 
-        if self.closing then
+        local rem_before_commit = self:_remaining_budget_ticks(budget_ticks, started_at)
+        if self.closing or (rem_before_commit ~= nil and rem_before_commit <= 0) then
             if self.players[pid] == player and player.state ~= "unloaded" then
                 self:_settle_claimed_ops_on_abort(player, inbox_ops)
             end
-            return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
+            return {
+                ok = false,
+                code = game_error.SERVER_BUSY,
+                error = self.closing and "agent closing" or "reconnect timeout",
+            }
         end
         if
             self.players[pid] ~= player
@@ -1134,7 +1261,12 @@ function Agent:reconnect(_, req)
         local head_sid = player.head_sid
         local replay_frames = player:frames_since(last_sid)
 
-        -- 顺序硬约束：先发 ReconnectRes(sid=0)，再按序重放遗漏帧，最后同步跨天/消费已认领收件箱/on_reconnect。
+        local collector = self:_new_auth_collector()
+        player:set_auth_frame_collector(collector)
+        local _col_guard <close> = setmetatable({ player = player }, AUTH_COLLECTOR_GUARD_MT)
+        local _ = _col_guard
+
+        -- 顺序硬约束：先采集 ReconnectRes(sid=0)，再按序重放遗漏帧，最后同步跨天/消费已认领收件箱/on_reconnect。
         player:send_response("ReconnectRes", {
             player_id = pid,
             resume_token = player.resume_token,
@@ -1143,7 +1275,7 @@ function Agent:reconnect(_, req)
         }, req.seq or 0, { untracked = true })
 
         for i = 1, #replay_frames do
-            self:enqueue_frame(req.gate_node, req.gate_service, req.gate_boot, req.session_id, replay_frames[i])
+            self:_collect_or_enqueue(collector, req, replay_frames[i])
         end
 
         local prev = player_call.set_current_player(pid)
@@ -1166,9 +1298,9 @@ function Agent:reconnect(_, req)
         player:call_hook("on_reconnect")
 
         self:_sync_online_route(pid, true)
-        self:_flush_outbox_key(outbox_key(req.gate_node, req.gate_service, req.gate_boot))
+        local auth_frames = self:_flush_auth_collector(collector, req)
 
-        return { ok = true, player_id = pid }
+        return { ok = true, player_id = pid, frames = auth_frames }
     end)
 
     self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)
@@ -1351,6 +1483,7 @@ function Agent:_dispatch_client_request(pid, gate_node, gate_service, gate_boot,
         player:send_response("PingRes", {
             client_time = ping_body.client_time or 0,
             server_time = clock.now_ms(),
+            head_sid = player.head_sid,
         }, seq, { untracked = true })
         return msg_label, nil
     end

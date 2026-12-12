@@ -36,6 +36,8 @@ local existing = type(modname) == "string" and package.loaded[modname] or nil
 ---@field bucket helper.TokenBucket 单连接请求限流令牌桶
 ---@field violations integer 协议违规累计次数
 ---@field rate_limit_hits integer 连续触发限流的次数
+---@field pending_deliver string[]? authing 期间暂存的异步下行帧队列
+---@field pending_deliver_bytes integer authing 暂存队列累计字节数
 ---@field closed boolean 会话是否已关闭
 local Session = class()
 
@@ -111,6 +113,8 @@ function Session:ctor(opts)
     self.bucket = bucket
     self.violations = 0
     self.rate_limit_hits = 0
+    self.pending_deliver = nil
+    self.pending_deliver_bytes = 0
     self.closed = false
 end
 
@@ -137,6 +141,7 @@ function Session:cancel_auth(now)
     end
     self.state = "connected"
     self.authing_since = nil
+    self:clear_pending_deliver()
     if now ~= nil then
         self.last_active_at = resolve_now(now)
     end
@@ -191,11 +196,13 @@ function Session:mark_closed()
         self.closed = true
         self.state = "closed"
         self.authing_since = nil
+        self:clear_pending_deliver()
         return false
     end
     self.state = "closed"
     self.closed = true
     self.authing_since = nil
+    self:clear_pending_deliver()
     return true
 end
 
@@ -248,7 +255,44 @@ function Session:record_violation(max_violations)
     return self.violations >= max_violations, self.violations
 end
 
----是否允许向该连接投递服务端下行帧（覆盖 authing 窗口避免 LoginRes/ReconnectRes 竞态丢包）。
+---在 `authing` 期间有上限暂存服务端异步下行帧，待鉴权 RPC 确认成功后再按序写出。
+---@param frame string
+---@param max_bytes integer?
+---@return boolean queued
+function Session:enqueue_pending_deliver(frame, max_bytes)
+    if self.closed or self.state ~= "authing" or type(frame) ~= "string" then
+        return false
+    end
+    local size = #frame
+    if max_bytes ~= nil and (self.pending_deliver_bytes + size) > max_bytes then
+        return false
+    end
+    local queue = self.pending_deliver
+    if not queue then
+        queue = {}
+        self.pending_deliver = queue
+    end
+    queue[#queue + 1] = frame
+    self.pending_deliver_bytes = self.pending_deliver_bytes + size
+    return true
+end
+
+---取出并清空 `authing` 期间暂存的下行帧列表。
+---@return string[]?
+function Session:take_pending_deliver()
+    local queue = self.pending_deliver
+    self.pending_deliver = nil
+    self.pending_deliver_bytes = 0
+    return queue
+end
+
+---清空 `authing` 期间暂存的下行帧（用于鉴权取消、失败或连接关闭）。
+function Session:clear_pending_deliver()
+    self.pending_deliver = nil
+    self.pending_deliver_bytes = 0
+end
+
+---是否允许接收服务端下行帧（`authing` 态仅暂存、`online` 态直接写出）。
 ---@return boolean
 function Session:can_deliver()
     return not self.closed and (self.state == "authing" or self.state == "online")

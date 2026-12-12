@@ -32,6 +32,8 @@ local GATE_RECONNECT_GAP_SEC = 20
 local ONLINE_CACHE_REFRESH_SEC = 1
 local ONLINE_QUERY_TIMEOUT_TICKS = 150
 local AGENT_AUTH_TIMEOUT_TICKS = 800
+local AUTH_RETURN_RESERVE_TICKS = 50
+local DB_CALL_TIMEOUT_TICKS = 300
 local GM_FANOUT_TIMEOUT_TICKS = 300
 local LOGIN_LOCK_TTL_MS = 10000
 local LOGIN_LOCK_TIMEOUT_TICKS = 300
@@ -251,14 +253,75 @@ function Login:_agent_target(game_node, agent_service)
     return network_rpc.remote(game_node, "@" .. agent_service)
 end
 
+---@param budget_ticks integer?
+---@param started_at integer
+---@param reserve_ticks integer?
+---@return integer?
+function Login:_remaining_budget_ticks(budget_ticks, started_at, reserve_ticks)
+    if type(budget_ticks) ~= "number" then
+        return nil
+    end
+    local elapsed = skynet.now() - started_at
+    if elapsed < 0 then
+        elapsed = 0
+    end
+    local reserve = reserve_ticks or 0
+    if reserve > 0 then
+        local cap = math.floor(budget_ticks / 4)
+        if reserve > cap then
+            reserve = cap
+        end
+    end
+    return math.floor(budget_ticks - elapsed - reserve)
+end
+
+---@param budget_ticks integer?
+---@param started_at integer
+---@param cmd string
+---@param ... any
+---@return base_error
+---@return any ...
+function Login:_db_call_bounded(budget_ticks, started_at, cmd, ...)
+    local rem = self:_remaining_budget_ticks(budget_ticks, started_at, AUTH_RETURN_RESERVE_TICKS)
+    if rem ~= nil then
+        if rem <= 0 then
+            return base_error.timeout
+        end
+        local ticks = cmd == "find_and_modify" and rem or math.min(DB_CALL_TIMEOUT_TICKS, rem)
+        if type(network_rpc.call_timeout) == "function" then
+            return network_rpc.call_timeout(".database", ticks, cmd, ...)
+        end
+    end
+    if cmd == "find_and_modify" then
+        return network_rpc.call_no_timeout(".database", cmd, ...)
+    end
+    return network_rpc.call(".database", cmd, ...)
+end
+
+---@param target network.RpcAddress
+---@param req table
+---@param player_id string
+function Login:_cleanup_late_agent_session(target, req, player_id)
+    network_rpc.send(
+        target,
+        "disconnect",
+        player_id,
+        req.gate_node,
+        req.gate_service,
+        req.gate_boot,
+        req.session_id
+    )
+end
+
 ---@param target network.RpcAddress
 ---@param cmd string
 ---@param req table
+---@param timeout_ticks integer?
 ---@return base_error
 ---@return any
-function Login:_call_agent_auth(target, cmd, req)
+function Login:_call_agent_auth(target, cmd, req, timeout_ticks)
     if type(network_rpc.call_timeout) == "function" then
-        return network_rpc.call_timeout(target, AGENT_AUTH_TIMEOUT_TICKS, cmd, req)
+        return network_rpc.call_timeout(target, timeout_ticks or AGENT_AUTH_TIMEOUT_TICKS, cmd, req)
     end
     return network_rpc.call(target, cmd, req)
 end
@@ -471,19 +534,33 @@ function Login:login(_, req)
     local _guard <close> = setmetatable({ owner = self, account = account }, ACCOUNT_GUARD_MT)
     local _ = _guard
 
+    local started_at = skynet.now()
+    local budget_ticks = req.budget_ticks
+
     local function acquire_global_login_lock()
         if not (self.config and self.config.redis ~= nil) then
             return nil, nil
         end
+        local lock_timeout = LOGIN_LOCK_TIMEOUT_TICKS
+        local rem = self:_remaining_budget_ticks(budget_ticks, started_at, AUTH_RETURN_RESERVE_TICKS)
+        if rem ~= nil then
+            if rem <= 0 then
+                return nil, "budget_exhausted"
+            end
+            lock_timeout = math.min(lock_timeout, rem)
+        end
         return RedisLock.acquire("lock:login:" .. account, LOGIN_LOCK_TTL_MS, {
             redis_addr = ".redis",
-            timeout_ticks = LOGIN_LOCK_TIMEOUT_TICKS,
+            timeout_ticks = lock_timeout,
             rpc = network_rpc,
         })
     end
     local _redis_lock <close>, redis_lock_token_or_err = acquire_global_login_lock()
     if not _redis_lock then
-        if redis_lock_token_or_err == "locked" then
+        if redis_lock_token_or_err == "budget_exhausted" then
+            self.login_fail_total = self.login_fail_total + 1
+            return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
+        elseif redis_lock_token_or_err == "locked" then
             self.login_fail_total = self.login_fail_total + 1
             return { ok = false, code = game_error.BUSY, error = "login in progress" }
         elseif redis_lock_token_or_err ~= nil then
@@ -499,7 +576,11 @@ function Login:login(_, req)
         end
     end
 
-    local find_code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
+    local find_code, acc = self:_db_call_bounded(budget_ticks, started_at, "find_one", "accounts", { account = account })
+    if find_code == base_error.timeout then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "account lookup timeout" }
+    end
     if find_code ~= base_error.succ then
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "account lookup failed" }
@@ -533,7 +614,7 @@ function Login:login(_, req)
             return { ok = false, code = game_error.INTERNAL_ERROR, error = "allocate player_id failed" }
         end
 
-        local upsert_code, doc = network_rpc.call_no_timeout(".database", "find_and_modify", "accounts", {
+        local upsert_code, doc = self:_db_call_bounded(budget_ticks, started_at, "find_and_modify", "accounts", {
             query = { account = account },
             update = {
                 ["$setOnInsert"] = {
@@ -549,11 +630,16 @@ function Login:login(_, req)
         })
         if upsert_code == base_error.call_fail then
             -- 多节点同账号并发首次登录时 MongoDB 唯一索引可能抛 E11000，回读一次已建账号。
-            local retry_code, retry_acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
+            local retry_code, retry_acc =
+                self:_db_call_bounded(budget_ticks, started_at, "find_one", "accounts", { account = account })
             if retry_code == base_error.succ and type(retry_acc) == "table" and type(retry_acc.player_id) == "string" then
                 upsert_code = base_error.succ
                 doc = retry_acc
             end
+        end
+        if upsert_code == base_error.timeout then
+            self.login_fail_total = self.login_fail_total + 1
+            return { ok = false, code = game_error.SERVER_BUSY, error = "account creation timeout" }
         end
         if upsert_code ~= base_error.succ or type(doc) ~= "table" or type(doc.player_id) ~= "string" then
             self.login_fail_total = self.login_fail_total + 1
@@ -584,6 +670,14 @@ function Login:login(_, req)
     local game_node, agent_service = route.locate(player_id, self.config.topology)
     local target = self:_agent_target(game_node, agent_service)
 
+    local rem_for_agent = self:_remaining_budget_ticks(budget_ticks, started_at, AUTH_RETURN_RESERVE_TICKS)
+    if rem_for_agent ~= nil and rem_for_agent <= 0 then
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
+    end
+    local agent_timeout = rem_for_agent ~= nil and math.min(AGENT_AUTH_TIMEOUT_TICKS, rem_for_agent)
+        or AGENT_AUTH_TIMEOUT_TICKS
+
     local rpc_code, res = self:_call_agent_auth(target, "login", {
         player_id = player_id,
         account = account,
@@ -592,13 +686,19 @@ function Login:login(_, req)
         gate_boot = req.gate_boot,
         session_id = req.session_id,
         seq = req.seq or 0,
+        budget_ticks = rem_for_agent,
         ip = req.ip,
         client_version = req.client_version,
         client_info = req.client_info,
         maintain_at = self.maintenance_state.maintain_at or 0,
         is_gm = acc.is_gm == true,
-    })
+    }, agent_timeout)
 
+    if rpc_code == base_error.timeout then
+        self:_cleanup_late_agent_session(target, req, player_id)
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "agent login timeout" }
+    end
     if rpc_code ~= base_error.succ then
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "agent login rpc failed" }
@@ -611,9 +711,20 @@ function Login:login(_, req)
             error = (type(res) == "table" and res.error) or "agent login rejected",
         }
     end
+    if type(res.frames) ~= "table" or #res.frames == 0 then
+        self:_cleanup_late_agent_session(target, req, player_id)
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "agent login missing frames" }
+    end
 
-    -- 二次复检封禁状态，封堵“登录在途与封号并发”的竞态窗口。
-    local recheck_code, latest_acc = network_rpc.call(".database", "find_one", "accounts", { account = account })
+    -- 二次复检封禁状态，封堵“登录在途与封号并发”的竞态窗口；此时 LoginRes 尚未发给客户端。
+    local recheck_code, latest_acc =
+        self:_db_call_bounded(budget_ticks, started_at, "find_one", "accounts", { account = account })
+    if recheck_code == base_error.timeout then
+        self:_cleanup_late_agent_session(target, req, player_id)
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "login recheck timeout" }
+    end
     if
         recheck_code == base_error.succ
         and type(latest_acc) == "table"
@@ -623,6 +734,13 @@ function Login:login(_, req)
         network_rpc.call(target, "kick", player_id, game_error.KICK_BANNED, true, "account banned")
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.BANNED, error = "account banned" }
+    end
+
+    local rem_after = self:_remaining_budget_ticks(budget_ticks, started_at, AUTH_RETURN_RESERVE_TICKS)
+    if rem_after ~= nil and rem_after <= 0 then
+        self:_cleanup_late_agent_session(target, req, player_id)
+        self.login_fail_total = self.login_fail_total + 1
+        return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
     end
 
     self.login_ok_total = self.login_ok_total + 1
@@ -640,6 +758,7 @@ function Login:login(_, req)
         player_id = player_id,
         game_node = game_node,
         agent_service = agent_service,
+        frames = res.frames,
     }
 end
 
@@ -667,11 +786,36 @@ function Login:reconnect(_, req)
         return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect rate limited" }
     end
 
+    local started_at = skynet.now()
+    local budget_ticks = req.budget_ticks
+    local rem_for_agent = self:_remaining_budget_ticks(budget_ticks, started_at, AUTH_RETURN_RESERVE_TICKS)
+    if rem_for_agent ~= nil and rem_for_agent <= 0 then
+        return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect timeout" }
+    end
+
     self:_observe_gate(req.gate_node, req.gate_service, req.gate_boot)
 
     local game_node, agent_service = route.locate(req.player_id, self.config.topology)
     local target = self:_agent_target(game_node, agent_service)
-    local rpc_code, res = self:_call_agent_auth(target, "reconnect", req)
+    local agent_timeout = rem_for_agent ~= nil and math.min(AGENT_AUTH_TIMEOUT_TICKS, rem_for_agent)
+        or AGENT_AUTH_TIMEOUT_TICKS
+    local agent_req = {
+        gate_node = req.gate_node,
+        gate_service = req.gate_service,
+        gate_boot = req.gate_boot,
+        session_id = req.session_id,
+        seq = req.seq or 0,
+        budget_ticks = rem_for_agent,
+        player_id = req.player_id,
+        resume_token = req.resume_token,
+        last_sid = req.last_sid,
+        ip = req.ip,
+    }
+    local rpc_code, res = self:_call_agent_auth(target, "reconnect", agent_req, agent_timeout)
+    if rpc_code == base_error.timeout then
+        self:_cleanup_late_agent_session(target, req, req.player_id)
+        return { ok = false, code = game_error.SERVER_BUSY, error = "agent reconnect timeout" }
+    end
     if rpc_code ~= base_error.succ then
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "agent reconnect rpc failed" }
     end
@@ -682,11 +826,21 @@ function Login:reconnect(_, req)
             error = (type(res) == "table" and res.error) or "session expired",
         }
     end
+    if type(res.frames) ~= "table" or #res.frames == 0 then
+        self:_cleanup_late_agent_session(target, req, req.player_id)
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = "agent reconnect missing frames" }
+    end
+    local rem_after = self:_remaining_budget_ticks(budget_ticks, started_at, AUTH_RETURN_RESERVE_TICKS)
+    if rem_after ~= nil and rem_after <= 0 then
+        self:_cleanup_late_agent_session(target, req, req.player_id)
+        return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect timeout" }
+    end
     return {
         ok = true,
         player_id = req.player_id,
         game_node = game_node,
         agent_service = agent_service,
+        frames = res.frames,
     }
 end
 

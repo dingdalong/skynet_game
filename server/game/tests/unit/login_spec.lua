@@ -281,9 +281,9 @@ local function setup_login(opts)
                 end
                 return res
             end,
-            call_timeout = function(target, _timeout_ticks, cmd, ...)
+            call_timeout = function(target, timeout_ticks, cmd, ...)
                 if target == ".redis" then
-                    redis_calls[#redis_calls + 1] = { cmd = cmd, args = table.pack(...) }
+                    redis_calls[#redis_calls + 1] = { cmd = cmd, timeout_ticks = timeout_ticks, args = table.pack(...) }
                     if redis_hook then
                         return redis_hook(cmd, ...)
                     end
@@ -304,6 +304,38 @@ local function setup_login(opts)
                         return base_error.succ, false
                     end
                     return base_error.succ, true
+                end
+                if target == ".database" and cmd == "find_one" then
+                    local col, filter = ...
+                    if col == "orders" then
+                        return base_error.succ, orders[filter._id] and table.deep_copy(orders[filter._id]) or nil
+                    end
+                    assert.are.equal("accounts", col)
+                    if db_find_hook then
+                        local hook_code, hook_val = db_find_hook(filter, timeout_ticks)
+                        if hook_code ~= nil then
+                            return hook_code, hook_val
+                        end
+                    end
+                    if filter.account then
+                        return base_error.succ, accounts[filter.account]
+                    end
+                    for _, acc in pairs(accounts) do
+                        if acc.player_id == filter.player_id then
+                            return base_error.succ, acc
+                        end
+                    end
+                    return base_error.succ, nil
+                end
+                if target == ".database" and cmd == "find_and_modify" then
+                    local col, arg1 = ...
+                    if col == "accounts" then
+                        local acc_name = arg1.query.account
+                        if not accounts[acc_name] then
+                            accounts[acc_name] = table.deep_copy(arg1.update["$setOnInsert"])
+                        end
+                        return base_error.succ, accounts[acc_name]
+                    end
                 end
                 if target == ".database" and cmd == "find" then
                     local col, filter = ...
@@ -332,13 +364,35 @@ local function setup_login(opts)
                         return base_error.succ, rows
                     end
                 end
-                agent_calls[#agent_calls + 1] = { target = target, cmd = cmd, args = table.pack(...) }
+                agent_calls[#agent_calls + 1] = {
+                    target = target,
+                    cmd = cmd,
+                    timeout_ticks = timeout_ticks,
+                    args = table.pack(...),
+                }
                 if cmd == "login" and agent_login_hook then
-                    return agent_login_hook(target, ...)
+                    return agent_login_hook(target, ..., timeout_ticks)
                 end
-                if cmd == "login" or cmd == "reconnect" then
+                if cmd == "login" then
                     local req = ...
-                    return base_error.succ, { ok = true, player_id = req.player_id }
+                    local frame = protocol.encode_response("LoginRes", {
+                        player_id = req.player_id,
+                        resume_token = "rt-" .. req.player_id,
+                        server_version = "0.1.0",
+                        server_time = now_sec * 1000,
+                        maintain_at = 0,
+                    }, req.seq or 0, 0)
+                    return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
+                end
+                if cmd == "reconnect" then
+                    local req = ...
+                    local frame = protocol.encode_response("ReconnectRes", {
+                        player_id = req.player_id,
+                        resume_token = "rt-rec-" .. req.player_id,
+                        server_time = now_sec * 1000,
+                        head_sid = req.last_sid or 0,
+                    }, req.seq or 0, 0)
+                    return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
                 end
                 return base_error.succ, true
             end,
@@ -401,9 +455,26 @@ local function setup_login(opts)
                 if cmd == "login" and agent_login_hook then
                     return agent_login_hook(target, ...)
                 end
-                if cmd == "login" or cmd == "reconnect" then
+                if cmd == "login" then
                     local req = ...
-                    return base_error.succ, { ok = true, player_id = req.player_id }
+                    local frame = protocol.encode_response("LoginRes", {
+                        player_id = req.player_id,
+                        resume_token = "rt-" .. req.player_id,
+                        server_version = "0.1.0",
+                        server_time = now_sec * 1000,
+                        maintain_at = 0,
+                    }, req.seq or 0, 0)
+                    return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
+                end
+                if cmd == "reconnect" then
+                    local req = ...
+                    local frame = protocol.encode_response("ReconnectRes", {
+                        player_id = req.player_id,
+                        resume_token = "rt-rec-" .. req.player_id,
+                        server_time = now_sec * 1000,
+                        head_sid = req.last_sid or 0,
+                    }, req.seq or 0, 0)
+                    return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
                 end
                 if cmd == "kick" then
                     return base_error.succ, true
@@ -1098,7 +1169,14 @@ describe("login service", function()
                     coroutine.yield("agent_yield")
                     error("simulated agent rpc panic")
                 end
-                return base_error.succ, { ok = true, player_id = req.player_id }
+                local frame = protocol.encode_response("LoginRes", {
+                    player_id = req.player_id,
+                    resume_token = "rt-" .. req.player_id,
+                    server_version = "0.1.0",
+                    server_time = 1700000000000,
+                    maintain_at = 0,
+                }, req.seq or 0, 0)
+                return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
             end,
         })
         finally(function()
@@ -1115,14 +1193,16 @@ describe("login service", function()
             token = auth.sign_hmac("alice_edge", 1700000300, AUTH_SECRET),
         }
 
-        -- 1. agent RPC 超时 -> INTERNAL_ERROR、忙锁释放（不依赖补偿 disconnect）
+        -- 1. agent RPC 超时 -> SERVER_BUSY、忙锁释放，并发送四元组 disconnect 清理可能迟到的绑定
         local sends_before = #env.sends
         local r_timeout = env.service:login({}, req)
         assert.is_false(r_timeout.ok)
-        assert.are.equal(game_error.INTERNAL_ERROR, r_timeout.code)
+        assert.are.equal(game_error.SERVER_BUSY, r_timeout.code)
         assert.is_nil(env.service.in_flight_accounts["alice_edge"])
         assert.are.equal(1, env.service.login_fail_total)
-        assert.are.equal(sends_before, #env.sends)
+        assert.are.equal(sends_before + 1, #env.sends)
+        assert.are.equal("disconnect", env.sends[#env.sends].cmd)
+        assert.are.equal(1, env.sends[#env.sends].args[5])
 
         -- 2. agent 返回 BUSY -> 透传 BUSY 且忙锁释放
         mode = "busy"
@@ -1208,7 +1288,14 @@ describe("login service", function()
                 if ban_during_agent_login and req.account == "race_victim" then
                     env.accounts["race_victim"].ban_until = 1700009999
                 end
-                return base_error.succ, { ok = true, player_id = req.player_id }
+                local frame = protocol.encode_response("LoginRes", {
+                    player_id = req.player_id,
+                    resume_token = "rt-" .. req.player_id,
+                    server_version = "0.1.0",
+                    server_time = 1700000000000,
+                    maintain_at = 0,
+                }, req.seq or 0, 0)
+                return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
             end,
         })
         finally(function()
@@ -1535,5 +1622,109 @@ describe("login service", function()
         assert.are.equal("done", env.orders["ord-stuck-1"].status)
         assert.are.equal(1, #env.mail_sends)
         assert.are.equal("order:ord-stuck-1", env.mail_sends[1].spec.biz_key)
+    end)
+
+    it("登录/重连沿全链路透传剩余时间预算，超时、缺少 frames 或复检失败时按四元组清理迟到绑定", function()
+        local mode = "ok"
+        local db_calls = 0
+        local env
+        env = setup_login({
+            accounts = {
+                budget_user = { account = "budget_user", player_id = "100801", ban_until = 0, is_gm = false },
+            },
+            db_find_hook = function(_filter)
+                db_calls = db_calls + 1
+                if mode == "slow_recheck" and db_calls == 2 then
+                    return base_error.timeout
+                end
+                if mode == "budget_drain_on_first_db" and db_calls == 1 then
+                    env.set_monotonic_ticks(1350)
+                end
+            end,
+            agent_login_hook = function(_target, req)
+                if mode == "agent_timeout" then
+                    return base_error.timeout
+                end
+                if mode == "missing_frames" then
+                    return base_error.succ, { ok = true, player_id = req.player_id }
+                end
+                local frame = protocol.encode_response("LoginRes", {
+                    player_id = req.player_id,
+                    resume_token = "rt-budget",
+                    server_version = "0.1.0",
+                    server_time = 1700000000000,
+                    maintain_at = 0,
+                }, req.seq or 0, 0)
+                return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
+            end,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        local function make_login_req(session_id, budget_ticks)
+            return {
+                gate_node = "gate",
+                gate_service = "gate",
+                gate_boot = "gboot-9",
+                session_id = session_id,
+                seq = 1,
+                budget_ticks = budget_ticks,
+                token = auth.sign_hmac("budget_user", 1700000300, AUTH_SECRET),
+            }
+        end
+
+        -- 1. 正常带预算登录透传 frames 且 agent 收到扣减 reserve 后的剩余预算
+        local ok_res = env.service:login({}, make_login_req(11, 400))
+        assert.is_true(ok_res.ok)
+        assert.are.equal(1, #ok_res.frames)
+        assert.are.equal(350, env.agent_calls[#env.agent_calls].timeout_ticks)
+        assert.are.equal(350, env.agent_calls[#env.agent_calls].args[1].budget_ticks)
+
+        -- 2. agent 登录超时 -> 发送四元组 disconnect 清理迟到绑定并返回 503
+        mode = "agent_timeout"
+        db_calls = 0
+        local sends_before = #env.sends
+        local r_to = env.service:login({}, make_login_req(12, 400))
+        assert.is_false(r_to.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_to.code)
+        assert.are.equal(sends_before + 1, #env.sends)
+        local disc1 = env.sends[#env.sends]
+        assert.are.equal("disconnect", disc1.cmd)
+        assert.are.equal("100801", disc1.args[1])
+        assert.are.equal("gboot-9", disc1.args[4])
+        assert.are.equal(12, disc1.args[5])
+
+        -- 3. 二次封禁复检超时 -> 发送四元组 disconnect 且绝不返回 LoginRes
+        mode = "slow_recheck"
+        db_calls = 0
+        sends_before = #env.sends
+        local r_rc = env.service:login({}, make_login_req(13, 400))
+        assert.is_false(r_rc.ok)
+        assert.is_nil(r_rc.frames)
+        assert.are.equal(game_error.SERVER_BUSY, r_rc.code)
+        assert.are.equal(sends_before + 1, #env.sends)
+        assert.are.equal(13, env.sends[#env.sends].args[5])
+
+        -- 4. agent 返回缺少 frames -> 拒绝登录并发送四元组 disconnect
+        mode = "missing_frames"
+        db_calls = 0
+        sends_before = #env.sends
+        local r_nf = env.service:login({}, make_login_req(14, 400))
+        assert.is_false(r_nf.ok)
+        assert.are.equal(game_error.INTERNAL_ERROR, r_nf.code)
+        assert.are.equal(sends_before + 1, #env.sends)
+        assert.are.equal(14, env.sends[#env.sends].args[5])
+
+        -- 5. 首次查库耗尽全部预算 -> 在调 agent 前提前返回 503，不触发 agent 登录
+        mode = "budget_drain_on_first_db"
+        db_calls = 0
+        env.set_monotonic_ticks(1000)
+        local agent_before = #env.agent_calls
+        local r_drain = env.service:login({}, make_login_req(15, 400))
+        assert.is_false(r_drain.ok)
+        assert.are.equal(game_error.SERVER_BUSY, r_drain.code)
+        assert.are.equal(agent_before, #env.agent_calls)
     end)
 end)

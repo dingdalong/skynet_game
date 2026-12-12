@@ -5,6 +5,7 @@ local protocol = require("game.protocol")
 
 local DEFAULT_TIMEOUT_TICKS = 500
 local DEFAULT_CLIENT_VERSION = "1.0.0"
+local UINT32_MAX = 0xFFFFFFFF
 
 ---@class testkit.GameClientOptions
 ---@field url string? 默认 WebSocket 地址（例如 `"ws://127.0.0.1:19100/ws"`）
@@ -47,7 +48,9 @@ local DEFAULT_CLIENT_VERSION = "1.0.0"
 ---@field closed boolean 当前连接是否已关闭
 ---@field close_reason string? 关闭原因
 ---@field next_seq integer 客户端自增请求序号
----@field last_sid integer 已收到的最大服务端下行 `sid`
+---@field last_sid integer 连续处理成功的最大服务端下行 `sid`
+---@field online boolean 当前连接是否已登录/重连成功进入在线态
+---@field sid_gap_detected boolean 是否检测到下行 `sid` 跳号或尾帧缺失
 ---@field player_id string? 最近登录/重连成功的玩家 ID
 ---@field resume_token string? 最近登录/重连获得的重连令牌
 ---@field pending table<integer, testkit.GameClientPending> 按 `seq` 索引的在途请求等待者
@@ -69,6 +72,8 @@ function GameClient:ctor(opts)
     self.close_reason = nil
     self.next_seq = 0
     self.last_sid = 0
+    self.online = false
+    self.sid_gap_detected = false
     self.arrival_seq = 0
     self.player_id = nil
     self.resume_token = nil
@@ -142,6 +147,7 @@ function GameClient:_on_eof(ws, reason)
     end
     self.ws = nil
     self.closed = true
+    self.online = false
     self.close_reason = reason
     self:_wake_all_waiters(reason)
 end
@@ -155,8 +161,32 @@ function GameClient:_on_frame(raw)
     self.arrival_seq = self.arrival_seq + 1
     frame.arrival_seq = self.arrival_seq
     local sid = frame.sid or 0
-    if sid > self.last_sid then
-        self.last_sid = sid
+    if sid > 0 then
+        local expected_sid = (self.last_sid == UINT32_MAX) and 1 or (self.last_sid + 1)
+        if sid == expected_sid then
+            self.last_sid = sid
+        elseif sid <= self.last_sid and not (self.last_sid == UINT32_MAX and sid == 1) then
+            -- 已处理过的重复帧，幂等忽略。
+            return
+        else
+            -- 检测到中间缺帧：停止应用后续帧且不推进 last_sid，由调用方重连补帧。
+            self.sid_gap_detected = true
+            return
+        end
+    elseif self.online and (frame.code or 0) == 0 and (frame.id or 0) ~= 0 then
+        local ctrl_name = protocol.name_of(frame.id)
+        if ctrl_name == "PingRes" then
+            local ok_ping, ping_body = pcall(protocol.decode_payload, "PingRes", frame.payload or "")
+            if
+                ok_ping
+                and type(ping_body) == "table"
+                and type(ping_body.head_sid) == "number"
+                and ping_body.head_sid > 0
+                and ping_body.head_sid ~= self.last_sid
+            then
+                self.sid_gap_detected = true
+            end
+        end
     end
 
     local seq = frame.seq or 0
@@ -317,6 +347,8 @@ end
 function GameClient:login(token, opts)
     assert(type(token) == "string", "login token 必须是 string")
     self.last_sid = 0
+    self.online = false
+    self.sid_gap_detected = false
     local frame, res = self:request("LoginReq", {
         token = token,
         client_version = (opts and opts.client_version) or self.client_version,
@@ -325,6 +357,7 @@ function GameClient:login(token, opts)
     if frame ~= nil and (frame.code or 0) == 0 and type(res) == "table" then
         self.player_id = res.player_id
         self.resume_token = res.resume_token
+        self.online = true
     end
     return frame, res
 end
@@ -340,6 +373,8 @@ function GameClient:reconnect(opts)
     assert(type(player_id) == "string" and player_id ~= "", "reconnect 缺少 player_id")
     assert(type(resume_token) == "string" and resume_token ~= "", "reconnect 缺少 resume_token")
 
+    self.online = false
+    self.sid_gap_detected = false
     local frame, res = self:request("ReconnectReq", {
         player_id = player_id,
         resume_token = resume_token,
@@ -348,6 +383,7 @@ function GameClient:reconnect(opts)
     if frame ~= nil and (frame.code or 0) == 0 and type(res) == "table" then
         self.player_id = res.player_id
         self.resume_token = res.resume_token
+        self.online = true
     end
     return frame, res
 end
@@ -417,6 +453,7 @@ end
 function GameClient:close(code, reason)
     local ws = self.ws
     self.ws = nil
+    self.online = false
     if not self.closed then
         self.closed = true
         self.close_reason = reason or "client_close"

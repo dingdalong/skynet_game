@@ -46,6 +46,7 @@ message PingReq {
 message PingRes {
   uint64 client_time = 1;
   uint64 server_time = 2;
+  uint32 head_sid = 3;
 }
 
 message LoginReq {

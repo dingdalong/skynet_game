@@ -10,11 +10,11 @@
 - **仅接受 Binary 帧**：所有协议消息必须以 WebSocket `binary` 帧收发；发送 `text` 等非二进制帧会收到 `ErrorCode.BAD_REQUEST (400)` 并累计协议违规次数（默认达 `max_violations = 5` 触发 `KICK_PROTOCOL_ERROR` 断连）。
 - **单帧大小上限**：受 `gate.ws.max_frame_bytes` 限制（默认 `65536` 字节，Skynet WebSocket 帧硬上限 `256 KiB`）；超限返回 `ErrorCode.PAYLOAD_TOO_LARGE (413)` 并计一次协议违规。
 - **心跳、断连探测与超时**：
-  - 建连后须在 `login_timeout_sec`（默认 `10s`）内完成 `LoginReq` 或 `ReconnectReq`；未登录阶段的 `PingReq` 由 `gate` 本地回复。
-  - 登录进入在线态后，`PingReq` 由 `gate` 转发至 `agent` 处理并返回 `PingRes(sid = 0)`，同时刷新网关连接空闲超时（`gate.ws.idle_timeout_sec`，默认 `60s`）与服务端玩家会话租约（`game.session_timeout_sec`，默认 `300s`）。
+  - 建连后须在 `login_timeout_sec`（默认 `10s`）内完成 `LoginReq` 或 `ReconnectReq`；未登录阶段的 `PingReq` 由 `gate` 本地回复（`head_sid = 0`）。
+  - 登录进入在线态后，`PingReq` 由 `gate` 转发至 `agent` 处理并返回 `PingRes(sid = 0, head_sid = 当前服务端已发追踪帧最大序号)`，同时刷新网关连接空闲超时（`gate.ws.idle_timeout_sec`，默认 `60s`）与服务端玩家会话租约（`game.session_timeout_sec`，默认 `300s`）。
   - **客户端心跳与主动重连规则**：
     - 在线期间建议按固定周期（如每 `10~15s`）发送一次 `PingReq`（注意 `PingReq` 同样计入单连接令牌桶限流，默认容量 `30`、速率 `15/s`）。
-    - **连续 3 个心跳周期未收到 `PingRes`**（例如弱网假死、TCP 半开或网关与逻辑服间网络抖动），客户端应**主动断开当前 WebSocket 连接**，新建连接并发送 `ReconnectReq` 恢复会话；重连时**可以且允许切换至任意一台健康网关节点**，服务端 `agent` 会无缝接管内存中的玩家对象并补发断线期间遗漏帧。
+    - **连续 3 个心跳周期未收到 `PingRes`**（例如弱网假死、TCP 半开或网关与逻辑服间网络抖动），或**在线态收到 `PingRes.head_sid > 0` 且 `PingRes.head_sid ~= last_sid`**（说明末尾批次下行帧丢失或序列号已回绕），客户端应**主动断开当前 WebSocket 连接**，新建连接并携带连续确认的 `last_sid` 发送 `ReconnectReq` 恢复会话；重连时**可以且允许切换至任意一台健康网关节点**，服务端 `agent` 会无缝接管内存中的玩家对象并补发断线期间遗漏帧。
     - 若在线连接上收到 `ErrorCode.SESSION_EXPIRED (410)`（例如逻辑服重启或会话租约已到期），客户端须**主动关闭旧连接**（已登录连接在同一 WS 上直接重发 `LoginReq` 会被网关拒绝），清空 `resume_token` / `last_sid` 后重建连接发起 `LoginReq`。
 - **Skynet `http/websocket.lua` 的 `Sec-WebSocket-Protocol` 怪癖**：
   - Skynet 内置 `http.websocket` 服务端要求 `Sec-WebSocket-Version: 13`。
@@ -128,7 +128,14 @@ for byte in utf8_bytes("game." + MessageName):
   - 凡登录/重连之后的业务响应、业务错误帧与所有业务 `*Push` 均携带 `sid > 0` 并写入玩家回放环（默认最多 `128` 帧且总字节 `<= 256 KiB`）。
   - 控制帧（`PingRes`、`LoginRes`、`ReconnectRes`、`KickPush`）及网关直接返回的错误帧携带 `sid = 0`，不写入回放环。
   - 若极长会话触及 `0xFFFFFFFF` 上限，服务端清空回放环并将 `sid` 回绕至 `1`，跨界重连时安全返回 `SESSION_EXPIRED` 退回完整登录。
-- 客户端在单次登录会话中维护 `last_sid = max(last_sid, frame.sid)`（忽略 `sid == 0`）；发起新的 `LoginReq` 前将 `last_sid` 归零。
+- 客户端在单次登录会话中必须将 **`last_sid` 维护为连续处理成功的最大序号**（忽略 `sid == 0` 的控制帧；发起新的 `LoginReq` 前将 `last_sid` 归零），严禁简单取 `max(last_sid, frame.sid)`：
+  - 期望的下一条追踪帧序号为 `expected_sid = (last_sid == 0xFFFFFFFF) ? 1 : (last_sid + 1)`。
+  - 收到 `frame.sid == expected_sid`：按序应用该帧，再将 `last_sid` 推进为 `frame.sid`。
+  - 收到 `frame.sid <= last_sid`（未发生回绕）：属于重复帧，直接幂等忽略。
+  - 收到 `frame.sid ~= expected_sid`（发现中间跳号缺帧）：**立即暂停应用该帧及后续业务帧，切勿推进 `last_sid`**，主动关闭当前 WebSocket 连接并以当前 `last_sid` 发起 `ReconnectReq` 补帧（若超出回放环窗口收到 `410 SESSION_EXPIRED`，退回完整 `LoginReq`）。
+  - **尾帧丢失检测（`PingRes.head_sid` vs `ReconnectRes.head_sid`）**：
+    - **`PingRes.head_sid`**：在线态 `PingRes` 由 `agent` 与业务帧在同一 FIFO 通道按序发出，表示**在本条 `PingRes` 之前已经全部发出完毕的追踪帧上限**（未登录时由网关本地回包固定为 `0`）。客户端处于在线态时，若收到 `PingRes.head_sid > 0` 且 `PingRes.head_sid ~= last_sid`，即说明此前有尾帧丢失（或已跨 `0xFFFFFFFF` 回绕），应立即断开连接并以当前 `last_sid` 发起 `ReconnectReq`。
+    - **`ReconnectRes.head_sid`**：表示**即将紧随 `ReconnectRes` 之后按序补发完毕的追踪帧上限**（帧在 `ReconnectRes` 之后到达），仅用于告知本次补帧目标水位，勿与 `PingRes.head_sid` 混淆。
 
 ### 5.2 登录与断线重连流程
 
@@ -139,17 +146,15 @@ sequenceDiagram
     participant A as game (login / agent)
     C->>G: WebSocket Connect /ws (省略 Sec-WebSocket-Protocol 或 "chat")
     C->>G: LoginReq(token, client_version, client_info) [seq=1]
-    G->>A: login RPC
-    A-->>G: LoginRes(player_id, resume_token, server_version, server_time, maintain_at) [seq=1, sid=0]
-    A-->>G: 可选 NewDayPush / on_login 推送 [seq=0, sid=1..N]
-    G-->>C: 下行帧（先 LoginRes，后 sid=1..N）
-    Note over C,A: 断线或连续 3 个心跳周期未收到 PingRes -> 客户端主动断开旧连接；会话租约期(默认 300s)内推送继续入回放环
+    G->>A: login RPC (携带剩余时间预算)
+    A-->>G: login RPC 返回结果 + LoginRes [seq=1, sid=0] + 初始推送 [sid=1..N]
+    G-->>C: 确认鉴权成功后按序写出 LoginRes -> 初始推送 -> 暂存后续推送
+    Note over C,A: 断线 / 连续 3 次无 PingRes / 收到跳号 sid / 在线 PingRes.head_sid ~= last_sid -> 客户端主动断开旧连接；租约期(默认 300s)内推送继续入回放环
     C->>G: 新建 WebSocket（可换任意网关），发送 ReconnectReq(player_id, resume_token, last_sid) [seq=1]
-    G->>A: reconnect RPC
+    G->>A: reconnect RPC (携带剩余时间预算)
     alt 租约期内 + token 匹配 + last_sid 未越界且未断档
-        A-->>G: ReconnectRes(player_id, new_resume_token, server_time, head_sid) [seq=1, sid=0]
-        A-->>G: 重放回放环中所有 sid > last_sid 的帧
-        G-->>C: 下行帧（客户端更新 resume_token 与 last_sid）
+        A-->>G: reconnect RPC 返回结果 + ReconnectRes(head_sid) [sid=0] + 重放帧 (sid > last_sid)
+        G-->>C: 确认鉴权成功后按序写出 ReconnectRes -> 重放帧 -> 暂存后续推送（客户端连续推进 last_sid）
     else 租约已过期 / 节点重启 / token 失效 / last_sid 断档或越界
         A-->>G: ErrorCode.SESSION_EXPIRED (410) [seq=1, sid=0]
         G-->>C: 错误帧 -> 客户端清空 resume_token/last_sid，回退发送 LoginReq

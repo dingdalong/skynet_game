@@ -89,8 +89,9 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 
 - 每个连接建连时分配进程内单调递增的 `session_id`（`Session._state.next_session_id` 热修保活），**绝不直接拿操作系统会复用的 `fd` 当会话标识**，彻底消除 fd ABA 串流风险。
 - 状态转换：`connected` → `authing`（`begin_auth`）→ `online`（`bind_online`）→ `closed`（幂等 `mark_closed`）；任何认证失败回退到 `connected` 时均轮换 `session_id`（`cancel_auth` 保留原 `connected_at`），防止迟到帧串号或同连接重试自踢。
-- **`can_deliver()` 覆盖 `authing | online`**：`agent` 在返回 `login`/`reconnect` RPC 结果之前就会异步发回 `LoginRes`/`ReconnectRes`，此时网关会话仍在 `authing` 态；若 `deliver` 到达时目标 `session_id` 已不存在或 `gate_boot` 不匹配，直接静默丢弃。
-- **在线心跳透传**：未登录连接的 `PingReq` 由 `ws_gate` 本地回复；进入 `online` 态后，`PingReq` 直接转发给目标 `agent`，由 `agent` 刷新玩家活跃租约并返回逻辑时钟 `PingRes(sid=0)`。
+- **`authing` 暂存与唯一结果返回路径**：`agent` 在登录/重连 RPC 返回值内直接携带控制帧（`LoginRes` / `ReconnectRes`）及有上限的初始/回放帧（超限溢流走 `deliver`）；网关在 `authing` 态收到 `deliver` 仅入有上限的 `pending_deliver` 暂存队列而不直接写套接字，待鉴权 RPC 确认成功后先切换 `online` 并按“控制帧/初始帧 → 暂存推送”顺序写出，失败或超时则丢弃暂存队列并轮换 `session_id`，确保同一登录请求绝不产生成功帧与错误帧矛盾。
+- **写出失败主动断连**：`ws_gate` 在 `deliver` 或鉴权成功写出帧时若 `websocket.write` 返回失败，立即清理会话、通知 `agent` 解绑并异步关闭套接字，避免静默丢帧后继续写出后续帧造成客户端状态失步。
+- **在线心跳透传**：未登录连接的 `PingReq` 由 `ws_gate` 本地回复（`head_sid = 0`）；进入 `online` 态后，`PingReq` 直接转发给目标 `agent`，由 `agent` 刷新玩家活跃租约并返回携带 `head_sid = player.head_sid` 的 `PingRes(sid=0)`，供客户端及时发现尾帧丢失。
 - **断线通知仅为可选优化**：客户端关闭连接或鉴权中段断连时，`ws_gate` 尽力向目标 `agent` 发送 `disconnect` 以便尽快解绑会话；即使通知因网络故障或进程崩溃丢失，`agent` 侧单一活动租约也会在 `session_timeout_sec` 后自动回收，不依赖断线通知必达。
 
 ### 5.2 FIFO 保序、限流与慢消费者保护

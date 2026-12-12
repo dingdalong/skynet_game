@@ -21,6 +21,7 @@ local GATE_CLUSTER_SERVICE = "gate"
 local DEFAULT_CLOSE_FALLBACK_TICKS = 100
 local AUTH_TIMEOUT_GRACE_SEC = 5
 local MIN_AUTH_RPC_TIMEOUT_TICKS = 300
+local MAX_AUTHING_DELIVER_BYTES = 262144
 local MAX_PLAYER_ID_BYTES = 128
 local MAX_IP_BYTES = 64
 
@@ -349,6 +350,18 @@ function Gate:_send_frame(fd, frame)
     return false
 end
 
+---下行写出失败时立即清理会话、通知 agent 解绑并异步关闭连接，防止静默丢帧导致客户端状态失步。
+---@param session gate.Session
+function Gate:_close_on_write_error(session)
+    if not session or session.closed then
+        return
+    end
+    local fd = session.fd
+    log.warn("ws_gate", "ws_write", "下行帧写出失败，主动断开会话 fd=%d session_id=%d", fd, session.session_id)
+    self:_cleanup_session(fd, session, true)
+    self:_close_socket_async(fd, 1006, "write_failed")
+end
+
 ---@param fd integer
 ---@param ws_code integer?
 ---@param ws_reason string?
@@ -538,12 +551,26 @@ function Gate:_handle_ping(session, seq, payload)
     self:_send_frame(session.fd, reply)
 end
 
+---@param frames any
+---@return boolean
+local function is_valid_auth_frames(frames)
+    if type(frames) ~= "table" or #frames == 0 then
+        return false
+    end
+    for i = 1, #frames do
+        if type(frames[i]) ~= "string" or #frames[i] == 0 then
+            return false
+        end
+    end
+    return true
+end
+
 ---@param session gate.Session
 ---@param seq integer
 ---@param game_node string
 ---@param rpc_code base_error
 ---@param res any
----@param auth_ctx { session_id: integer, game_boot: string? }?
+---@param auth_ctx { session_id: integer, game_boot: string?, player_id: string?, target_node: string?, target_agent: string? }?
 function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
     local auth_session_id = (auth_ctx and auth_ctx.session_id) or session.session_id
     if rpc_code ~= base_error.succ then
@@ -557,6 +584,18 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
             -- 轮换 session_id，彻底隔离迟到的旧鉴权下行帧或 KICK_DUPLICATE_LOGIN 自踢。
             self:_rotate_session_id(session)
             self:_send_error(session.fd, game_error.SERVER_BUSY, seq, 0, "login service unavailable")
+        end
+        if
+            rpc_code == base_error.timeout
+            and auth_ctx ~= nil
+            and type(auth_ctx.player_id) == "string"
+            and auth_ctx.player_id ~= ""
+            and type(auth_ctx.target_node) == "string"
+            and auth_ctx.target_node ~= ""
+            and type(auth_ctx.target_agent) == "string"
+            and auth_ctx.target_agent ~= ""
+        then
+            self:_send_disconnect(auth_ctx.target_node, auth_ctx.target_agent, auth_ctx.player_id, auth_session_id)
         end
         if rpc_code == base_error.call_fail then
             -- 仅在连接级调用失败时异步单飞重连；timeout 不重连以防止健康集群链路重连风暴。
@@ -597,6 +636,16 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
         return
     end
 
+    if not is_valid_auth_frames(res.frames) then
+        log.failure("ws_gate", "auth", "login 返回缺少有效的控制帧 frames")
+        if session:cancel_auth(self:_now()) then
+            self:_rotate_session_id(session)
+            self:_send_error(session.fd, game_error.INTERNAL_ERROR, seq, 0, "invalid login response frames")
+        end
+        self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
+        return
+    end
+
     local target_liveness = self.game_liveness[target_game_node]
     local target_restarted = auth_ctx ~= nil
         and auth_ctx.game_boot ~= nil
@@ -631,7 +680,24 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
         return
     end
 
+    local pending_frames = session:take_pending_deliver()
     session:bind_online(player_id, target_game_node, agent_service, self:_now())
+
+    local auth_frames = res.frames
+    for i = 1, #auth_frames do
+        if not self:_send_frame(session.fd, auth_frames[i]) then
+            self:_close_on_write_error(session)
+            return
+        end
+    end
+    if pending_frames then
+        for i = 1, #pending_frames do
+            if not self:_send_frame(session.fd, pending_frames[i]) then
+                self:_close_on_write_error(session)
+                return
+            end
+        end
+    end
 end
 
 ---@param session gate.Session
@@ -659,12 +725,14 @@ function Gate:_handle_login(session, seq, payload, now)
 
     local session_id = session.session_id
     local game_boot = self.game_liveness[game_node] and self.game_liveness[game_node].game_boot or nil
+    local timeout_ticks = self:_auth_rpc_timeout_ticks()
     local req = {
         gate_node = self.node_name,
         gate_service = self.gate_service,
         gate_boot = self.boot_id,
         session_id = session_id,
         seq = seq,
+        budget_ticks = timeout_ticks,
         token = body.token or "",
         ip = session.ip,
         client_version = body.client_version or "",
@@ -672,7 +740,7 @@ function Gate:_handle_login(session, seq, payload, now)
     }
     local rpc_code, res = network_rpc.call_timeout(
         { node = game_node, service = "@login" },
-        self:_auth_rpc_timeout_ticks(),
+        timeout_ticks,
         "login",
         req
     )
@@ -721,12 +789,14 @@ function Gate:_handle_reconnect(session, seq, payload, now)
 
     local session_id = session.session_id
     local game_boot = liveness and liveness.game_boot or nil
+    local timeout_ticks = self:_auth_rpc_timeout_ticks()
     local req = {
         gate_node = self.node_name,
         gate_service = self.gate_service,
         gate_boot = self.boot_id,
         session_id = session_id,
         seq = seq,
+        budget_ticks = timeout_ticks,
         player_id = player_id,
         resume_token = body.resume_token or "",
         last_sid = body.last_sid or 0,
@@ -734,13 +804,16 @@ function Gate:_handle_reconnect(session, seq, payload, now)
     }
     local rpc_code, res = network_rpc.call_timeout(
         { node = game_node, service = "@login" },
-        self:_auth_rpc_timeout_ticks(),
+        timeout_ticks,
         "reconnect",
         req
     )
     self:_finish_auth(session, seq, game_node, rpc_code, res, {
         session_id = session_id,
         game_boot = game_boot,
+        player_id = player_id,
+        target_node = game_node,
+        target_agent = agent_service,
     })
 end
 
@@ -1144,7 +1217,7 @@ function Gate:_on_liveness_tick()
     end
 end
 
----集群下行投递命令：校验 gate_boot，仅向 authing/online 状态会话写出二进制帧。
+---集群下行投递命令：校验 gate_boot；`authing` 态有上限暂存，`online` 态直接写出并在写失败时断开会话。
 ---@param _ base.CommandContext
 ---@param gate_boot string
 ---@param batch { session_id: integer, frame: string }[]
@@ -1158,7 +1231,19 @@ function Gate:deliver(_, gate_boot, batch)
         if type(item) == "table" and item.session_id ~= nil and type(item.frame) == "string" then
             local session = self.sessions_by_id[item.session_id]
             if session and session:can_deliver() then
-                self:_send_frame(session.fd, item.frame)
+                if session.state == "authing" then
+                    if not session:enqueue_pending_deliver(item.frame, MAX_AUTHING_DELIVER_BYTES) then
+                        log.warn(
+                            "ws_gate",
+                            "deliver",
+                            "authing 下行暂存队列超上限，丢弃后续帧 session_id=%d bytes=%d",
+                            session.session_id,
+                            session.pending_deliver_bytes
+                        )
+                    end
+                elseif not self:_send_frame(session.fd, item.frame) then
+                    self:_close_on_write_error(session)
+                end
             end
         end
     end
