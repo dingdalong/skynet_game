@@ -11,12 +11,12 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@field multicast table?
 ---@field datacenter table?
 ---@field lfs table?
----@field datacheck (fun(name: string): (fun(data: table): any, any)?)?
+---@field datacheck (fun(name: string): (fun(data: table, get_table?: fun(other: string): table): any, any)?)?
 ---@field queue (fun(): fun(fn: function, ...): ...)?
 
 ---@class game.DataTableOptions
 ---@field deps game.DataTableDeps?
----@field validators table<string, fun(data: table): any, any>?
+---@field validators table<string, fun(data: table, get_table?: fun(other: string): table): any, any>?
 
 ---@class game.DataTableState
 ---@field cache table<string, table>
@@ -231,11 +231,11 @@ local function scan_lua_files(dir, lfs_mod)
     return clean_dir, names
 end
 
+---Pass 1：纯文本沙箱读取单张原始配表，不触发 `datacheck`。
 ---@param clean_dir string
 ---@param name string
----@param opts game.DataTableOptions?
 ---@return table
-local function load_and_validate(clean_dir, name, opts)
+local function load_raw_table(clean_dir, name)
     local path = clean_dir .. "/" .. name .. ".lua"
     -- 通过 io.open + load 绕过 Skynet codecache 对 loadfile 的按路径缓存，确保热重载读到最新源码，
     -- 同时保持 `"t"` 纯文本模式与 `{}` 空环境沙箱，禁止配表访问全局运行态。
@@ -258,28 +258,89 @@ local function load_and_validate(clean_dir, name, opts)
     if type(data) ~= "table" then
         fail("配表必须返回 table: " .. path)
     end
-
-    local validator = resolve_validator(name, opts)
-    if validator then
-        local ok_v, transformed, val_err = pcall(validator, data)
-        if not ok_v then
-            fail(string.format("校验配表失败 name=%s: %s", name, tostring(transformed)))
-        end
-        if transformed == false then
-            fail(string.format("校验配表失败 name=%s: %s", name, tostring(val_err or "validation failed")))
-        end
-        if transformed == nil and val_err ~= nil then
-            fail(string.format("校验配表失败 name=%s: %s", name, tostring(val_err)))
-        end
-        if transformed ~= nil and transformed ~= true then
-            if type(transformed) ~= "table" then
-                fail("datacheck 返回值必须是 table、true、false 或 nil: " .. name)
-            end
-            data = transformed
-        end
-    end
-    validate_pack_value(data, name, {}, 1)
     return data
+end
+
+---两段式加载与校验（起服 `load_dir` 与局部热更 `reload` 共用同一套逻辑，零热更特判）：
+---Pass 1 先把本批目标原始表全部读入 `raw_staged`；
+---Pass 2 统一执行 `datacheck(data, get_table)`（其中 `get_table(other)` 优先取本批已校验/暂存表，否则读已上线 `DataTable.get(other)`）与 `validate_pack_value`。
+---@param clean_dir string
+---@param target_names string[]
+---@param opts game.DataTableOptions?
+---@return table<string, table>
+local function stage_and_validate(clean_dir, target_names, opts)
+    ---@type table<string, table>
+    local raw_staged = {}
+    for index = 1, #target_names do
+        local name = target_names[index]
+        raw_staged[name] = load_raw_table(clean_dir, name)
+    end
+
+    ---@type table<string, table>
+    local validated_staged = {}
+    ---@type table<string, boolean>
+    local validating = {}
+
+    local validate_one
+    ---@param other string
+    ---@return table
+    local function get_table(other)
+        assert(type(other) == "string" and other ~= "", "跨表查询表名必须是非空字符串")
+        if validated_staged[other] ~= nil then
+            return validated_staged[other]
+        end
+        if raw_staged[other] ~= nil then
+            if validating[other] then
+                -- 若两张表互为跨表引用，返回原始表打破递归死循环。
+                return raw_staged[other]
+            end
+            return validate_one(other)
+        end
+        return DataTable.get(other, opts)
+    end
+
+    ---@param name string
+    ---@return table
+    validate_one = function(name)
+        if validated_staged[name] ~= nil then
+            return validated_staged[name]
+        end
+        validating[name] = true
+        local data = raw_staged[name]
+        local validator = resolve_validator(name, opts)
+        if validator then
+            local ok_v, transformed, val_err = pcall(validator, data, get_table)
+            if not ok_v then
+                validating[name] = nil
+                fail(string.format("校验配表失败 name=%s: %s", name, tostring(transformed)))
+            end
+            if transformed == false then
+                validating[name] = nil
+                fail(string.format("校验配表失败 name=%s: %s", name, tostring(val_err or "validation failed")))
+            end
+            if transformed == nil and val_err ~= nil then
+                validating[name] = nil
+                fail(string.format("校验配表失败 name=%s: %s", name, tostring(val_err)))
+            end
+            if transformed ~= nil and transformed ~= true then
+                if type(transformed) ~= "table" then
+                    validating[name] = nil
+                    fail("datacheck 返回值必须是 table、true、false 或 nil: " .. name)
+                end
+                data = transformed
+            end
+        end
+        validate_pack_value(data, name, {}, 1)
+        validating[name] = nil
+        validated_staged[name] = data
+        return data
+    end
+
+    for index = 1, #target_names do
+        validate_one(target_names[index])
+    end
+
+    return validated_staged
 end
 
 ---配置默认依赖注入（主要供单元测试使用）。
@@ -301,12 +362,7 @@ function DataTable.load_dir(dir, opts)
     local datacenter = get_dep("datacenter", "skynet.datacenter", opts)
 
     local clean_dir, names = scan_lua_files(dir, lfs_mod)
-    ---@type table<string, table>
-    local staged = {}
-    for index = 1, #names do
-        local name = names[index]
-        staged[name] = load_and_validate(clean_dir, name, opts)
-    end
+    local staged = stage_and_validate(clean_dir, names, opts)
 
     for index = 1, #names do
         local name = names[index]
@@ -380,12 +436,7 @@ local function reload_impl(dir, names, opts)
         table.sort(target_names)
     end
 
-    ---@type table<string, table>
-    local staged = {}
-    for index = 1, #target_names do
-        local name = target_names[index]
-        staged[name] = load_and_validate(clean_dir, name, opts)
-    end
+    local staged = stage_and_validate(clean_dir, target_names, opts)
 
     for index = 1, #target_names do
         local name = target_names[index]

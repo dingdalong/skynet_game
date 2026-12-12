@@ -1,0 +1,281 @@
+local base_error = require("base_error")
+local calendar = require("game.calendar")
+local clock = require("game.clock")
+
+local DATACENTER_GROUP = "game"
+local DATACENTER_OPEN_TIME_KEY = "server_meta_open_time"
+local DATACENTER_CHANNEL_KEY = "server_meta_channel"
+local DEFAULT_DB_ADDR = ".database"
+local DEFAULT_COLLECTION = "server_meta"
+local META_DOC_ID = "server"
+
+local modname = ...
+local existing = (type(modname) == "string" and package.loaded[modname]) or package.loaded["game.server_meta"]
+
+---@class game.ServerMetaDeps
+---@field multicast table?
+---@field datacenter table?
+---@field rpc table?
+
+---@class game.ServerMetaOptions
+---@field deps game.ServerMetaDeps?
+---@field db_addr network.RpcAddress?
+---@field collection string?
+---@field env string?
+---@field force boolean?
+---@field now integer?
+---@field fallback_open_time integer?
+
+---@class game.ServerMetaState
+---@field open_time integer?
+---@field channel table?
+---@field channel_id integer?
+---@field pub_channel table?
+---@field on_change (fun(new_open_time: integer?, prev_open_time: integer?))?
+---@field deps game.ServerMetaDeps?
+local state = (type(existing) == "table" and type(existing._state) == "table") and existing._state
+    or {
+        open_time = nil,
+        channel = nil,
+        channel_id = nil,
+        pub_channel = nil,
+        on_change = nil,
+        deps = nil,
+    }
+
+---@class game.ServerMeta
+---@field _state game.ServerMetaState
+local ServerMeta = {
+    _state = state,
+}
+
+---@param key "multicast"|"datacenter"|"rpc"
+---@param module_name string
+---@param opts game.ServerMetaOptions?
+---@return table
+local function get_dep(key, module_name, opts)
+    local override = opts and opts.deps and opts.deps[key]
+    if override ~= nil then
+        return override
+    end
+    if state.deps and state.deps[key] ~= nil then
+        return state.deps[key]
+    end
+    return require(module_name)
+end
+
+---@param raw any
+---@return integer?
+local function normalize_open_time(raw)
+    if type(raw) == "number" and math.type(raw) == "integer" and raw > 0 then
+        return raw
+    end
+    return nil
+end
+
+---配置默认依赖注入（主要供单元测试使用）。
+---@param deps game.ServerMetaDeps?
+function ServerMeta.set_deps(deps)
+    assert(deps == nil or type(deps) == "table", "deps 必须是 table 或 nil")
+    state.deps = deps
+end
+
+---在节点 `main.lua` 启动阶段（`.database` 启动后）加载 `server_meta` 单文档并初始化组播通道。
+---允许开服时间尚未设置（`open_time = nil`）时正常起服，后续通过 GM `set_open_time` 动态写入并全服同步。
+---@param opts game.ServerMetaOptions?
+---@return integer? open_time
+function ServerMeta.init(opts)
+    assert(opts == nil or type(opts) == "table", "opts 必须是 table 或 nil")
+    local rpc = get_dep("rpc", "network.rpc", opts)
+    local multicast = get_dep("multicast", "skynet.multicast", opts)
+    local datacenter = get_dep("datacenter", "skynet.datacenter", opts)
+    local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
+    local collection = (opts and opts.collection) or DEFAULT_COLLECTION
+
+    local code, doc = rpc.call(db_addr, "find_one", collection, { _id = META_DOC_ID })
+    assert(code == base_error.succ, "加载 server_meta 失败 code=" .. tostring(code))
+
+    local loaded_open_time = type(doc) == "table" and normalize_open_time(doc.open_time) or nil
+    if loaded_open_time == nil then
+        local fallback = opts and opts.fallback_open_time
+        if fallback == nil then
+            local ok_cfg, cfg = pcall(require, "etc.cfg")
+            if ok_cfg and type(cfg) == "table" and type(cfg.server) == "table" then
+                fallback = cfg.server.open_time
+            end
+        end
+        loaded_open_time = normalize_open_time(fallback)
+    end
+    state.open_time = loaded_open_time
+
+    if state.pub_channel == nil then
+        local ch = multicast.new()
+        state.pub_channel = ch
+        state.channel_id = ch.channel
+    end
+    datacenter.set(DATACENTER_GROUP, DATACENTER_CHANNEL_KEY, state.pub_channel.channel)
+    datacenter.set(DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY, state.open_time or 0)
+    return state.open_time
+end
+
+---处理开服时间变更组播通知。
+---@param msg any
+function ServerMeta._on_multicast(msg)
+    if type(msg) ~= "table" then
+        return
+    end
+    local prev = state.open_time
+    state.open_time = normalize_open_time(msg.open_time)
+    if type(state.on_change) == "function" then
+        local ok, err = xpcall(state.on_change, debug.traceback, state.open_time, prev)
+        if not ok then
+            require("log").failure("game.server_meta", "on_change", err)
+        end
+    end
+end
+
+---在业务服务 `init()` 中订阅开服时间变更并初始化本地缓存。
+---@param on_change (fun(new_open_time: integer?, prev_open_time: integer?))?
+---@param opts game.ServerMetaOptions?
+---@return boolean attached
+function ServerMeta.attach(on_change, opts)
+    assert(on_change == nil or type(on_change) == "function", "on_change 必须是函数或 nil")
+    assert(opts == nil or type(opts) == "table", "opts 必须是 table 或 nil")
+
+    if state.channel ~= nil then
+        state.on_change = on_change
+        return true
+    end
+
+    local ok_dc, datacenter = pcall(get_dep, "datacenter", "skynet.datacenter", opts)
+    if not ok_dc or type(datacenter) ~= "table" or type(datacenter.get) ~= "function" then
+        return false
+    end
+    local ok_ch, ch_id = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_CHANNEL_KEY)
+    if not ok_ch or ch_id == nil then
+        return false
+    end
+    local ok_ot, stored_ot = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY)
+    state.open_time = ok_ot and normalize_open_time(stored_ot) or nil
+
+    local multicast = get_dep("multicast", "skynet.multicast", opts)
+    state.on_change = on_change
+    state.channel_id = ch_id
+    local ch = multicast.new({
+        channel = ch_id,
+        dispatch = function(_self, _source, msg)
+            ServerMeta._on_multicast(msg)
+        end,
+    })
+    ch:subscribe()
+    state.channel = ch
+    return true
+end
+
+---仅同步本节点本地缓存与组播（供多 `game` 节点对端同步使用，不重复写库）。
+---@param open_time integer?
+---@param opts game.ServerMetaOptions?
+---@return integer?
+function ServerMeta.publish_local(open_time, opts)
+    local normalized = normalize_open_time(open_time)
+    state.open_time = normalized
+    local ok_dc, datacenter = pcall(get_dep, "datacenter", "skynet.datacenter", opts)
+    if ok_dc and type(datacenter) == "table" and type(datacenter.set) == "function" then
+        pcall(datacenter.set, DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY, normalized or 0)
+        if state.pub_channel == nil then
+            local ok_ch, ch_id = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_CHANNEL_KEY)
+            ch_id = (ok_ch and ch_id) or state.channel_id
+            if ch_id ~= nil then
+                local ok_mc, multicast = pcall(get_dep, "multicast", "skynet.multicast", opts)
+                if ok_mc and type(multicast) == "table" then
+                    state.pub_channel = multicast.new({ channel = ch_id })
+                    state.channel_id = ch_id
+                end
+            end
+        end
+    end
+    if state.pub_channel ~= nil then
+        state.pub_channel:publish({ open_time = normalized or 0 })
+    end
+    return normalized
+end
+
+---动态设置开服时间（写入 MongoDB `server_meta` 并广播刷新本节点全部服务缓存）。
+---生产环境若服务器已正式开服，必须显式传入 `opts.force = true` 防误改。
+---@param open_time integer
+---@param opts game.ServerMetaOptions?
+---@return boolean ok
+---@return string? err
+function ServerMeta.set_open_time(open_time, opts)
+    if type(open_time) ~= "number" or math.type(open_time) ~= "integer" or open_time < 1 then
+        return false, "open_time must be a positive integer"
+    end
+    assert(opts == nil or type(opts) == "table", "opts 必须是 table 或 nil")
+
+    local env_name = opts and opts.env
+    if env_name == nil then
+        local ok_cfg, cfg = pcall(require, "etc.cfg")
+        if ok_cfg and type(cfg) == "table" and type(cfg.runtime) == "table" then
+            env_name = cfg.runtime.env
+        end
+    end
+    local now = (opts and opts.now) or clock.now()
+    if env_name == "prod" and ServerMeta.is_opened(now) and not (opts and opts.force == true) then
+        return false, "server already opened in prod; force=true required"
+    end
+
+    local rpc = get_dep("rpc", "network.rpc", opts)
+    local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
+    local collection = (opts and opts.collection) or DEFAULT_COLLECTION
+    local code = rpc.call_no_timeout(db_addr, "store_fields", collection, { _id = META_DOC_ID }, {
+        open_time = open_time,
+        updated_at = os.time(),
+    }, { upsert = true })
+    if code ~= base_error.succ then
+        return false, "store server_meta failed: " .. tostring(code)
+    end
+
+    ServerMeta.publish_local(open_time, opts)
+    return true, nil
+end
+
+---返回当前缓存的开服时间戳（未设置时返回 `nil`）。
+---@return integer?
+function ServerMeta.get_open_time()
+    return state.open_time
+end
+
+---返回服务器在指定时间（默认 `game.clock.now()`）是否已正式开服。
+---@param now integer?
+---@return boolean
+function ServerMeta.is_opened(now)
+    return calendar.is_opened(now or clock.now(), state.open_time)
+end
+
+---返回当前开服第几天（A 方案：未设置开服时间或尚未到开服逻辑日时安全返回 `1`）。
+---@param now integer?
+---@param cal_cfg (game.CalendarConfig|{ calendar: game.CalendarConfig? })?
+---@return integer
+function ServerMeta.open_day(now, cal_cfg)
+    return calendar.open_day(now or clock.now(), state.open_time, cal_cfg)
+end
+
+---在服务 `close()` 中退订开服时间组播通道。
+function ServerMeta.detach()
+    if state.channel ~= nil then
+        pcall(state.channel.unsubscribe, state.channel)
+        state.channel = nil
+    end
+    state.on_change = nil
+end
+
+---彻底重置模块状态（仅供单元测试使用）。
+function ServerMeta.reset()
+    ServerMeta.detach()
+    state.open_time = nil
+    state.pub_channel = nil
+    state.channel_id = nil
+    state.deps = nil
+end
+
+return ServerMeta

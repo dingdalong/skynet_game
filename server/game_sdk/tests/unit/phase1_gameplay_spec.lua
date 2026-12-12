@@ -1,0 +1,749 @@
+local lfs = require("lfs")
+local base_error = require("base_error")
+local Scope = require("testkit.modules")
+local Uuid = require("game.uuid")
+local Quota = require("game.quota")
+local Cooldown = require("game.cooldown")
+local calendar = require("game.calendar")
+local clock = require("game.clock")
+local server_meta = require("game.server_meta")
+local datatable = require("game.datatable")
+local Condition = require("game.condition")
+local ItemUtil = require("game.item_util")
+local Drop = require("game.drop")
+local Mail = require("game.mail")
+local Economy = require("game.economy")
+local EventBus = require("helper.event_bus")
+
+local function make_temp_dir(prefix)
+    local path = string.format("/tmp/%s_%d_%d", prefix, os.time(), math.random(100000, 999999))
+    assert(lfs.mkdir(path))
+    return path
+end
+
+local function write_text(path, content)
+    local f <close> = assert(io.open(path, "wb"))
+    assert(f:write(content))
+end
+
+local function rm_rf(dir)
+    for entry in lfs.dir(dir) do
+        if entry ~= "." and entry ~= ".." then
+            os.remove(dir .. "/" .. entry)
+        end
+    end
+    lfs.rmdir(dir)
+end
+
+describe("Phase 1 玩法核心基础包", function()
+    after_each(function()
+        clock.reset()
+        server_meta.reset()
+        datatable.reset()
+        Uuid.reset()
+    end)
+
+    it("game.uuid：物理墙钟不受调表影响、时钟回拨单调不撞号、启动向 MongoDB 领 worker_id 快重启零冲突且运行期 0 DB", function()
+        local wall = 1710000000
+        local counter_val = 0
+        local db_calls = 0
+        local fake_rpc = {
+            call_no_timeout = function(_addr, cmd, col, req)
+                assert.are.equal("find_and_modify", cmd)
+                assert.are.equal("counters", col)
+                db_calls = db_calls + 1
+                counter_val = counter_val + req.update["$inc"].next_id
+                return base_error.succ, { _id = req.query._id, next_id = counter_val }
+            end,
+        }
+
+        -- 即使测试把逻辑时钟拨快 10 年，UUID 仍严格使用物理墙钟
+        clock.set_offset(10 * 365 * 86400, "dev")
+
+        local g1 = Uuid.new({
+            rpc = fake_rpc,
+            now_fn = function()
+                return wall
+            end,
+        })
+        assert.are.equal(0, g1:init())
+        assert.are.equal(1, db_calls)
+
+        local seen = {}
+        local id1 = g1:gen()
+        assert.are.equal(13, #id1)
+        local p1 = Uuid.split(id1)
+        assert.are.equal(wall, p1.timestamp)
+        assert.are.equal(0, p1.worker_id)
+        assert.are.equal(0, p1.seq)
+        assert.are.equal(id1, Uuid.encode_base32(p1.raw))
+        seen[id1] = true
+
+        -- 物理时钟回拨 10 秒：单调留在原 ts 并递增 seq，零撞号
+        wall = wall - 10
+        local id2 = g1:gen()
+        local p2 = Uuid.split(id2)
+        assert.are.equal(p1.timestamp, p2.timestamp)
+        assert.are.equal(1, p2.seq)
+        assert.is_true(id2 > id1)
+        seen[id2] = true
+
+        -- 批量生成 50 个，运行期全程 0 DB 调用
+        local batch = g1:gen(50)
+        assert.are.equal(50, #batch)
+        for i = 1, #batch do
+            assert.is_nil(seen[batch[i]])
+            seen[batch[i]] = true
+        end
+        assert.are.equal(1, db_calls)
+
+        -- 1 秒内快重启模拟：新实例 g2 启动再领一次 worker_id (= 1)，同物理秒绝不与 g1 撞号
+        wall = 1710000000
+        local g2 = Uuid.new({
+            rpc = fake_rpc,
+            now_fn = function()
+                return wall
+            end,
+        })
+        assert.are.equal(1, g2:init())
+        local id_restart = g2:gen()
+        assert.is_nil(seen[id_restart])
+        assert.are.equal(1, Uuid.split(id_restart).worker_id)
+    end)
+
+    it("game.quota 与 game.cooldown：日/周/月/永久惰性重置、安全防溢出、剪枝与 BSON 存档往返", function()
+        local cal = { tz_offset_sec = 8 * 3600, reset_offset_sec = 5 * 3600 }
+        -- 2024-01-31 06:00:00 +08:00
+        local ts = calendar.parse_datetime("2024-01-31 06:00:00", cal)
+        local q = Quota:new({
+            calendar = cal,
+            now_fn = function()
+                return ts
+            end,
+        })
+
+        assert.is_true(q:can_consume("shop_1", "daily", 3, 2))
+        local ok1, used1 = q:consume("shop_1", "daily", 3, 2)
+        assert.is_true(ok1)
+        assert.are.equal(2, used1)
+        assert.are.equal(1, q:remaining("shop_1", "daily", 3))
+        local ok2, rem2 = q:consume("shop_1", "daily", 3, 2)
+        assert.is_false(ok2)
+        assert.are.equal(1, rem2)
+
+        assert.is_true(q:consume("vip_pack", "monthly", 1, 1))
+        assert.is_true(q:consume("first_buy", "permanent", 1, 1))
+
+        -- 跨到次日次月 2024-02-01 05:00:00 +08:00：daily 与 monthly 自动惰性归零，permanent 保留
+        ts = calendar.parse_datetime("2024-02-01 05:00:00", cal)
+        assert.are.equal(0, q:get("shop_1", "daily"))
+        assert.are.equal(0, q:get("vip_pack", "monthly"))
+        assert.are.equal(1, q:get("first_buy", "permanent"))
+        assert.are.equal(2, q:prune())
+
+        local dumped = q:dump()
+        local q2 = Quota:new({ calendar = cal, now_fn = function() return ts end })
+        q2:load(dumped)
+        assert.are.equal(1, q2:get("first_buy", "permanent"))
+
+        -- Cooldown
+        local cd = Cooldown:new({ now_fn = function() return ts end })
+        assert.is_true(cd:is_ready("chat_world"))
+        local ok_t, exp_at = cd:try_trigger("chat_world", 10)
+        assert.is_true(ok_t)
+        assert.are.equal(ts + 10, exp_at)
+        assert.is_false(cd:is_ready("chat_world"))
+        local ok_t2, rem_cd = cd:try_trigger("chat_world", 10)
+        assert.is_false(ok_t2)
+        assert.are.equal(10, rem_cd)
+
+        ts = ts + 10
+        assert.is_true(cd:is_ready("chat_world"))
+        assert.are.equal(1, cd:prune())
+    end)
+
+    it("game.calendar / game.clock 组播全服务同步 / game.server_meta 动态开服时间（A 方案）", function()
+        local cal = { tz_offset_sec = 8 * 3600, reset_offset_sec = 5 * 3600 }
+        -- 闰年 2024-02-29 校验与 2023-02-29 拒绝
+        local leap = calendar.parse_datetime("2024-02-29 06:00:00", cal)
+        assert.are.equal(calendar.parse_datetime("2024-03-01 05:00:00", cal), calendar.next_month_start(leap, cal))
+        assert.has_error(function()
+            calendar.parse_datetime("2023-02-29 00:00:00", cal)
+        end)
+
+        local t1 = calendar.parse_datetime("2024-01-01 04:59:59", cal)
+        local t2 = calendar.parse_datetime("2024-01-01 05:00:00", cal)
+        assert.is_false(calendar.is_same_logic_day(t1, t2, cal))
+        assert.is_false(calendar.is_same_logic_week(t1, t2, cal)) -- 2024-01-01 为周一
+        assert.is_false(calendar.is_same_logic_month(t1, t2, cal))
+        assert.are.equal(1, calendar.day_diff(t1, t2, cal))
+        assert.are.equal(calendar.parse_datetime("2024-01-08 05:00:00", cal), calendar.next_week_start(t2, cal))
+
+        -- A 方案开服时间 + 组播同步
+        local dc_store = {}
+        local mc_subs = {}
+        local next_ch = 10
+        local mock_mc = {
+            new = function(o)
+                local id = (o and o.channel) or (function()
+                    next_ch = next_ch + 1
+                    return next_ch
+                end)()
+                local ch = { channel = id, dispatch = o and o.dispatch }
+                function ch:subscribe()
+                    mc_subs[id] = mc_subs[id] or {}
+                    mc_subs[id][#mc_subs[id] + 1] = ch
+                end
+
+                function ch:unsubscribe()
+                    mc_subs[id] = nil
+                end
+
+                function ch:publish(msg)
+                    for _, s in ipairs(mc_subs[id] or {}) do
+                        if s.dispatch then
+                            s.dispatch(s, 0, msg)
+                        end
+                    end
+                end
+
+                return ch
+            end,
+        }
+        local mock_dc = {
+            set = function(g, k, v) dc_store[g .. ":" .. k] = v end,
+            get = function(g, k) return dc_store[g .. ":" .. k] end,
+        }
+
+        local clock_changes = {}
+        clock.set_deps({ multicast = mock_mc, datacenter = mock_dc })
+        clock.init()
+        assert.is_true(clock.attach(function(new_v, old_v)
+            clock_changes[#clock_changes + 1] = { old_v, new_v }
+        end))
+        clock.publish_offset(7200, "dev")
+        assert.are.equal(7200, clock.get_offset())
+        assert.are.same({ { 0, 7200 } }, clock_changes)
+
+        -- server_meta 未设置开服时间时允许起服，is_opened=false，open_day=1
+        local meta_doc = nil
+        local mock_rpc = {
+            call = function(_addr, cmd)
+                assert.are.equal("find_one", cmd)
+                return base_error.succ, meta_doc
+            end,
+            call_no_timeout = function(_addr, cmd, _col, _q, fields)
+                assert.are.equal("store_fields", cmd)
+                meta_doc = { _id = "server", open_time = fields.open_time }
+                return base_error.succ, 1
+            end,
+        }
+        server_meta.set_deps({ multicast = mock_mc, datacenter = mock_dc, rpc = mock_rpc })
+        assert.is_nil(server_meta.init())
+        local meta_changes = {}
+        assert.is_true(server_meta.attach(function(new_ts)
+            meta_changes[#meta_changes + 1] = new_ts
+        end))
+        assert.is_false(server_meta.is_opened(t2))
+        assert.are.equal(1, server_meta.open_day(t2, cal))
+
+        -- 动态设置开服时间（未来时刻）：设置前/开服前 open_day 仍返回 1，到达后递增
+        local open_ts = calendar.parse_datetime("2024-01-10 10:00:00", cal)
+        local ok_set = server_meta.set_open_time(open_ts, { env = "prod", now = t2 })
+        assert.is_true(ok_set)
+        assert.are.same({ open_ts }, meta_changes)
+        assert.is_false(server_meta.is_opened(open_ts - 1))
+        assert.are.equal(1, server_meta.open_day(open_ts - 86400 * 3, cal))
+        assert.is_true(server_meta.is_opened(open_ts))
+        assert.are.equal(1, server_meta.open_day(open_ts, cal))
+        assert.are.equal(2, server_meta.open_day(calendar.parse_datetime("2024-01-11 05:00:00", cal), cal))
+
+        -- prod 已开服后修改未传 force=true 被拒绝
+        local ok_deny, err_deny = server_meta.set_open_time(open_ts + 3600, { env = "prod", now = open_ts + 10 })
+        assert.is_false(ok_deny)
+        assert.matches("force=true", err_deny)
+        assert.is_true(server_meta.set_open_time(open_ts + 3600, { env = "prod", now = open_ts + 10, force = true }))
+    end)
+
+    it("game.datatable 两段式校验与局部热更：drop 跨表校验 item、拦截小数、热更即刻生效且失败零发布", function()
+        local dir = make_temp_dir("dt_phase1")
+        finally(function()
+            rm_rf(dir)
+        end)
+
+        write_text(dir .. "/item.lua", [[
+return {
+    [1001] = { id = 1001, name = "Gold" },
+    [1002] = { id = 1002, name = "Gem" },
+}
+]])
+        write_text(dir .. "/drop.lua", [[
+return {
+    [1] = {
+        id = 1,
+        mode = "weighted",
+        entries = {
+            { item_id = 1001, min_count = 10, max_count = 10, weight = 7000 },
+            { item_id = 1002, min_count = 1, max_count = 1, weight = 3000 },
+        },
+    },
+}
+]])
+
+        local shared = {}
+        local subs = {}
+        datatable.set_deps({
+            sharetable = {
+                loadtable = function(n, t) shared[n] = t end,
+                query = function(n) return shared[n] end,
+            },
+            multicast = {
+                new = function(o)
+                    local id = (o and o.channel) or 1
+                    local ch = { channel = id, dispatch = o and o.dispatch }
+                    function ch:subscribe()
+                        subs[id] = subs[id] or {}; subs[id][#subs[id] + 1] = ch
+                    end
+
+                    function ch:unsubscribe() subs[id] = nil end
+
+                    function ch:publish(msg)
+                        for _, s in ipairs(subs[id] or {}) do
+                            if s.dispatch then s.dispatch(s, 0, msg) end
+                        end
+                    end
+
+                    return ch
+                end,
+            },
+            datacenter = {
+                set = function(g, k, v) shared[g .. ":" .. k] = v end,
+                get = function(g, k) return shared[g .. ":" .. k] end,
+            },
+        })
+
+        local validators = {
+            item = function(data)
+                return data
+            end,
+            drop = function(data, get_table)
+                local items = get_table("item")
+                return Drop.compile_table(data, items)
+            end,
+        }
+
+        -- 起服 load_dir：虽然 "drop" 字典序早于 "item"，两段式校验仍能读到 staged item 并预计算前缀和
+        datatable.load_dir(dir, { validators = validators })
+        datatable.attach()
+        local drop1 = datatable.get("drop")[1]
+        assert.are.same({ 7000, 10000 }, drop1.prefix_sums)
+        assert.are.equal(10000, drop1.total_weight)
+
+        -- 浮点配置在局部热更时被拦截，原线数据毫发无损
+        write_text(dir .. "/drop.lua", [[
+return {
+    [1] = {
+        id = 1,
+        mode = "independent",
+        entries = {
+            { item_id = 1001, min_count = 1, max_count = 1, prob = 0.25 },
+        },
+    },
+}
+]])
+        local ok_bad, err_bad = datatable.reload(dir, { "drop" }, { validators = validators })
+        assert.is_nil(ok_bad)
+        assert.matches("禁止浮点数", err_bad)
+        assert.are.equal("weighted", datatable.get("drop")[1].mode)
+
+        -- 局部热更联动更新 item + drop（新增道具 1003），同一套流程校验通过并立刻生效
+        write_text(dir .. "/item.lua", [[
+return {
+    [1001] = { id = 1001, name = "Gold" },
+    [1002] = { id = 1002, name = "Gem" },
+    [1003] = { id = 1003, name = "Sword" },
+}
+]])
+        write_text(dir .. "/drop.lua", [[
+return {
+    [1] = {
+        id = 1,
+        mode = "independent",
+        entries = {
+            { item_id = 1003, min_count = 2, max_count = 2, prob = 10000 },
+        },
+    },
+}
+]])
+        local reloaded, rel_err = datatable.reload(dir, { "drop", "item" }, { validators = validators })
+        assert.is_nil(rel_err)
+        assert.are.same({ "drop", "item" }, reloaded)
+        local rolled = Drop.roll(datatable.get("drop")[1])
+        assert.are.same({ { id = 1003, count = 2 } }, rolled)
+    end)
+
+    it("game.condition：原生挂接 Player.events、add/load 强制 evaluate 达成已有状态并支持热修方法名回调", function()
+        local bus = EventBus:new("p1")
+        local fake_player = {
+            level = 10,
+            events = bus,
+            on_event = function(self, ev, target, method) return self.events:on(ev, target, method) end,
+            off_event = function(self, h) return self.events:off(h) end,
+        }
+        local events_seen = {}
+        local mod = {
+            on_cond_change = function(_, id, st)
+                events_seen[#events_seen + 1] = { kind = "change", id = id, st = st }
+            end,
+            on_cond_complete = function(_, id, st)
+                events_seen[#events_seen + 1] = { kind = "complete", id = id, st = st }
+            end,
+        }
+
+        local tracker = Condition.new({
+            player = fake_player,
+            target = mod,
+            on_change = "on_cond_change",
+            on_complete = "on_cond_complete",
+        })
+
+        -- 1. threshold 条件在 add 时强制 evaluate，玩家已 10 级立即达成并退订事件
+        local st_lv = tracker:add("q_lv5", {
+            type = "threshold",
+            event = "level_up",
+            target = 5,
+            read_state = function(p) return p.level end,
+        })
+        assert.is_true(st_lv.completed)
+        assert.are.equal(5, st_lv.progress)
+
+        -- 2. counter 条件带 filter 累加至目标后触发 on_complete 并自动退订
+        tracker:add("q_kill", {
+            type = "counter",
+            event = "monster_kill",
+            target = 3,
+            filter = { boss = true },
+        })
+        bus:emit("monster_kill", { boss = false, delta = 5 })
+        assert.are.equal(0, tracker:get("q_kill").progress)
+        bus:emit("monster_kill", { boss = true, delta = 2 })
+        assert.are.equal(2, tracker:get("q_kill").progress)
+        assert.is_false(tracker:is_completed("q_kill"))
+        bus:emit("monster_kill", { boss = true, delta = 2 })
+        assert.is_true(tracker:is_completed("q_kill"))
+        assert.are.equal(3, tracker:get("q_kill").progress)
+
+        -- dump / load 往返与 destroy 清理
+        local dumped = tracker:dump()
+        local tracker2 = Condition.new({ player = fake_player, target = mod })
+        tracker2:load(dumped, {
+            q_lv5 = { type = "threshold", event = "level_up", target = 5, read_state = function(p) return p.level end },
+            q_kill = { type = "counter", event = "monster_kill", target = 3, filter = { boss = true } },
+        })
+        assert.is_true(tracker2:is_completed("q_lv5"))
+        assert.is_true(tracker2:is_completed("q_kill"))
+        tracker:destroy()
+        tracker2:destroy()
+    end)
+
+    it("game.item_util / game.drop / game.economy：防重复 ID 扣费绕过、防 64 位溢出、异常回滚零半扣半发与纯整数掉落", function()
+        -- 1. 重复 id 合并 + 64 位溢出拦截
+        local norm, by_id = ItemUtil.normalize({
+            { id = 2, count = 5 },
+            { id = 1, count = 60 },
+            { id = 1, count = 60 },
+        })
+        assert.are.same({ { id = 1, count = 120 }, { id = 2, count = 5 } }, norm)
+        assert.are.equal(120, by_id[1])
+
+        local ov_ok, ov_err = ItemUtil.normalize({
+            { id = 1, count = math.maxinteger },
+            { id = 1, count = 1 },
+        })
+        assert.is_nil(ov_ok)
+        assert.matches("overflow", ov_err)
+
+        -- 2. weighted 不放回 + 二分前缀和确定性验证
+        local compiled_w = Drop.compile_group({
+            mode = "weighted",
+            rolls = 2,
+            repeat_allowed = false,
+            entries = {
+                { item_id = 101, min_count = 1, max_count = 1, weight = 10 },
+                { item_id = 102, min_count = 1, max_count = 1, weight = 20 },
+                { item_id = 103, min_count = 1, max_count = 1, weight = 30 },
+            },
+        })
+        local picked = Drop.roll(compiled_w, {
+            rng = function() return 1 end,
+        })
+        assert.are.same({ { id = 101, count = 1 }, { id = 102, count = 1 } }, picked)
+
+        -- 3. Economy 3 段式事务：重复 id 余额绕过拦截、异常回滚零半扣半发、背包满 reject vs mail
+        local balances = { [1] = 100, [2] = 0 }
+        local queued_mails = {}
+        local audits = {}
+        local emitted = {}
+        local boom_on_grant = false
+
+        local fake_player = {
+            player_id = "100001",
+            queue_overflow_mail = function(_, spec)
+                queued_mails[#queued_mails + 1] = spec
+            end,
+            emit = function(_, ev, payload)
+                emitted[#emitted + 1] = { ev = ev, payload = payload }
+            end,
+        }
+        local adapter = {
+            get_balance = function(id) return balances[id] or 0 end,
+            can_grant = function(id, count)
+                if id == 2 then
+                    local cap = 5 - (balances[2] or 0)
+                    local accepted = math.min(cap, count)
+                    return accepted, count - accepted
+                end
+                return count, 0
+            end,
+            apply_cost = function(id, count)
+                balances[id] = (balances[id] or 0) - count
+            end,
+            apply_grant = function(id, count)
+                if boom_on_grant then
+                    error("simulated grant failure")
+                end
+                balances[id] = (balances[id] or 0) + count
+            end,
+            snapshot = function() return table.deep_copy(balances) end,
+            restore = function(s) balances = table.deep_copy(s) end,
+        }
+        local fake_audit = {
+            emit = function(ev, f) audits[#audits + 1] = { ev = ev, f = f } end,
+        }
+
+        -- 拆单重复 id 扣费 60 + 60 = 120 > 余额 100：Phase 1 合并后在 Phase 2 被原子拦截，零扣费
+        local ok_dup, err_dup = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 60 }, { id = 1, count = 60 } },
+            grants = { { id = 2, count = 1 } },
+            reason = "test_dup",
+        }, { adapter = adapter, audit_mod = fake_audit })
+        assert.is_false(ok_dup)
+        assert.are.equal("insufficient_balance", err_dup)
+        assert.are.equal(100, balances[1])
+        assert.are.equal(0, #audits)
+
+        -- 发放中途抛错：自动快照回滚，已扣金额完好恢复，零半扣半发
+        boom_on_grant = true
+        local ok_boom, err_boom = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 30 } },
+            grants = { { id = 2, count = 2 } },
+            reason = "test_boom",
+        }, { adapter = adapter, audit_mod = fake_audit })
+        boom_on_grant = false
+        assert.is_false(ok_boom)
+        assert.are.equal("apply_failed", err_boom)
+        assert.are.equal(100, balances[1])
+        assert.are.equal(0, balances[2])
+
+        -- overflow_mode = "reject" 背包满原子拒绝
+        local ok_rej, err_rej = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 10 } },
+            grants = { { id = 2, count = 8 } },
+            reason = "test_reject",
+            overflow_mode = "reject",
+        }, { adapter = adapter, audit_mod = fake_audit })
+        assert.is_false(ok_rej)
+        assert.are.equal("bag_full", err_rej)
+        assert.are.equal(100, balances[1])
+
+        -- overflow_mode = "mail"：直接入包 5 个，溢出 3 个挂入玩家待发邮件队列 + 写审计日志 + 发事件
+        local ok_ov, res_ov = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 20 } },
+            grants = { { id = 2, count = 8 } },
+            reason = "gacha_draw",
+            biz_id = "draw-99",
+        }, { adapter = adapter, audit_mod = fake_audit })
+        assert.is_true(ok_ov)
+        assert.are.equal(80, balances[1])
+        assert.are.equal(5, balances[2])
+        assert.are.same({ { id = 2, count = 3 } }, res_ov.overflow)
+        assert.are.equal(1, #queued_mails)
+        assert.are.equal("overflow:100001:draw-99", queued_mails[1].biz_key)
+        assert.are.equal(1, #audits)
+        assert.are.equal("economy_change", audits[1].ev)
+        assert.is_true(#emitted >= 3)
+    end)
+
+    it("game.mail 与 .mail 服务：biz_key 幂等发送、列表过滤过期、原子 claim 杜绝双领", function()
+        local docs = {}
+        local fake_bson = { date = function(ts) return { __d = ts } end }
+        local fake_rpc = {
+            call_no_timeout = function(_addr, cmd, _col, arg1, arg2)
+                if cmd == "find_and_modify" and arg1.upsert == true then
+                    for _, d in pairs(docs) do
+                        if d.biz_key == arg1.query.biz_key then
+                            return base_error.succ, table.deep_copy(d), { updatedExisting = true }
+                        end
+                    end
+                    local ins = table.deep_copy(arg1.update["$setOnInsert"])
+                    docs[ins._id] = ins
+                    return base_error.succ, table.deep_copy(ins), { updatedExisting = false, upserted = ins._id }
+                end
+                if cmd == "find_and_modify" and arg1.update["$set"] then
+                    local q = arg1.query
+                    local d = docs[q._id]
+                    if d and d.player_id == q.player_id and d.claimed == q.claimed then
+                        if not q.expire_at or d.expire_at.__d > q.expire_at["$gt"].__d then
+                            for k, v in pairs(arg1.update["$set"]) do
+                                d[k] = v
+                            end
+                            return base_error.succ, table.deep_copy(d)
+                        end
+                    end
+                    return base_error.succ, nil
+                end
+                if cmd == "update_fields" then
+                    local d = docs[arg1._id]
+                    if d and d.player_id == arg1.player_id then
+                        for k, v in pairs(arg2) do d[k] = v end
+                        return base_error.succ, 1
+                    end
+                    return base_error.succ, 0
+                end
+                error("unexpected cmd: " .. tostring(cmd))
+            end,
+            call = function(_addr, cmd, _col, filter)
+                assert.are.equal("find", cmd)
+                local rows = {}
+                for _, d in pairs(docs) do
+                    if d.player_id == filter.player_id and d.expire_at.__d > filter.expire_at["$gt"].__d then
+                        local copy = table.deep_copy(d)
+                        copy.expire_at = nil
+                        rows[#rows + 1] = copy
+                    end
+                end
+                return base_error.succ, rows
+            end,
+        }
+
+        local seq = 0
+        local scope = Scope.new({
+            ["mail"] = false,
+            ["skynet"] = { error = function() end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local MailService = require("mail")
+        local svc = MailService:new()
+        svc:init({
+            deps = {
+                rpc = fake_rpc,
+                bson = fake_bson,
+                uuid_gen = function()
+                    seq = seq + 1
+                    return "M00000000000" .. seq
+                end,
+                now_fn = function() return 1710000000 end,
+            },
+        })
+
+        local d1, created1 = svc:send({}, "100001", {
+            biz_key = "comp:1",
+            title = "补偿邮件",
+            content = "请查收",
+            attachments = { { id = 1001, count = 50 }, { id = 1001, count = 50 } },
+        })
+        assert.is_true(created1)
+        assert.are.same({ { id = 1001, count = 100 } }, d1.attachments)
+
+        -- 同 biz_key 重发幂等返回原邮件，不重插
+        local d2, created2 = svc:send({}, "100001", {
+            biz_key = "comp:1",
+            title = "补偿邮件",
+            content = "请查收",
+            attachments = { { id = 1001, count = 100 } },
+        })
+        assert.is_false(created2)
+        assert.are.equal(d1._id, d2._id)
+
+        local listed = svc:list({}, "100001")
+        assert.are.equal(1, #listed)
+        assert.is_true(svc:mark_read({}, "100001", d1._id))
+
+        -- 原子领奖：首次成功，二次重复领取立即拒绝
+        local claimed, cerr = svc:claim({}, "100001", d1._id)
+        assert.is_nil(cerr)
+        assert.is_true(claimed.claimed)
+        local claimed2, cerr2 = svc:claim({}, "100001", d1._id)
+        assert.is_nil(claimed2)
+        assert.are.equal("already_claimed_or_expired", cerr2)
+        assert.are.equal(1, svc.sent_total)
+        assert.are.equal(1, svc.claimed_total)
+        svc:close()
+    end)
+
+    it("game.alert 与 .alert 服务：60s 指纹去重、抑制计数与 sink 异常零递归死循环", function()
+        local mono = 100
+        local dispatched = {}
+        local skynet_errors = {}
+        local scope = Scope.new({
+            ["alert"] = false,
+            ["game.alert"] = false,
+            log = false,
+            skynet = {
+                now = function() return mono * 100 end,
+                error = function(msg) skynet_errors[#skynet_errors + 1] = msg end,
+                send = function() end,
+            },
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local AlertService = require("alert")
+        local alert = require("game.alert")
+        local log = require("log")
+
+        local svc = AlertService:new()
+        svc:init({
+            window_sec = 60,
+            now_fn = function() return mono end,
+            sink = function(payload)
+                dispatched[#dispatched + 1] = payload
+            end,
+        })
+
+        alert.install({
+            send_fn = function(_addr, _cmd, ev)
+                svc:report({}, ev)
+            end,
+        })
+        finally(function()
+            alert.uninstall()
+        end)
+
+        -- 高频重复报错 50 次：60 秒窗口内仅触发 1 次告警
+        for _ = 1, 50 do
+            log.failure("agent_1", "save", "mongo timeout")
+        end
+        assert.are.equal(1, #dispatched)
+        assert.are.equal(49, svc:stats({}).suppressed_dedup)
+
+        -- 超过 60 秒后再次报错：放行第 2 次告警并附带此前 suppressed = 49
+        mono = mono + 61
+        log.failure("agent_1", "save", "mongo timeout")
+        assert.are.equal(2, #dispatched)
+        assert.are.equal(49, dispatched[2].suppressed)
+
+        -- sink 抛错时绝不反向写 log.failure 引发递归，仅落 skynet.error
+        svc:set_sink({}, function()
+            error("webhook down")
+        end)
+        log.failure("agent_1", "other_action", "boom")
+        assert.are.equal(3, svc:stats({}).sent)
+        assert.is_true(#skynet_errors >= 1)
+    end)
+end)

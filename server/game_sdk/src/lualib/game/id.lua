@@ -3,7 +3,7 @@ local base_error = require("base_error")
 
 local DEFAULT_DB_ADDR = ".database"
 local DEFAULT_COLLECTION = "counters"
-local DEFAULT_SEGMENT_SIZE = 100
+local DEFAULT_SEGMENT_SIZE = 1000
 local DEFAULT_START_ID = 100001
 local DEFAULT_SEQUENCE = "player_id"
 

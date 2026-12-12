@@ -35,14 +35,16 @@
   - `hmac`（默认）：格式 `account:expire:hex_sig`，基于 `AUTH_SECRET_FILE`（`auth.secret`）先做常数时间 HMAC-SHA256 验签，再基于真实墙钟 `os.time()` 校验过期与 `token_ttl_sec` 上限（默认 `300s`，含 `30s` 跨机时钟偏移容差），并拒绝控制字符、NUL 与非法 UTF-8；`Auth.sign_hmac(account, expire, secret)` 供登录服或测试签发票据。
   - `dev`：仅限非 `prod` 开发测试，去除首尾空白后将 token 直接作为账号名（禁止冒号、控制字符、NUL 与非法 UTF-8）。
   - `auth.verifier`：支持注入自定义函数或导出函数/`.verify` 的模块名以对接第三方账号平台（内部 `pcall` 隔离异常并校验返回账号合法性）。
-- **全局字符串 ID 分配（`game.id`）**：
-  - 基于 MongoDB `counters` 集合原子 `find_and_modify`（`$inc = segment_size`，默认每段 `100`，起始 ID `100001`），服务内通过按序列名分桶的 `skynet.queue` + 二次检查防并发重复拉段，返回全局唯一字符串 ID（默认序列 `"player_id"`）。
+- **短数字 ID 分配（`game.id`）**：
+  - 基于 MongoDB `counters` 集合原子 `find_and_modify`（`$inc = segment_size`，默认每段 `1000`，起始 ID `100001`），专供对外展示的短数字 ID（如 `player_id`）；海量内部实体统一改用运行期 0 DB 的 `game.uuid`（参见 [gameplay-core.md](gameplay-core.md)）。
 - **MongoDB 游戏库（`database.game`）**：
-  - 继承底座 `database.base`（参见 [config-and-database.md](../../skynet_base/docs/config-and-database.md)），启动时预建全部 4 个集合及索引：
+  - 继承底座 `database.base`（参见 [config-and-database.md](../../skynet_base/docs/config-and-database.md)），启动时预建全部 6 个集合及索引：
     - `players`：唯一索引 `player_id`
     - `accounts`：唯一索引 `account` 与 `player_id`
-    - `counters`：号段计数器（按 `_id` 主键）
+    - `counters`：号段与 `uuid_worker_id` 计数器（按 `_id` 主键）
     - `pending_ops`：复合索引 `(player_id, status, created_at, _id)`、滞留对账索引 `(status, claimed_at)` 与 TTL 索引 `expire_at`（`expireAfterSeconds = 0`）
+    - `server_meta`：动态开服时间单文档（`_id = "server"`）
+    - `mails`：个人邮件复合索引 `(player_id, created_at, _id)`、TTL 索引 `expire_at` 与 `biz_key` 部分唯一索引
   - 提供 `update_many_fields` 批量更新命令供 `game.inbox.mark_done` 使用（不提供批量删除，避免误删账本记录）；在 `runtime.env == "dev"` 下，对未在 `known_collections` 登记的集合执行 `write` 或 `find_and_modify` 会立即断言失败，倒逼新集合先登记索引再上线。
 
 ---
@@ -148,7 +150,7 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
 
 - **玩家内定时器与事件**：
   - 模块通过 `self:timer_after(delay, "method_name", ...)` / `self:timer_every(interval, "method_name", ...)` 注册的定时器统一托管在 `agent.timer` 上；回调触发时自动进入该玩家 `keyed_queue` 并复查对象身份（防卸载重登 ABA）与 `timer_handles[id]`（防排队期间已被取消），玩家登出（`logged_out = true`）与卸载时自动取消全部定时器，周期回调默认非重入防叠协程。
-  - 模块间解耦使用 `self:on_event(event, "method_name")` 与 `self:emit(event, ...)`，存方法名以兼容热更新，卸载时自动清空。
+  - 模块间解耦使用 `self:on_event(event, "method_name")`、`self:once_event(event, "method_name")` 与 `self:emit(event, ...)`，事件名统一定义在 [player/events.lua](../../game/src/lualib/player/events.lua)，存方法名以兼容热更新，卸载时自动清空。
   - 配置 `config.redis` 时，`agent` 尽最大努力异步维护 `online:player:<pid>` 在线路由缓存（登录/重连写入、巡检批量续期、登出删除），Redis 仅作缓存层不阻塞玩家主流程。
 
 ---
@@ -157,12 +159,14 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
 
 - **`game.clock`**：
   - 业务代码获取当前时间一律调用 `clock.now()`（整数秒）或 `clock.now_ms()`（整数毫秒），**玩家模块严禁调用 `os.time()`**。
-  - 非 `prod` 环境支持通过 `clock.set_offset(sec)`（或服级 GM `clock_offset`）推进/回拨逻辑时间测试跨天与跨周；生产环境与未知环境强断言拒绝修改偏移。
+  - 非 `prod` 环境支持通过 `clock.publish_offset(sec)`（或服级 GM `clock_offset`，支持 `offset_sec` / `add_sec` / `target_time` / `reset`）经 `datacenter + multicast` 全服务同步推进/回拨逻辑时间；生产环境与未知环境强断言拒绝修改偏移。
 - **`game.calendar`**：
-  - 基于 `config.calendar`（默认 `tz_offset_sec = 8 * 3600`、`reset_offset_sec = 0`，如设为 `5 * 3600` 即每日凌晨 05:00 跨天）执行纯整数地板除，零浮点误差与系统时区依赖：
-    - `calendar.day_index(ts, cfg)`：逻辑日序号
-    - `calendar.week_index(ts, cfg)`：以周一为起点对齐的逻辑周序号
-    - `calendar.next_day_start(ts, cfg)`：下一次逻辑跨日的 Unix 秒时间戳
+  - 基于 `config.calendar`（默认 `tz_offset_sec = 8 * 3600`、`reset_offset_sec = 0`，如设为 `5 * 3600` 即每日凌晨 05:00 跨天）执行纯整数算法，零浮点误差与系统时区依赖：
+    - `calendar.day_index` / `week_index` / `month_index`：逻辑日/周/月序号
+    - `calendar.next_day_start` / `next_week_start` / `next_month_start`：下一次逻辑切换的 Unix 秒时间戳
+    - `calendar.day_diff` / `is_same_logic_day` / `is_same_logic_week` / `is_same_logic_month`：逻辑跨期比较
+    - `calendar.open_day` / `is_opened`：动态开服天数与开服判定（配合 `game.server_meta`）
+    - `calendar.parse_datetime(text, cfg_or_tz)`：按显式 `tz_offset_sec` 解析日期时间串（含闰年校验）
 - **跨天触发时机（`Player:check_rollover()`）**：
   - 在 `login`、`reconnect`、每次客户端请求分发前、`player_cmd`、`player_gm` 与 GM `clock_offset` 触发时以 O(1) 检查。
   - 跨天时先更新 `last_day_index` 并 `mark_meta_dirty()`，按模块序执行 `on_new_day`、触发局部事件 `"new_day"`，若玩家处于在线或宽限期（未登出）则发送并写入回放环 `NewDayPush { server_time, day_index }`；跨周时同步更新 `last_week_index`、调用 `on_new_week` 并触发 `"new_week"`。

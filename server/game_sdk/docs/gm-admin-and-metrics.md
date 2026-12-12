@@ -68,9 +68,9 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 
 ---
 
-## 三、12 条内置服级 GM 命令清单
+## 三、13 条内置服级 GM 命令清单
 
-`game` 节点的 `.login` 服务在启动期通过 `game.gm` 注册了全部 12 条服级命令，经 `POST /gm/<command>` 调用，每次执行无论成功或失败均由 `game.gm:execute_server` 自动记录 `audit` 审计事件：
+`game` 节点的 `.login` 服务在启动期通过 `game.gm` 注册了全部 13 条服级命令，经 `POST /gm/<command>` 调用，每次执行无论成功或失败均由 `game.gm:execute_server` 自动记录 `audit` 审计事件：
 
 | # | 命令名 | 请求体 JSON 参数 | 行为与结果 |
 | --- | --- | --- | --- |
@@ -82,10 +82,11 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | 6 | `maintenance` | `{ enabled, maintain_at?, whitelist?, notify?, title?, content? }` | 切换维护模式与白名单（数组或集合）；`notify=true` 且提供 `content` 时顺带广播 `SystemNoticePush` |
 | 7 | `reload_data` | `{ names? }` | 调用 `game.datatable.reload` 原子重载全部或指定配表并同步集群对端 `game` 节点（单节点全有或全无校验，失败零发布）；多节点部分失败时返回失败节点名单，运维修复对端后重试 `reload_data` 直至全部节点成功，返回 `{ reloaded }` |
 | 8 | `log_level` | `{ level }` | 调 `.main:set_log_level` 广播切换本节点全部服务日志级别（`debug`/`info`/`warn`/`error`） |
-| 9 | `clock_offset` | `{ offset_sec, trigger_rollover? }` | 调整逻辑时钟偏移并同步全服 `agent`（默认触发在线玩家 `check_rollover`）；**`prod` 环境强制返回 `FORBIDDEN (403)`** |
-| 10 | `player_cmd` | `{ player_id, command, args? }` | 路由到目标 `agent:player_gm` 对在线/宽限期玩家执行模块注册的 `module.gm` 命令（支持 `"cmd"` 或 `"<mod>.<cmd>"`） |
-| 11 | `inbox_enqueue` | `{ player_id, kind, id?, payload?, ttl_sec? }` | 调用 `game.inbox.enqueue` 幂等写入 `pending_ops`（`$setOnInsert` 置 `status="pending"`，未传 `id` 时自动生成 `"gm-" .. random_hex(16)`），仅首次创建或仍为 `pending` 时唤醒目标 `agent`，返回 `{ id, player_id, kind, created, status }` |
-| 12 | `inbox_stuck` | `{ stale_sec?, limit?, player_id?, status? }` | 只读调用 `game.inbox.list_stuck` 排查滞留 `claimed`（默认超过 60s）或 `failed` 的收件箱条目（`limit` 默认 50、上限 200），返回 `{ count, items }` 供对账与人工补发 |
+| 9 | `clock_offset` | `{ offset_sec? \| add_sec? \| target_time? \| reset?, trigger_rollover? }` | 调整逻辑时钟偏移并通过 `datacenter + multicast` 与 `agent` 扇出同步全服（支持按秒偏移、增量、目标时间串或归零，默认触发在线玩家 `check_rollover`）；**`prod` 环境强制返回 `FORBIDDEN (403)`** |
+| 10 | `set_open_time` | `{ open_time? \| open_time_str?, force? }` | 动态写入 MongoDB `server_meta` 开服时间并广播刷新全服缓存（`prod` 已开服后必须传 `force = true` 否则返回 `FORBIDDEN (403)`），返回 `{ open_time, is_opened, open_day }` |
+| 11 | `player_cmd` | `{ player_id, command, args? }` | 路由到目标 `agent:player_gm` 对在线/宽限期玩家执行模块注册的 `module.gm` 命令（支持 `"cmd"` 或 `"<mod>.<cmd>"`） |
+| 12 | `inbox_enqueue` | `{ player_id, kind, id?, payload?, ttl_sec? }` | 调用 `game.inbox.enqueue` 幂等写入 `pending_ops`（`$setOnInsert` 置 `status="pending"`，未传 `id` 时自动生成 `"gm-" .. random_hex(16)`），仅首次创建或仍为 `pending` 时唤醒目标 `agent`，返回 `{ id, player_id, kind, created, status }` |
+| 13 | `inbox_stuck` | `{ stale_sec?, limit?, player_id?, status? }` | 只读调用 `game.inbox.list_stuck` 排查滞留 `claimed`（默认超过 60s）或 `failed` 的收件箱条目（`limit` 默认 50、上限 200），返回 `{ count, items }` 供对账与人工补发 |
 
 ---
 
@@ -116,6 +117,8 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 - `inbox_applied`：收件箱条目原子认领后已应用到玩家内存（`player_id`、`op_id`、`kind`）
 - `inbox_failed`：收件箱毒消息无模块处理或抛错被隔离（`player_id`、`op_id`、`kind`、`error`）
 - `inbox_done`：玩家档落盘成功后收件箱条目批量翻为终态 `done`（`player_id`、`op_ids`、`count`）
+- `economy_change`：三段式经济事务扣费/发奖/溢出记录（`player_id`、`reason`、`biz_id`、`costs`、`grants`、`overflow`、`overflow_mail_biz_key`）
+- `mail_sent` / `mail_claimed` / `overflow_mail_dispatched`：个人邮件发送、原子领取与玩家档落盘后溢出补发全链路留痕
 
 ---
 
@@ -148,3 +151,5 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | `agent` | `agent_request_duration_seconds_sum` | counter | `service`, `msg` | 按消息名累计的请求处理耗时（秒） |
 | `agent` | `agent_pushes_total` | counter | `service` | 本 `agent` 累计下发推送帧数 |
 | `agent` | `agent_saves_total` | counter | `service`, `status` | 玩家存盘尝试次数（`status` 仅 `"ok"` / `"fail"`） |
+| `mail` | `mail_sent_total` / `mail_claimed_total` | counter | `service` | 个人邮件累计创建数与原子领取数 |
+| `alert` | `alert_received_total` / `alert_sent_total` / `alert_suppressed_total` | counter | `service`, `reason` | 告警接收、去重发送与按 `dedup`/`rate` 抑制计数 |

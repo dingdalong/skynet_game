@@ -4,6 +4,7 @@ local protocol = require("game.protocol")
 local game_error = require("game.error")
 local auth = require("game.auth")
 local clock = require("game.clock")
+local server_meta = require("game.server_meta")
 local route = require("game.route")
 local Scope = require("testkit.modules")
 
@@ -125,6 +126,7 @@ local function setup_login(opts)
         runtime = { env = opts.env or "dev" },
         node = { name = "game" },
         redis = opts.redis,
+        calendar = { tz_offset_sec = 8 * 3600, reset_offset_sec = 0 },
         data = { dir = opts.data_dir or "../../data" },
         topology = { game_nodes = { "game" }, agents_per_game = 2 },
         auth = { mode = "hmac", secret = AUTH_SECRET, token_ttl_sec = 300 },
@@ -341,8 +343,12 @@ local function setup_login(opts)
             call_no_timeout = function(target, cmd, col, arg1, arg2)
                 assert.are.equal(".database", target)
                 if cmd == "find_and_modify" and col == "counters" then
-                    next_pid_num = next_pid_num + 100
+                    local inc = (arg1 and arg1.update and arg1.update["$inc"] and arg1.update["$inc"].next_id) or 100
+                    next_pid_num = next_pid_num + inc
                     return base_error.succ, { _id = arg1.query._id, next_id = next_pid_num - 100000 }
+                end
+                if cmd == "store_fields" and col == "server_meta" then
+                    return base_error.succ, 1
                 end
                 if cmd == "find_and_modify" and col == "accounts" then
                     local acc_name = arg1.query.account
@@ -420,7 +426,8 @@ describe("login service", function()
     end)
 
     after_each(function()
-        clock.set_offset(0, "dev")
+        clock.reset()
+        server_meta.reset()
     end)
 
     it("完成首次登录原子建号、路由转发、审计日志与后续复登", function()
@@ -1224,5 +1231,52 @@ describe("login service", function()
         -- 4. Redis 超时故障时降级为本节点守卫，不阻断登录
         redis_fail = true
         assert.is_true(env.service:login({}, make_req("dave")).ok)
+    end)
+
+    it("GM clock_offset 支持 add_sec / target_time / reset，GM set_open_time 动态设置并在 prod 已开服时要求 force=true", function()
+        local env = setup_login({ now_sec = 1704067200 }) -- 2024-01-01 00:00:00 UTC
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- clock_offset: add_sec / target_time / reset
+        local r_add = env.service:gm_execute({}, "clock_offset", { add_sec = 3600 })
+        assert.is_true(r_add.ok)
+        assert.are.equal(3600, r_add.result.offset_sec)
+
+        local r_add2 = env.service:gm_execute({}, "clock_offset", { add_sec = 1800 })
+        assert.is_true(r_add2.ok)
+        assert.are.equal(5400, r_add2.result.offset_sec)
+
+        local r_tgt = env.service:gm_execute({}, "clock_offset", { target_time = "2024-01-02 08:00:00" })
+        assert.is_true(r_tgt.ok)
+        assert.are.equal(86400, r_tgt.result.offset_sec)
+
+        local r_rst = env.service:gm_execute({}, "clock_offset", { reset = true })
+        assert.is_true(r_rst.ok)
+        assert.are.equal(0, r_rst.result.offset_sec)
+
+        -- 多模式冲突拒绝
+        local r_conflict = env.service:gm_execute({}, "clock_offset", { offset_sec = 10, reset = true })
+        assert.is_false(r_conflict.ok)
+        assert.are.equal(game_error.BAD_REQUEST, r_conflict.code)
+
+        -- set_open_time: 首次动态设置（使用日期字符串）
+        local r_open = env.service:gm_execute({}, "set_open_time", { open_time_str = "2024-01-01 08:00:00" })
+        assert.is_true(r_open.ok)
+        assert.are.equal(1704067200, r_open.result.open_time)
+        assert.is_true(r_open.result.is_opened)
+        assert.are.equal(1, r_open.result.open_day)
+
+        -- prod 已开服后未传 force=true 被拒绝（FORBIDDEN），传 force=true 放行
+        env.cfg.runtime.env = "prod"
+        local r_prod_deny = env.service:gm_execute({}, "set_open_time", { open_time = 1704153600 })
+        assert.is_false(r_prod_deny.ok)
+        assert.are.equal(game_error.FORBIDDEN, r_prod_deny.code)
+
+        local r_prod_force = env.service:gm_execute({}, "set_open_time", { open_time = 1704153600, force = true })
+        assert.is_true(r_prod_force.ok)
+        assert.are.equal(1704153600, server_meta.get_open_time())
     end)
 end)

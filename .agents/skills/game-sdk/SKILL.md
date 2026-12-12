@@ -19,9 +19,10 @@ metadata:
 | 客户端协议契约（16B 帧头、FNV-1a ID、`ErrorCode` 真源、重连补帧、上行幂等、WS 子协议怪癖） | [proto/README.md](../../../proto/README.md) · [proto/schema.proto](../../../proto/schema.proto) |
 | 协议编解码、路由（`game.route`）、推送（`game.push`）、跨玩家调用（`game.player_call`）与 `ws_gate` | [protocol-and-push.md](../../../server/game_sdk/docs/protocol-and-push.md) |
 | 配置红线、鉴权/发号、`login` + `agent×N`、玩家模块生命周期、`<close>` 忙守卫、增量存盘、BSON 与跨天 | [player-and-modules.md](../../../server/game_sdk/docs/player-and-modules.md) |
-| `admin` HTTP（`19201`/`19202`）、HMAC 签名、12 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](../../../server/game_sdk/docs/gm-admin-and-metrics.md) |
-| 配表热重载（`game.datatable` + `datacheck`）与离线收件箱（`game.inbox` + `pending_ops`） | [datatable-and-inbox.md](../../../server/game_sdk/docs/datatable-and-inbox.md) |
-| `game_sdk` 全部 18 个模块清单、构建测试与预制环境离线打包 | [server/game_sdk/README.md](../../../server/game_sdk/README.md) · [README.md](../../../README.md) |
+| `admin` HTTP（`19201`/`19202`）、HMAC 签名、13 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](../../../server/game_sdk/docs/gm-admin-and-metrics.md) |
+| 配表热重载（两段式 `game.datatable` + `datacheck`）与离线收件箱（`game.inbox` + `pending_ops`） | [datatable-and-inbox.md](../../../server/game_sdk/docs/datatable-and-inbox.md) |
+| 玩法核心基础包（`game.uuid`/`quota`/`cooldown`/`server_meta`/`condition`/`item_util`/`drop`/`mail`/`economy`/`alert`） | [gameplay-core.md](../../../server/game_sdk/docs/gameplay-core.md) |
+| `game_sdk` 全部模块清单、构建测试与预制环境离线打包 | [server/game_sdk/README.md](../../../server/game_sdk/README.md) · [README.md](../../../README.md) |
 
 ## 2. 放业务节点、`game_sdk` 还是回流 `skynet_base`？
 
@@ -38,7 +39,7 @@ metadata:
 
 ---
 
-## 4. 六个高频开发配方（可直接套用）
+## 4. 高频开发配方（可直接套用）
 
 ### 配方 1：新增客户端请求（`*Req` / `*Res`）
 
@@ -211,6 +212,62 @@ return ItemCheck
 ```
 
 3. 业务代码每次即时读取 `local item_tbl = datatable.get("item")`（**严禁缓存**）；线上热重载通过签名接口 `POST /gm/reload_data`（`{"names":["item"]}`）原子校验发布；补充 `server/game/tests/unit/datacheck_<name>_spec.lua` 单测。
+
+### 配方 7：三段式经济事务与纯整数掉落（防重复 ID 扣费 / 防浮点 / 背包溢出落盘后发邮）
+
+```lua
+-- 1. datacheck/drop.lua（两段式跨表校验 item，强禁浮点数，预计算整数前缀和）
+local Drop = require("game.drop")
+return {
+    check = function(data, get_table)
+        return Drop.compile_table(data, get_table("item"))
+    end,
+}
+
+-- 2. 玩家模块内抽奖/购买（即时读表 + 三段式经济事务 + 溢出自动挂入落盘后普通个人邮件）
+local datatable = require("game.datatable")
+local Drop = require("game.drop")
+local Economy = require("game.economy")
+
+local rewards = Drop.roll(datatable.get("drop")[drop_id])
+local ok, res_or_err = Economy.exchange(self.player, {
+    costs = { { id = 1, count = 100 } },
+    grants = rewards,
+    reason = "gacha_draw",
+    biz_id = req_biz_id,
+    overflow_mode = "mail", -- 或 "reject" 背包满拒绝
+}, { adapter = self.player.modules.bag:as_economy_adapter() })
+```
+
+### 配方 8：发送/领取个人邮件与声明式条件进度
+
+```lua
+-- A. 离线发奖统一走个人邮件（在非玩家服务通过 .mail 发送，必带幂等 biz_key）
+local network_rpc = require("network.rpc")
+network_rpc.call_no_timeout(".mail", "send", player_id, {
+    biz_key = "act_reward:" .. act_id .. ":" .. player_id,
+    title = "活动奖励",
+    content = "恭喜获奖",
+    attachments = { { id = 1001, count = 50 } },
+    source = "activity",
+})
+
+-- B. 声明式条件追踪（挂接 Player.events，load/add 自动 evaluate 同步存量状态）
+local Condition = require("game.condition")
+local Events = require("player.events")
+self.tracker = Condition.new({
+    player = self.player,
+    target = self,
+    on_change = "on_quest_progress",
+    on_complete = "on_quest_complete",
+})
+self.tracker:add("quest_spend", {
+    type = "counter",
+    event = Events.ITEM_CONSUMED,
+    filter = { item_id = 1 },
+    target = 500,
+})
+```
 
 ---
 

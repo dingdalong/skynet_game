@@ -162,6 +162,21 @@ describe("game config and main", function()
                     calls[#calls + 1] = { "datatable.load_dir", dir }
                 end,
             },
+            ["game.clock"] = {
+                init = function()
+                    calls[#calls + 1] = { "clock.init" }
+                end,
+            },
+            ["game.server_meta"] = {
+                init = function()
+                    calls[#calls + 1] = { "server_meta.init" }
+                end,
+            },
+            ["game.alert"] = {
+                install = function()
+                    calls[#calls + 1] = { "alert.install" }
+                end,
+            },
             ["network.nodes"] = {
                 open = function(port)
                     calls[#calls + 1] = { "nodes.open", port }
@@ -198,8 +213,13 @@ describe("game config and main", function()
         assert.are.same({
             { "protobuf.load",      "../../proto" },
             { "datatable.load_dir", "../../data" },
+            { "clock.init" },
+            { "launch",             "alert",         1, nil,                       ".alert" },
+            { "alert.install" },
             { "launch",             "database.game", 1, nil,                       ".database" },
             { "launch",             "redis.base",    1, nil,                       ".redis" },
+            { "server_meta.init" },
+            { "launch",             "mail",          1, nil,                       ".mail" },
             { "launch_indexed",     "agent",         2, nil },
             { "launch",             "login",         1, nil,                       ".login" },
             { "nodes.open",         19002 },

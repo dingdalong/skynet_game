@@ -28,6 +28,7 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field mod_revs table<string, integer>
 ---@field mod_copies table<string, table>?
 ---@field done_ids string[]
+---@field pending_mails table[]
 ---@field dump_failed boolean
 ---@field dump_error string?
 
@@ -94,6 +95,9 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field resave_after_flight boolean
 ---@field save_waiters thread[]
 ---@field claimed_inbox_ids string[]
+---@field pending_mails table[]
+---@field need_immediate_save boolean
+---@field mail_addr string
 ---@field last_saved_snapshots table<string, table>
 local Player = class()
 
@@ -163,6 +167,7 @@ function Player:ctor(opts)
     self.agent = opts.agent
     self.config = opts.config
     self.db_addr = opts.db_addr or ".database"
+    self.mail_addr = opts.mail_addr or ".mail"
 
     self.state = "loading"
     self.logged_out = false
@@ -216,6 +221,8 @@ function Player:ctor(opts)
     self.save_waiters = {}
 
     self.claimed_inbox_ids = {}
+    self.pending_mails = {}
+    self.need_immediate_save = false
     self.last_saved_snapshots = {}
 
     for i = 1, #self.registry.order do
@@ -268,7 +275,7 @@ function Player:has_dirty()
             return true
         end
     end
-    return #self.claimed_inbox_ids > 0
+    return #self.claimed_inbox_ids > 0 or #self.pending_mails > 0
 end
 
 ---@return string[]
@@ -286,7 +293,20 @@ function Player:dirty_module_names()
     if #self.claimed_inbox_ids > 0 then
         names[#names + 1] = "_inbox"
     end
+    if #self.pending_mails > 0 then
+        names[#names + 1] = "_mails"
+    end
     return names
+end
+
+---将背包溢出待发邮件挂入内存队列并请求本轮结束后立刻异步落盘；
+---真正发送个人邮件严格发生在 `commit_save_snapshot` 确认 `players` 存档写入成功之后，防止崩溃前提前发邮件刷物。
+---@param mail_spec table
+function Player:queue_overflow_mail(mail_spec)
+    assert(type(mail_spec) == "table", "mail_spec 必须是 table")
+    assert(type(mail_spec.biz_key) == "string" and mail_spec.biz_key ~= "", "溢出邮件必须携带幂等 biz_key")
+    self.pending_mails[#self.pending_mails + 1] = table.deep_copy(mail_spec)
+    self.need_immediate_save = true
 end
 
 ---首次创角：按模块顺序执行 `on_create`，生成初始文档并写入 MongoDB（fail-closed）。
@@ -453,6 +473,7 @@ function Player:_build_save_snapshot()
         mod_revs = {},
         mod_copies = self:_save_check_enabled() and {} or nil,
         done_ids = {},
+        pending_mails = {},
         dump_failed = false,
         dump_error = nil,
     }
@@ -512,6 +533,9 @@ function Player:_build_save_snapshot()
 
     for i = 1, #self.claimed_inbox_ids do
         snapshot.done_ids[i] = self.claimed_inbox_ids[i]
+    end
+    for i = 1, #self.pending_mails do
+        snapshot.pending_mails[i] = table.deep_copy(self.pending_mails[i])
     end
 
     return snapshot
@@ -610,7 +634,55 @@ function Player:commit_save_snapshot(snapshot)
         end
     end
 
-    if (wrote_fields or #snapshot.done_ids > 0) and self.agent and self.agent._record_save then
+    -- 玩家档成功落盘后，再投递背包溢出普通个人邮件（按 biz_key 幂等，落盘前崩溃绝不提前发邮件；投递失败告警+留审计可补发）。
+    local mail_dispatch_err = nil
+    if type(snapshot.pending_mails) == "table" and #snapshot.pending_mails > 0 then
+        local sent_keys = {}
+        for i = 1, #snapshot.pending_mails do
+            local m = snapshot.pending_mails[i]
+            local m_code, m_doc = network_rpc.call_no_timeout(self.mail_addr, "send", self.player_id, m)
+            if m_code == base_error.succ then
+                sent_keys[m.biz_key] = true
+                audit.emit("overflow_mail_dispatched", {
+                    player_id = self.player_id,
+                    biz_key = m.biz_key,
+                    mail_id = type(m_doc) == "table" and m_doc._id or nil,
+                    source = m.source or "overflow",
+                })
+            else
+                mail_dispatch_err = string.format(
+                    "overflow mail send failed player_id=%s biz_key=%s code=%s",
+                    self.player_id,
+                    tostring(m.biz_key),
+                    tostring(m_code)
+                )
+                log.failure("player", "overflow_mail", mail_dispatch_err)
+            end
+        end
+        if next(sent_keys) ~= nil then
+            local remaining = {}
+            for i = 1, #self.pending_mails do
+                local item = self.pending_mails[i]
+                if not sent_keys[item.biz_key] then
+                    remaining[#remaining + 1] = item
+                end
+            end
+            self.pending_mails = remaining
+        end
+    end
+
+    if mail_dispatch_err ~= nil then
+        if self.agent and self.agent._record_save then
+            self.agent:_record_save(false)
+        end
+        return false, mail_dispatch_err
+    end
+
+    if
+        (wrote_fields or #snapshot.done_ids > 0 or (type(snapshot.pending_mails) == "table" and #snapshot.pending_mails > 0))
+        and self.agent
+        and self.agent._record_save
+    then
         self.agent:_record_save(true)
     end
 
@@ -1081,6 +1153,14 @@ end
 ---@return integer handle
 function Player:on_event(event, target, method)
     return self.events:on(event, target, method)
+end
+
+---@param event any
+---@param target table
+---@param method string
+---@return integer handle
+function Player:once_event(event, target, method)
+    return self.events:once(event, target, method)
 end
 
 ---@param event_or_handle any

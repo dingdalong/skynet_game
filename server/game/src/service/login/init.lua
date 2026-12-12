@@ -18,6 +18,9 @@ local auth = require("game.auth")
 local GameId = require("game.id")
 local route = require("game.route")
 local clock = require("game.clock")
+local calendar = require("game.calendar")
+local server_meta = require("game.server_meta")
+local alert = require("game.alert")
 local push = require("game.push")
 local audit = require("game.audit")
 local Gm = require("game.gm")
@@ -84,6 +87,7 @@ Login.commands = {
     sync_reload_data = true,
     sync_log_level = true,
     sync_clock_offset = true,
+    sync_open_time = true,
 }
 
 local ACCOUNT_GUARD_MT = {
@@ -233,6 +237,9 @@ function Login:init()
     protobuf.attach()
     protocol.attach()
     game_error.attach()
+    alert.install()
+    clock.attach()
+    server_meta.attach()
     datatable.attach()
 
     local game_cfg = self.config.game
@@ -264,6 +271,8 @@ function Login:close()
         self.timer:close(TIMER_CLOSE_WAIT_SEC)
     end
     datatable.detach()
+    clock.detach()
+    server_meta.detach()
     return true
 end
 
@@ -862,6 +871,7 @@ function Login:_register_gm_commands()
         { name = "reload_data",   method = "_gm_reload_data",   desc = "Atomically validate and reload data tables" },
         { name = "log_level",     method = "_gm_log_level",     desc = "Change log level across all services on this node" },
         { name = "clock_offset",  method = "_gm_clock_offset",  desc = "Adjust logical clock offset (non-prod only)" },
+        { name = "set_open_time", method = "_gm_set_open_time", desc = "Set dynamic server open time and broadcast" },
         { name = "player_cmd",    method = "_gm_player_cmd",    desc = "Invoke a registered module.gm command on a player" },
         { name = "inbox_enqueue", method = "_gm_inbox_enqueue", desc = "Enqueue an idempotent pending_ops item" },
         { name = "inbox_stuck",   method = "_gm_inbox_stuck",   desc = "List stuck claimed or failed pending_ops items" },
@@ -1240,8 +1250,86 @@ function Login:sync_clock_offset(_, offset_sec)
     if parsed == nil then
         return { ok = false, code = game_error.BAD_REQUEST, error = "offset_sec must be an integer" }
     end
-    clock.set_offset(parsed, env_name)
+    clock.publish_offset(parsed, env_name)
     return { ok = true, offset_sec = clock.get_offset(), now = clock.now() }
+end
+
+---@param _ base.CommandContext?
+---@param open_time integer
+---@return table
+function Login:sync_open_time(_, open_time)
+    local parsed = to_exact_integer(open_time)
+    if parsed == nil or parsed < 1 then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "open_time must be a positive integer" }
+    end
+    server_meta.publish_local(parsed)
+    return {
+        ok = true,
+        open_time = parsed,
+        is_opened = server_meta.is_opened(),
+        open_day = server_meta.open_day(nil, self.config and self.config.calendar),
+    }
+end
+
+---@param args table
+---@return integer? offset_sec
+---@return string? err
+function Login:_resolve_clock_offset_arg(args)
+    local modes = 0
+    if args.offset_sec ~= nil then
+        modes = modes + 1
+    end
+    if args.add_sec ~= nil then
+        modes = modes + 1
+    end
+    if args.target_time ~= nil then
+        modes = modes + 1
+    end
+    if args.reset ~= nil then
+        modes = modes + 1
+    end
+    if modes ~= 1 then
+        return nil, "exactly one of offset_sec, add_sec, target_time, or reset must be provided"
+    end
+
+    if args.reset ~= nil then
+        if args.reset ~= true then
+            return nil, "reset must be true"
+        end
+        return 0, nil
+    end
+
+    if args.offset_sec ~= nil then
+        local parsed = to_exact_integer(args.offset_sec)
+        if parsed == nil then
+            return nil, "offset_sec must be an integer"
+        end
+        return parsed, nil
+    end
+
+    if args.add_sec ~= nil then
+        local delta = to_exact_integer(args.add_sec)
+        if delta == nil then
+            return nil, "add_sec must be an integer"
+        end
+        return clock.get_offset() + delta, nil
+    end
+
+    -- target_time 支持整数时间戳或 "YYYY-MM-DD HH:MM:SS" / "YYYY-MM-DD"
+    local target_ts = to_exact_integer(args.target_time)
+    if target_ts == nil then
+        if type(args.target_time) == "string" and args.target_time ~= "" then
+            local ok_p, parsed_ts = pcall(calendar.parse_datetime, args.target_time, self.config and self.config
+                .calendar)
+            if not ok_p then
+                return nil, "invalid target_time: " .. tostring(parsed_ts)
+            end
+            target_ts = parsed_ts
+        else
+            return nil, "target_time must be an integer timestamp or datetime string"
+        end
+    end
+    return target_ts - self:_wall_time_sec(), nil
 end
 
 ---@param args table
@@ -1252,9 +1340,9 @@ function Login:_gm_clock_offset(args)
         return { ok = false, code = game_error.FORBIDDEN, error = "clock_offset forbidden in prod" }
     end
 
-    local offset_sec = to_exact_integer(args.offset_sec)
+    local offset_sec, arg_err = self:_resolve_clock_offset_arg(args)
     if offset_sec == nil then
-        return { ok = false, code = game_error.BAD_REQUEST, error = "offset_sec must be an integer" }
+        return { ok = false, code = game_error.BAD_REQUEST, error = arg_err }
     end
     if args.trigger_rollover ~= nil and type(args.trigger_rollover) ~= "boolean" then
         return { ok = false, code = game_error.BAD_REQUEST, error = "trigger_rollover must be a boolean" }
@@ -1262,7 +1350,7 @@ function Login:_gm_clock_offset(args)
     local trigger_rollover = args.trigger_rollover ~= false
 
     local prev_offset = clock.get_offset()
-    clock.set_offset(offset_sec, env_name)
+    clock.publish_offset(offset_sec, env_name)
 
     local targets = self:_all_agent_targets()
     local results = network_rpc.select_call(
@@ -1287,7 +1375,7 @@ function Login:_gm_clock_offset(args)
         end
     end
     if failed > 0 and updated == 0 then
-        clock.set_offset(prev_offset, env_name)
+        clock.publish_offset(prev_offset, env_name)
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "set_clock_offset rpc failed" }
     end
 
@@ -1312,6 +1400,67 @@ function Login:_gm_clock_offset(args)
             agents_failed = failed,
             rolled_day = rolled_day,
             rolled_week = rolled_week,
+        },
+    }
+end
+
+---@param args table
+---@return table
+function Login:_gm_set_open_time(args)
+    local has_ts = args.open_time ~= nil
+    local has_str = args.open_time_str ~= nil
+    if (has_ts and has_str) or (not has_ts and not has_str) then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "provide exactly one of open_time or open_time_str" }
+    end
+    if args.force ~= nil and type(args.force) ~= "boolean" then
+        return { ok = false, code = game_error.BAD_REQUEST, error = "force must be a boolean" }
+    end
+
+    local open_ts
+    if has_ts then
+        open_ts = to_exact_integer(args.open_time)
+        if open_ts == nil or open_ts < 1 then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "open_time must be a positive integer" }
+        end
+    else
+        if type(args.open_time_str) ~= "string" or args.open_time_str == "" then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "open_time_str must be a non-empty string" }
+        end
+        local ok_p, parsed_ts = pcall(calendar.parse_datetime, args.open_time_str, self.config and self.config.calendar)
+        if not ok_p or type(parsed_ts) ~= "number" or parsed_ts < 1 then
+            return { ok = false, code = game_error.BAD_REQUEST, error = "invalid open_time_str: " .. tostring(parsed_ts) }
+        end
+        open_ts = parsed_ts
+    end
+
+    local env_name = self.config and self.config.runtime and self.config.runtime.env
+    local ok_set, err_set = server_meta.set_open_time(open_ts, {
+        env = env_name,
+        force = args.force == true,
+        now = clock.now(),
+    })
+    if not ok_set then
+        local code = (type(err_set) == "string" and err_set:find("force=true", 1, true)) and game_error.FORBIDDEN
+            or game_error.INTERNAL_ERROR
+        return { ok = false, code = code, error = tostring(err_set) }
+    end
+
+    local peer_targets = self:_peer_login_targets()
+    if next(peer_targets) ~= nil then
+        local peer_results = network_rpc.select_call(peer_targets, GM_FANOUT_TIMEOUT_TICKS, "sync_open_time", open_ts)
+        for peer_name, item in pairs(peer_results) do
+            if item.code ~= base_error.succ then
+                log.warn("login", "gm_set_open_time", "同步开服时间到对端失败 node=%s code=%s", peer_name, tostring(item.code))
+            end
+        end
+    end
+
+    return {
+        ok = true,
+        result = {
+            open_time = open_ts,
+            is_opened = server_meta.is_opened(),
+            open_day = server_meta.open_day(nil, self.config and self.config.calendar),
         },
     }
 end

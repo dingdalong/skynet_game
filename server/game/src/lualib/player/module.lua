@@ -50,6 +50,14 @@ function PlayerModule:on_event(event, method)
     return self.player:on_event(event, self, method)
 end
 
+---一次性监听玩家内局部事件（首次触发前自动退订，存方法名以兼容热修）。
+---@param event any
+---@param method string
+---@return integer handle
+function PlayerModule:once_event(event, method)
+    return self.player:once_event(event, self, method)
+end
+
 ---取消玩家内局部事件监听。
 ---@param handle integer
 ---@return boolean

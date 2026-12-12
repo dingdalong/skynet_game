@@ -15,6 +15,9 @@ local protocol = require("game.protocol")
 local game_error = require("game.error")
 local datatable = require("game.datatable")
 local clock = require("game.clock")
+local server_meta = require("game.server_meta")
+local alert = require("game.alert")
+local uuid = require("game.uuid")
 local audit = require("game.audit")
 local inbox = require("game.inbox")
 local player_call = require("game.player_call")
@@ -215,9 +218,15 @@ function Agent:init(params)
     protobuf.attach()
     protocol.attach()
     game_error.attach()
+    alert.install()
+    clock.attach()
+    server_meta.attach()
     datatable.attach(function(names)
         self:_on_datatable_reload(names)
     end)
+    if type(self.config.database) == "table" then
+        uuid.init()
+    end
 
     local ok_ver, ver = pcall(node_version.read)
     if ok_ver and type(ver) == "string" and ver ~= "" then
@@ -526,6 +535,15 @@ function Agent:_trigger_async_save(pid, expected_player)
 end
 
 ---@param pid string
+function Agent:_maybe_trigger_immediate_save(pid)
+    local player = self.players[pid]
+    if player and player.need_immediate_save and not self.closing and player.state ~= "unloaded" then
+        player.need_immediate_save = false
+        self:_trigger_async_save(pid, player)
+    end
+end
+
+---@param pid string
 ---@param db_addr string?
 ---@return table[] ops
 ---@return any? partial_err
@@ -635,8 +653,14 @@ function Agent:_finalize_inbox_post_actions(pid, post_player, post_db_addr, fail
     if failed_ops and #failed_ops > 0 then
         self:_mark_failed_async(pid, post_db_addr, failed_ops)
     end
+    if post_player and post_player.need_immediate_save then
+        post_player.need_immediate_save = false
+        need_save = true
+    end
     if need_save and post_player then
         self:_trigger_async_save(pid, post_player)
+    else
+        self:_maybe_trigger_immediate_save(pid)
     end
     if need_more_inbox and not self.closing then
         self:_schedule_wake_inbox(pid)
@@ -749,6 +773,7 @@ function Agent:_on_player_timer(pid, expected_player, is_every, meta, module_nam
             )
         end
     end)
+    self:_maybe_trigger_immediate_save(pid)
 end
 
 ---@param player game.Player
@@ -1418,6 +1443,7 @@ function Agent:client(_, pid, gate_node, gate_service, gate_boot, session_id, ms
         )
         self:_record_request(msg_label, clock_elapsed(started, scale), err_code)
     end)
+    self:_maybe_trigger_immediate_save(pid)
 end
 
 ---@param _ base.CommandContext
@@ -1696,7 +1722,7 @@ function Agent:player_cmd(_, pid, module_name, cmd_name, args)
         return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
     end
 
-    return self.queue:run(pid, function()
+    local res = self.queue:run(pid, function()
         local player = self.players[pid]
         if not player or player.logged_out or (player.state ~= "online" and player.state ~= "grace") then
             return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
@@ -1713,20 +1739,22 @@ function Agent:player_cmd(_, pid, module_name, cmd_name, args)
         if type(fn) ~= "function" then
             return { ok = false, code = game_error.INTERNAL_ERROR, error = "player command handler missing" }
         end
-        local ok_call, res, err_code, err_msg = xpcall(fn, debug.traceback, mod, args or {})
+        local ok_call, cmd_res, err_code, err_msg = xpcall(fn, debug.traceback, mod, args or {})
         if not ok_call then
             log.failure(
                 self.service_name,
                 "player_cmd",
-                string.format("player_id=%s module=%s cmd=%s err=%s", pid, module_name, cmd_name, tostring(res))
+                string.format("player_id=%s module=%s cmd=%s err=%s", pid, module_name, cmd_name, tostring(cmd_res))
             )
             return { ok = false, code = game_error.INTERNAL_ERROR, error = "player_cmd failed" }
         end
-        if res == nil and err_code ~= nil then
+        if cmd_res == nil and err_code ~= nil then
             return { ok = false, code = err_code, error = err_msg or "" }
         end
-        return { ok = true, result = res }
+        return { ok = true, result = cmd_res }
     end)
+    self:_maybe_trigger_immediate_save(pid)
+    return res
 end
 
 ---@param _ base.CommandContext
@@ -1743,7 +1771,7 @@ function Agent:player_gm(_, pid, command, args)
         return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
     end
 
-    return self.queue:run(pid, function()
+    local res = self.queue:run(pid, function()
         local player = self.players[pid]
         if not player or player.logged_out or (player.state ~= "online" and player.state ~= "grace") then
             return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
@@ -1760,20 +1788,22 @@ function Agent:player_gm(_, pid, command, args)
         if type(fn) ~= "function" then
             return { ok = false, code = game_error.INTERNAL_ERROR, error = "player gm handler missing" }
         end
-        local ok_call, res, err_code, err_msg = xpcall(fn, debug.traceback, mod, args or {})
+        local ok_call, gm_res, err_code, err_msg = xpcall(fn, debug.traceback, mod, args or {})
         if not ok_call then
             log.failure(
                 self.service_name,
                 "player_gm",
-                string.format("player_id=%s command=%s err=%s", pid, tostring(command), tostring(res))
+                string.format("player_id=%s command=%s err=%s", pid, tostring(command), tostring(gm_res))
             )
             return { ok = false, code = game_error.INTERNAL_ERROR, error = "player_gm failed" }
         end
-        if res == nil and err_code ~= nil then
+        if gm_res == nil and err_code ~= nil then
             return { ok = false, code = err_code, error = err_msg or "" }
         end
-        return { ok = true, result = res }
+        return { ok = true, result = gm_res }
     end)
+    self:_maybe_trigger_immediate_save(pid)
+    return res
 end
 
 ---@param _ base.CommandContext?
@@ -1960,6 +1990,8 @@ function Agent:close()
     end
 
     datatable.detach()
+    clock.detach()
+    server_meta.detach()
     return all_ok
 end
 

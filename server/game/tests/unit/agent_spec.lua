@@ -116,6 +116,8 @@ local function setup_agent(opts)
     local defer_fork = opts.defer_fork == true
     local fail_save_pids = opts.fail_save_pids or {}
     local fail_done_ids = opts.fail_done_ids or {}
+    local fail_mail_sends = opts.fail_mail_sends or {}
+    local mail_sends = {}
     local db_find_hook = opts.db_find_hook
     local inbox_claim_hook = opts.inbox_claim_hook
     local inbox_done_hook = opts.inbox_done_hook
@@ -263,6 +265,14 @@ local function setup_agent(opts)
                 return base_error.succ, { ok = true }
             end,
             call_no_timeout = function(target, cmd, col, arg1, arg2)
+                if target == ".mail" and cmd == "send" then
+                    local pid, mail_spec = col, arg1
+                    if fail_mail_sends[mail_spec.biz_key] then
+                        return base_error.call_fail
+                    end
+                    mail_sends[#mail_sends + 1] = { player_id = pid, spec = table.deep_copy(mail_spec) }
+                    return base_error.succ, { _id = "mail-" .. #mail_sends, biz_key = mail_spec.biz_key }
+                end
                 if target == ".database" and cmd == "insert" and col == "players" then
                     db_players[arg1.player_id] = table.deep_copy(arg1)
                     return base_error.succ, 1
@@ -417,6 +427,8 @@ local function setup_agent(opts)
         audits = audits,
         fail_save_pids = fail_save_pids,
         fail_done_ids = fail_done_ids,
+        fail_mail_sends = fail_mail_sends,
+        mail_sends = mail_sends,
         get_pending_op = function(pid, op_id)
             for _, doc in ipairs(pending_ops[pid] or {}) do
                 if doc._id == op_id then
@@ -2237,5 +2249,96 @@ describe("agent service", function()
         end
         assert.is_true(found_del)
         env.fail_save_pids["100201"] = nil
+    end)
+
+    it("背包溢出扣费在玩家档落盘前失败绝不提前发邮件，落盘成功后才发普通个人邮件并留审计；once_event 仅触发一次", function()
+        local Economy = require("game.economy")
+        local Events = require("player.events")
+        local once_hits = 0
+
+        local env = setup_agent({
+            defer_fork = true,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        assert.is_true(env.service:login({}, {
+            player_id = "100301",
+            account = "ov_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 1,
+            seq = 1,
+        }).ok)
+        local p = assert(env.service.players["100301"])
+        p.modules.demo.on_once_hit = function()
+            once_hits = once_hits + 1
+        end
+        p.modules.demo:once_event(Events.ECONOMY_CHANGED, "on_once_hit")
+
+        local bal = { [1] = 100, [2] = 0 }
+        local adapter = {
+            get_balance = function(id) return bal[id] or 0 end,
+            can_grant = function(_id, count) return 0, count end, -- 模拟背包已满，全部溢出
+            apply_cost = function(id, count)
+                bal[id] = (bal[id] or 0) - count
+                p.modules.demo:mark_dirty()
+            end,
+            apply_grant = function(id, count)
+                bal[id] = (bal[id] or 0) + count
+                p.modules.demo:mark_dirty()
+            end,
+        }
+
+        local ok_ex, res_ex = Economy.exchange(p, {
+            costs = { { id = 1, count = 50 } },
+            grants = { { id = 2, count = 3 } },
+            reason = "paid_box",
+            biz_id = "box-1",
+        }, { adapter = adapter })
+        assert.is_true(ok_ex)
+        assert.are.equal("overflow:100301:box-1", res_ex.overflow_mail_biz_key)
+        assert.is_true(p.need_immediate_save)
+        assert.are.equal(0, #env.mail_sends) -- 未落盘前绝不发邮件
+
+        -- once_event 仅在首次事件触发，再次触发不再响应
+        p:emit(Events.ECONOMY_CHANGED, {})
+        assert.are.equal(1, once_hits)
+
+        -- 故障 1：players 存盘失败（模拟落盘前崩溃）-> 绝不调 .mail:send，杜绝刷物
+        env.fail_save_pids["100301"] = true
+        local ok_save1 = p:flush_save()
+        assert.is_false(ok_save1)
+        assert.are.equal(0, #env.mail_sends)
+        assert.are.equal(1, #p.pending_mails)
+
+        -- 故障 2：players 落盘成功，但 .mail:send 失败 -> 玩家档已落盘、待发队列保留等待幂等重试
+        env.fail_save_pids["100301"] = nil
+        env.fail_mail_sends["overflow:100301:box-1"] = true
+        local ok_save2 = p:flush_save()
+        assert.is_false(ok_save2)
+        assert.are.equal(0, #env.mail_sends)
+        assert.are.equal(1, #p.pending_mails)
+
+        -- 故障恢复后再次存盘：成功投递普通个人邮件、清空队列并写 overflow_mail_dispatched 审计
+        env.fail_mail_sends["overflow:100301:box-1"] = nil
+        local ok_save3 = p:flush_save()
+        assert.is_true(ok_save3)
+        assert.are.equal(1, #env.mail_sends)
+        assert.are.equal("100301", env.mail_sends[1].player_id)
+        assert.are.equal("overflow:100301:box-1", env.mail_sends[1].spec.biz_key)
+        assert.are.same({ { id = 2, count = 3 } }, env.mail_sends[1].spec.attachments)
+        assert.are.equal(0, #p.pending_mails)
+
+        local found_dispatch_audit = false
+        for _, a in ipairs(env.audits) do
+            if a.event == "overflow_mail_dispatched" and a.fields.biz_key == "overflow:100301:box-1" then
+                found_dispatch_audit = true
+            end
+        end
+        assert.is_true(found_dispatch_audit)
     end)
 end)

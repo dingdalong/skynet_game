@@ -209,12 +209,14 @@ describe("game_sdk", function()
         assert.is_true(GameDB.known_collections.accounts)
         assert.is_true(GameDB.known_collections.counters)
         assert.is_true(GameDB.known_collections.pending_ops)
+        assert.is_true(GameDB.known_collections.server_meta)
+        assert.is_true(GameDB.known_collections.mails)
 
         local instance = GameDB:new()
         instance:init()
         assert.is_true(instance.enforce_known_collections)
 
-        -- 4 次 create + 3 次 createIndexes（players, accounts, pending_ops）
+        -- 6 次 create + 4 次 createIndexes（players, accounts, pending_ops, mails）
         local created_collections = {}
         local indexed_collections = {}
         for _, call in ipairs(commands_called) do
@@ -228,6 +230,8 @@ describe("game_sdk", function()
         assert.is_true(created_collections.accounts)
         assert.is_true(created_collections.counters)
         assert.is_true(created_collections.pending_ops)
+        assert.is_true(created_collections.server_meta)
+        assert.is_true(created_collections.mails)
 
         assert.are.equal("player_id", indexed_collections.players[1].name)
         assert.is_true(indexed_collections.players[1].unique)
@@ -250,6 +254,13 @@ describe("game_sdk", function()
         )
         assert.are.equal("expire_at_ttl", indexed_collections.pending_ops[3].name)
         assert.are.equal(0, indexed_collections.pending_ops[3].expireAfterSeconds)
+
+        assert.are.equal(3, #indexed_collections.mails)
+        assert.are.equal("player_created", indexed_collections.mails[1].name)
+        assert.are.equal("expire_at_ttl", indexed_collections.mails[2].name)
+        assert.are.equal("biz_key_unique", indexed_collections.mails[3].name)
+        assert.is_true(indexed_collections.mails[3].unique)
+        assert.are.same({ biz_key = { ["$type"] = "string" } }, indexed_collections.mails[3].partialFilterExpression)
 
         assert.is_nil(GameDB.commands.delete_many)
         assert.is_true(GameDB.commands.update_many_fields)

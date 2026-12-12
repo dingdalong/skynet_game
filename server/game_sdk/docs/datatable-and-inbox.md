@@ -45,12 +45,14 @@ local chunk = load(source, "@" .. path, "t", {})
 - **绕过 `codecache`**：每次热重载稳定读取磁盘最新源码。
 - **纯文本 + 空环境沙箱**：`"t"` 拒绝加载预编译二进制字节码，`{}` 空环境彻底禁止配表脚本访问 `os`、`io`、`skynet` 或任何运行态全局。
 
-### 1.3 All-or-Nothing 原子校验与二级索引变换
+### 1.3 两段式跨表校验（All-or-Nothing）与二级索引变换
 
-- 若存在 `datacheck.<name>` 模块（可导出校验函数、`.check(data)` 或 `.<name>(data)` 方法，见 [datacheck/demo.lua](../../game/src/lualib/datacheck/demo.lua)），`load_dir` 与 `reload` 会在发布前自动调用它：
-  - 校验失败：直接 `assert`/`error`，或返回 `false, err` / `nil, err`。
-  - 变换数据：返回新的 `table` 时将直接以该变换后的表发布进 `sharetable`（例如保留 `[id]` 主索引同时构建 `by_code` 二级索引）。注意主索引与二级索引条目须分别 `table.deep_copy`，避免共享子表别名。
-- **全有或全无（All-or-Nothing）**：`load_dir` 与 `reload` 先将全部目标表加载、执行并校验进临时 `staged` 表；**只要任意一张表解析或校验失败，`reload` 零写入 `sharetable`、不发组播，并返回 `nil, err`**，在线运行数据毫发无损。
+- `load_dir` 与局部 `reload(dir, names)` 共用同一套两段式流水线（零热更特判）：
+  1. **Pass 1**：先将本批所有目标原始表读入临时 `raw_staged`；
+  2. **Pass 2**：对每张表调用 `datacheck.<name>(data, get_table)`（可导出校验函数、`.check(data, get_table)` 或 `.<name>(data, get_table)`，见 [datacheck/demo.lua](../../game/src/lualib/datacheck/demo.lua)），其中 `get_table(other)` 优先取本批已校验/暂存的新表（按需懒校验并带互引用破环保护），否则读取已上线的 `DataTable.get(other)`：
+     - 校验失败：直接 `assert`/`error`，或返回 `false, err` / `nil, err`。
+     - 变换数据：返回新的 `table` 时将直接以该变换后的表发布进 `sharetable`（例如保留 `[id]` 主索引同时构建 `by_code` 二级索引或预计算掉落整数前缀和）。注意主索引与二级索引条目须分别 `table.deep_copy`，避免共享子表别名。
+- **全有或全无（All-or-Nothing）**：**只要任意一张表解析或校验失败，`reload` 零写入 `sharetable`、不发组播，并返回 `nil, err`**，在线运行数据毫发无损。
 - `reload` 内部走 `skynet.queue` 串行执行，防止并发调用 `reload_data` 交错写表。
 
 ### 1.4 惰性 `nil` 缓存失效 vs `sharetable.update` 的取舍
