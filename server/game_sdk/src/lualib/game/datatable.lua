@@ -654,12 +654,15 @@ local function reload_impl(dir, names, opts)
                 local dep = raw_deps[i]
                 local online_raw = sharetable.query(RAW_TABLE_PREFIX .. dep)
                 if type(online_raw) ~= "table" then
-                    online_raw = sharetable.query(dep)
+                    fail(
+                        string.format(
+                            "缺少下游依赖表的线上原始快照，请先全量重载或显式同时重载该表: %s",
+                            dep
+                        )
+                    )
                 end
-                if type(online_raw) == "table" then
-                    dependent_names[#dependent_names + 1] = dep
-                    online_raw_overrides[dep] = online_raw
-                end
+                dependent_names[#dependent_names + 1] = dep
+                online_raw_overrides[dep] = online_raw
             end
         end
     end

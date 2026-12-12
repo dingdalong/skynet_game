@@ -2427,7 +2427,16 @@ describe("agent service", function()
         env.flush_forks()
         assert.are.equal("welcome:100302", env.mail_sends[#env.mail_sends].spec.biz_key)
 
-        -- 故障 6：加载历史存档遇到非法 outbox 条目时，丢弃前必须写完整 outbox_mail_invalid 审计留底（含 biz_key 与附件）
+        -- 故障 6：加载历史存档遇到非法 outbox 条目（含 NaN/稀疏数组等不可 JSON 编码的坏数据）时，
+        -- 丢弃前必须写审计并额外用纯文本序列化写入 log.failure 兜底留底
+        local failure_logs = {}
+        local orig_log_failure = require("log").failure
+        require("log").failure = function(tag, action, msg)
+            failure_logs[#failure_logs + 1] = { tag = tag, action = action, msg = msg }
+            if orig_log_failure then
+                orig_log_failure(tag, action, msg)
+            end
+        end
         env.db_players["100303"] = {
             player_id = "100303",
             account = "legacy_user",
@@ -2445,10 +2454,17 @@ describe("agent service", function()
                     attachments = { { id = 2, count = 9 } },
                     source = "overflow",
                 },
+                {
+                    biz_key = "legacy:nan:2",
+                    title = "含NaN坏条目",
+                    content = "nan fallback",
+                    attachments = { [1] = { id = 3, count = 0 / 0 }, [5] = { id = 4, count = 7 } },
+                    source = "overflow",
+                },
             },
             modules = {},
         }
-        assert.is_true(env.service:login({}, {
+        local ok_legacy_login = env.service:login({}, {
             player_id = "100303",
             account = "legacy_user",
             gate_node = "gate",
@@ -2456,7 +2472,9 @@ describe("agent service", function()
             gate_boot = "boot-4",
             session_id = 4,
             seq = 1,
-        }).ok)
+        }).ok
+        require("log").failure = orig_log_failure
+        assert.is_true(ok_legacy_login)
         local found_invalid_audit = nil
         for _, a in ipairs(env.audits) do
             if a.event == "outbox_mail_invalid" and a.fields.biz_key == "legacy:bad:1" then
@@ -2466,5 +2484,17 @@ describe("agent service", function()
         assert.is_not_nil(found_invalid_audit)
         assert.are.same({ { id = 2, count = 9 } }, found_invalid_audit.attachments)
         assert.are.equal("old content", found_invalid_audit.content)
+
+        local found_nan_raw_log = false
+        for _, entry in ipairs(failure_logs) do
+            if
+                entry.action == "outbox_load"
+                and entry.msg:find("legacy:nan:2", 1, true)
+                and entry.msg:find("nan fallback", 1, true)
+            then
+                found_nan_raw_log = true
+            end
+        end
+        assert.is_true(found_nan_raw_log)
     end)
 end)

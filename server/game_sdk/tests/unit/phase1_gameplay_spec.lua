@@ -463,6 +463,12 @@ return {
         assert.are.same({ "summary" }, cas_detail.cascaded)
         assert.are.equal("LegendSword", datatable.get("summary").featured_name)
         assert.are.equal(2, datatable.get("drop")[1].entries[1].min_count)
+
+        -- 故障测试：若下游表线上原始快照 __raw: 缺失，局部重载必须直接报错拒绝，绝不退回用已二次处理表重跑 datacheck
+        shared["__raw:summary"] = nil
+        local ok_no_raw, err_no_raw = datatable.reload(dir, { "item" }, { validators = validators })
+        assert.is_nil(ok_no_raw)
+        assert.matches("线上原始快照", err_no_raw)
     end)
 
     it("game.condition：原生挂接 Player.events、add/load 强制 evaluate 达成已有状态并支持热修方法名回调", function()

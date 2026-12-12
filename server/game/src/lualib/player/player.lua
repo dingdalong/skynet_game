@@ -18,6 +18,8 @@ local Migrations = require("player.migrations")
 local DEFAULT_REPLAY_RING_SIZE = 128
 local DEFAULT_REPLAY_RING_MAX_BYTES = 262144
 local UINT32_MAX = 0xFFFFFFFF
+local MAX_RAW_LOG_BYTES = 2048
+local MAX_RAW_LOG_DEPTH = 6
 
 ---@class game.ReplayEntry
 ---@field sid integer
@@ -156,6 +158,62 @@ local function deep_equal(a, b)
         end
     end
     return true
+end
+
+---不依赖 cjson 的纯 Lua 文本展开（安全容忍 NaN、稀疏数组、循环引用并限长），用于损坏 outbox 条目日志兜底留底。
+---@param val any
+---@param depth integer?
+---@param visited table<table, boolean>?
+---@return string
+local function format_raw_for_log(val, depth, visited)
+    local t = type(val)
+    if t == "string" then
+        return string.format("%q", val)
+    end
+    if t ~= "table" then
+        return tostring(val)
+    end
+    local d = depth or 1
+    if d > MAX_RAW_LOG_DEPTH then
+        return "{...}"
+    end
+    local seen = visited or {}
+    if seen[val] then
+        return "{<cycle>}"
+    end
+    seen[val] = true
+    local keys = {}
+    for k in pairs(val) do
+        keys[#keys + 1] = k
+    end
+    table.sort(keys, function(a, b)
+        local ta, tb = type(a), type(b)
+        if ta ~= tb then
+            return ta < tb
+        end
+        if ta == "number" or ta == "string" then
+            if a ~= a then
+                return false
+            end
+            if b ~= b then
+                return true
+            end
+            return a < b
+        end
+        return tostring(a) < tostring(b)
+    end)
+    local parts = {}
+    for i = 1, #keys do
+        local k = keys[i]
+        local ks = type(k) == "string" and k or ("[" .. tostring(k) .. "]")
+        parts[#parts + 1] = ks .. "=" .. format_raw_for_log(val[k], d + 1, seen)
+    end
+    seen[val] = nil
+    local out = "{" .. table.concat(parts, ", ") .. "}"
+    if d == 1 and #out > MAX_RAW_LOG_BYTES then
+        return out:sub(1, MAX_RAW_LOG_BYTES) .. "...(truncated)"
+    end
+    return out
 end
 
 ---@param opts game.PlayerOptions
@@ -486,13 +544,14 @@ function Player:load(doc)
             else
                 skipped_invalid = true
                 local raw_entry = doc.outbox[i]
+                local raw_text = format_raw_for_log(raw_entry)
                 local msg = string.format(
                     "跳过非法历史 outbox 条目 player_id=%s index=%d err=%s",
                     self.player_id,
                     i,
                     tostring(mail_err)
                 )
-                -- 丢弃前必须将原始条目完整写入审计日志（含 biz_key、标题、正文与附件），便于运维核查与人工补发。
+                -- 丢弃前必须将原始条目完整写入审计日志，并额外以纯文本形式落入 log.failure 兜底（防止 NaN/稀疏数组导致 cjson 编码丢失现场）。
                 audit.emit("outbox_mail_invalid", {
                     player_id = self.player_id,
                     index = i,
@@ -504,7 +563,7 @@ function Player:load(doc)
                     source = type(raw_entry) == "table" and raw_entry.source or nil,
                     raw = raw_entry,
                 })
-                log.failure("player", "outbox_load", msg)
+                log.failure("player", "outbox_load", msg .. " raw=" .. raw_text)
                 alert.emit("player", "outbox_load_invalid", msg, { player_id = self.player_id })
             end
         end
