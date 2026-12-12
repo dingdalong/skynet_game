@@ -38,6 +38,7 @@ local existing = type(modname) == "string" and package.loaded[modname] or nil
 ---@field rate_limit_hits integer 连续触发限流的次数
 ---@field pending_deliver string[]? authing 期间暂存的异步下行帧队列
 ---@field pending_deliver_bytes integer authing 暂存队列累计字节数
+---@field pending_deliver_overflowed boolean authing 暂存队列是否已触发溢出（锁存以维持严格 FIFO 前缀）
 ---@field closed boolean 会话是否已关闭
 local Session = class()
 
@@ -115,6 +116,7 @@ function Session:ctor(opts)
     self.rate_limit_hits = 0
     self.pending_deliver = nil
     self.pending_deliver_bytes = 0
+    self.pending_deliver_overflowed = false
     self.closed = false
 end
 
@@ -256,15 +258,17 @@ function Session:record_violation(max_violations)
 end
 
 ---在 `authing` 期间有上限暂存服务端异步下行帧，待鉴权 RPC 确认成功后再按序写出。
+---一旦触发上限即锁存溢出标志，拒绝所有后续暂存帧，避免后续小帧越过已丢弃的大帧破坏严格 FIFO 顺序。
 ---@param frame string
 ---@param max_bytes integer?
 ---@return boolean queued
 function Session:enqueue_pending_deliver(frame, max_bytes)
-    if self.closed or self.state ~= "authing" or type(frame) ~= "string" then
+    if self.closed or self.state ~= "authing" or type(frame) ~= "string" or self.pending_deliver_overflowed then
         return false
     end
     local size = #frame
     if max_bytes ~= nil and (self.pending_deliver_bytes + size) > max_bytes then
+        self.pending_deliver_overflowed = true
         return false
     end
     local queue = self.pending_deliver
@@ -283,6 +287,7 @@ function Session:take_pending_deliver()
     local queue = self.pending_deliver
     self.pending_deliver = nil
     self.pending_deliver_bytes = 0
+    self.pending_deliver_overflowed = false
     return queue
 end
 
@@ -290,6 +295,7 @@ end
 function Session:clear_pending_deliver()
     self.pending_deliver = nil
     self.pending_deliver_bytes = 0
+    self.pending_deliver_overflowed = false
 end
 
 ---是否允许接收服务端下行帧（`authing` 态仅暂存、`online` 态直接写出）。

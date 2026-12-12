@@ -488,7 +488,6 @@ function Login:_query_online_stats(use_retained_samples)
         end
     end
 
-    self.online_stats_missing_agents = #failed_agents
     local complete = #failed_agents == 0
     local degraded = #stale_agents > 0
     if not complete then
@@ -501,13 +500,16 @@ function Login:_query_online_stats(use_retained_samples)
             total_online
         )
     end
-    if degraded then
-        alert.emit(
-            "login",
-            "online_stats_degraded",
-            "online stats incomplete or stale: " .. table.concat(stale_agents, ","),
-            { failed_agents = failed_agents, stale_agents = stale_agents }
-        )
+    if use_retained_samples then
+        self.online_stats_missing_agents = #failed_agents
+        if degraded then
+            alert.emit(
+                "login",
+                "online_stats_degraded",
+                "online stats incomplete or stale: " .. table.concat(stale_agents, ","),
+                { failed_agents = failed_agents, stale_agents = stale_agents }
+            )
+        end
     end
 
     return {
@@ -852,7 +854,33 @@ function Login:login(_, req)
         and latest_acc.ban_until
         and latest_acc.ban_until > self:_wall_time_sec()
     then
-        network_rpc.call(target, "kick", player_id, game_error.KICK_BANNED, true, "account banned")
+        local kick_timeout = self:_remaining_budget_ticks(budget_ticks, started_at, AUTH_RETURN_RESERVE_TICKS)
+        local kick_code
+        if kick_timeout ~= nil and kick_timeout > 0 and type(network_rpc.call_timeout) == "function" then
+            kick_code = network_rpc.call_timeout(
+                target,
+                kick_timeout,
+                "kick",
+                player_id,
+                game_error.KICK_BANNED,
+                true,
+                "account banned"
+            )
+        elseif kick_timeout == nil then
+            kick_code = network_rpc.call(target, "kick", player_id, game_error.KICK_BANNED, true, "account banned")
+        else
+            kick_code = base_error.timeout
+        end
+        if kick_code ~= base_error.succ then
+            log.warn(
+                "login",
+                "ban_recheck_kick",
+                "封禁复检同步踢出失败，改异步补偿 player_id=%s code=%s",
+                player_id,
+                tostring(kick_code)
+            )
+            network_rpc.send(target, "kick", player_id, game_error.KICK_BANNED, true, "account banned")
+        end
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.BANNED, error = "account banned" }
     end

@@ -1730,6 +1730,33 @@ describe("login service", function()
         assert.is_false(r_drain.ok)
         assert.are.equal(game_error.SERVER_BUSY, r_drain.code)
         assert.are.equal(agent_before, #env.agent_calls)
+
+        -- 6. 封禁复检命中且剩余预算耗尽 -> 同步 kick 降级异步 send("kick") 补偿并仍返回 BANNED（绝不泄露 LoginRes）
+        mode = "ok"
+        db_calls = 0
+        env.set_monotonic_ticks(1000)
+        local rpc_mock = require("network.rpc")
+        local orig_call_timeout = rpc_mock.call_timeout
+        rpc_mock.call_timeout = function(target, timeout, cmd, ...)
+            if cmd == "kick" then
+                return base_error.timeout
+            end
+            if cmd == "find_one" and db_calls == 1 then
+                env.accounts.budget_user.ban_until = 1700009999
+            end
+            return orig_call_timeout(target, timeout, cmd, ...)
+        end
+        local sends_before_ban = #env.sends
+        local r_ban = env.service:login({}, make_login_req(16, 400))
+        rpc_mock.call_timeout = orig_call_timeout
+        env.accounts.budget_user.ban_until = 0
+        assert.is_false(r_ban.ok)
+        assert.is_nil(r_ban.frames)
+        assert.are.equal(game_error.BANNED, r_ban.code)
+        assert.are.equal(sends_before_ban + 1, #env.sends)
+        assert.are.equal("kick", env.sends[#env.sends].cmd)
+        assert.are.equal("100801", env.sends[#env.sends].args[1])
+        assert.are.equal(game_error.KICK_BANNED, env.sends[#env.sends].args[2])
     end)
 
     it("在线人数查询超时保留各 agent 最近有效值不归零，首次失败或长期过期触发告警并保守限流普通登录", function()
@@ -1853,6 +1880,14 @@ describe("login service", function()
         assert.is_true(env.service.cached_online_stats.complete)
         assert.is_false(env.service.cached_online_stats.degraded)
         assert.is_true(env.service:login({}, make_req("normal_5")).ok)
+
+        -- 7. 临时 GM/online_count 查询偶发超时不会污染周期缓存缺失指标或误发降级告警
+        local alerts_before_adhoc = #env.alerts
+        select_mode = "partial_timeout"
+        local adhoc_stats = env.service:online_count({})
+        assert.is_false(adhoc_stats.complete)
+        assert.are.equal(0, env.service.online_stats_missing_agents)
+        assert.are.equal(alerts_before_adhoc, #env.alerts)
 
         -- 校验 Prometheus 暴露 login_online_stats_missing_agents 指标
         local families = env.service:metrics(".login")

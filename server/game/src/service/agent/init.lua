@@ -297,7 +297,14 @@ function Agent:init(params)
 
     ---@diagnostic disable-next-line: missing-parameter
     cluster.register(self.service_name)
-    log.info(self.service_name, "init", "代理服务已就绪 index=%d version=%s", self.index, self.server_version)
+    log.info(
+        self.service_name,
+        "init",
+        "代理服务已就绪 index=%d version=%s game_boot=%s",
+        self.index,
+        self.server_version,
+        self.game_boot
+    )
 end
 
 ---@param names string[]
@@ -1004,7 +1011,7 @@ function Agent:_unload_expired_player(pid, expected_player)
     end
     local now = self:_monotonic_sec()
     local timeout = self.config.game.session_timeout_sec
-    if not expected_player.logged_out and (now - expected_player.last_active_at) < timeout then
+    if not expected_player.logged_out and not self:_is_lease_expired(expected_player, now) then
         return
     end
     if expected_player.logged_out and (expected_player.next_save_retry_at or 0) > now then

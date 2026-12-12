@@ -33,8 +33,8 @@
 
 ## 二、动态开服时间（`game.server_meta`）与惰性配额/冷却
 
-- **动态开服时间（A 方案）**：
-  - 存于 MongoDB `server_meta` 单文档（`_id = "server"`），启动期 `main.lua` 调用 `server_meta.init()` 允许未设置（`open_time = nil`）正常起服；各业务服务在 `init()` 中 `server_meta.attach()` 共享本地缓存。
+- **动态开服时间与节点启动标识（`game.server_meta`）**：
+  - 存于 MongoDB `server_meta` 单文档（`_id = "server"`），启动期 `main.lua` 调用 `server_meta.init()` 允许未设置（`open_time = nil`）正常起服，并同时在 `datacenter` 写入节点级共享 `boot_id`；各业务服务在 `init()` 中 `server_meta.attach()` 共享本地缓存，通过 `server_meta.get_boot_id()` 获取统一的节点启动标识（供 `login`/`agent` 与网关同节点重启判定一致对齐）。
   - 通过签名 GM `POST /gm/set_open_time`（传 `open_time` 或 `open_time_str`）写入 MongoDB 并广播刷新全服缓存；`prod` 环境若服务器已正式开服，必须显式传 `force = true` 防误改。
   - 未设置或尚未到达开服逻辑日时，`server_meta.open_day()` 安全返回 `1`，是否正式开服以 `server_meta.is_opened()` 为准。
 - **惰性配额（`game.quota`）与冷却（`game.cooldown`）**：

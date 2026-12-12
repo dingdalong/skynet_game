@@ -1783,6 +1783,17 @@ describe("gate node", function()
         assert.are.equal(1, #h.state.deferred_forks)
         h.flush_forks()
         assert.are.equal(1, #h.state.ws_closes)
+
+        -- 4. authing 暂存队列一旦超限即锁存溢出标志，后续更小的帧也必须拒绝以维持严格 FIFO 前缀
+        local s4 = h.connect_client(404)
+        assert.is_true(s4:begin_auth(100))
+        assert.is_true(s4:enqueue_pending_deliver("1234", 10))
+        assert.is_false(s4:enqueue_pending_deliver("1234567", 10))
+        assert.is_true(s4.pending_deliver_overflowed)
+        assert.is_false(s4:enqueue_pending_deliver("x", 10))
+        local taken = s4:take_pending_deliver()
+        assert.are.same({ "1234" }, taken)
+        assert.is_false(s4.pending_deliver_overflowed)
     end)
 
     it("多 game 节点健康转交登录不误踢、仅同节点重启踢出，拓扑不一致完整隔离转发与跨节点新绑定", function()
@@ -1826,6 +1837,12 @@ describe("gate node", function()
                     -- 发起鉴权前尚未探活 game2，在途首次探活返回重启后的新 boot
                     boot_by_node.game2 = "boot-game2-new"
                     h.service:_probe_game_node("game2")
+                elseif auth_scenario == "bound_after_restart" then
+                    chosen_pid, chosen_node, chosen_svc = pid_on_game2, "game2", svc_on_game2
+                    -- 目标节点在 agent 绑定前已完成重启且探活已同步新 boot，returned_boot == current_boot 应正常放行
+                    boot_by_node.game2 = "boot-game2-fresh"
+                    h.service:_probe_game_node("game2")
+                    returned_boot = boot_by_node.game2
                 elseif auth_scenario == "route_to_mismatched" then
                     chosen_pid, chosen_node, chosen_svc = pid_on_game2, "game2", svc_on_game2
                     returned_boot = boot_by_node.game2
@@ -1903,6 +1920,16 @@ describe("gate node", function()
         h.service:_on_message(504, protocol.encode_request("LoginReq", { token = "t" }, 1), "binary")
         assert.are.equal("closed", s_cold.state)
         assert.are.equal(3, h.service.kicks_total.KICK_SERVER_RESTARTED)
+
+        -- 4.5. 目标节点在 agent 绑定前已重启且探活已切到新 boot，returned_boot == current_boot 时绝不误踢
+        auth_scenario = "bound_after_restart"
+        h.service.rr_cursor = 0
+        local s_fresh = h.connect_client(508)
+        h.service:_on_message(508, protocol.encode_request("LoginReq", { token = "t" }, 1), "binary")
+        assert.are.equal("online", s_fresh.state)
+        assert.are.equal("game2", s_fresh.game_node)
+        assert.are.equal(3, h.service.kicks_total.KICK_SERVER_RESTARTED)
+        h.service:_cleanup_session(508, s_fresh, false)
 
         -- 5. 拓扑不一致（且伴随重启）-> 立即踢出既有会话、阻断残留在线转发，并拦截经健康入口 A 转交至异常节点 B 的新绑定
         local s_on_b = h.connect_client(505)

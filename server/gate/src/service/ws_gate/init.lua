@@ -682,36 +682,42 @@ function Gate:_finish_auth(session, seq, game_node, rpc_code, res, auth_ctx)
         or nil
     local current_boot = target_liveness ~= nil and target_liveness.game_boot or nil
     local returned_boot = (type(res.game_boot) == "string" and res.game_boot ~= "") and res.game_boot or nil
+    -- 若结果携带目标 agent 实际绑定时的 game_boot，以它与当前探活 boot 比对为准；缺失时再回退到发起前快照。
     local target_restarted = current_boot ~= nil
         and (
-            (expected_boot ~= nil and expected_boot ~= current_boot)
-            or (returned_boot ~= nil and returned_boot ~= current_boot)
+            (returned_boot ~= nil and returned_boot ~= current_boot)
+            or (returned_boot == nil and expected_boot ~= nil and expected_boot ~= current_boot)
         )
 
-    local disconnected = self.closing
+    local session_stale = self.closing
         or session.closed
         or session.state ~= "authing"
         or session.session_id ~= auth_session_id
         or self.sessions_by_id[auth_session_id] ~= session
-        or target_restarted
         or (type(websocket.is_close) == "function" and websocket.is_close(session.fd))
         or (type(socket.disconnected) == "function" and socket.disconnected(session.fd))
 
-    if disconnected then
-        if target_restarted then
-            self:_kick_local(
-                session,
-                game_error.KICK_SERVER_RESTARTED,
-                false,
-                "game server restarted",
-                false,
-                false
-            )
-        else
+    if session_stale then
+        if session.session_id == auth_session_id then
             self:_cleanup_session(session.fd, session, false)
-            -- 客户端在途关闭连接时尽力通知 agent 解绑（可选优化；丢失也由 agent 租约自动回收）。
-            self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
         end
+        -- 客户端在途关闭连接或会话已轮换时尽力通知 agent 解绑（丢失也由 agent 租约自动回收）。
+        self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
+        return
+    end
+
+    if target_restarted then
+        self:_kick_local(
+            session,
+            game_error.KICK_SERVER_RESTARTED,
+            false,
+            "game server restarted",
+            false,
+            false
+        )
+        -- 尽力解绑（若目标节点已重启，旧会话已消失，新节点收到 disconnect 为安全空操作；
+        -- 若探活滞后而实际绑定在新实例，可避免新实例残留空会话直至租约过期）。
+        self:_send_disconnect(target_game_node, agent_service, player_id, auth_session_id)
         return
     end
 
