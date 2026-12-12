@@ -23,7 +23,6 @@ local server_meta = require("game.server_meta")
 local alert = require("game.alert")
 local push = require("game.push")
 local audit = require("game.audit")
-local alert = require("game.alert")
 local Gm = require("game.gm")
 local inbox = require("game.inbox")
 local payment = require("game.payment")
@@ -1138,14 +1137,19 @@ function Login:sync_reload_data(_, names)
     if type(data_dir) ~= "string" or data_dir == "" then
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "data.dir not configured" }
     end
-    local ok_reload, reloaded_or_err, extra_err = pcall(datatable.reload, data_dir, names)
+    local ok_reload, reloaded_or_err, extra_err, detail = pcall(datatable.reload, data_dir, names)
     if not ok_reload then
         return { ok = false, code = game_error.BAD_REQUEST, error = tostring(reloaded_or_err) }
     end
     if reloaded_or_err == nil or reloaded_or_err == false then
         return { ok = false, code = game_error.BAD_REQUEST, error = tostring(extra_err or "reload_data failed") }
     end
-    return { ok = true, reloaded = reloaded_or_err }
+    local res = { ok = true, reloaded = reloaded_or_err }
+    if type(detail) == "table" then
+        res.checked_dependents = detail.checked_dependents
+        res.cascaded = detail.cascaded
+    end
+    return res
 end
 
 ---@param args table
@@ -1199,11 +1203,18 @@ function Login:_gm_reload_data(args)
         end
     end
 
+    local result = {
+        reloaded = local_res.reloaded,
+    }
+    if local_res.checked_dependents ~= nil then
+        result.checked_dependents = local_res.checked_dependents
+    end
+    if local_res.cascaded ~= nil then
+        result.cascaded = local_res.cascaded
+    end
     return {
         ok = true,
-        result = {
-            reloaded = local_res.reloaded,
-        },
+        result = result,
     }
 end
 

@@ -166,7 +166,17 @@ describe("game_sdk", function()
             })
         end, "http_client.egress_proxy_url")
 
-        -- 配置校验与 .http_client 启动校验一致：拒绝 localhost 等需 DNS 解析的域名，且 prod 禁止 allow_unsafe_direct
+        -- 配置校验与 .http_client 启动校验一致：拒绝 localhost 等需 DNS 解析的域名与带前导 0 的八进制 IP，且 prod 禁止 allow_unsafe_direct
+        assert.is_false(game_config.is_private_or_loopback_ip("010.0.0.1"))
+        assert.is_false(game_config.is_private_or_loopback_ip("127.0.0.01"))
+        assert.is_true(game_config.is_private_or_loopback_ip("10.0.0.1"))
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                http_client = { egress_proxy_url = "http://010.0.0.1:18080/proxy" },
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "http_client.egress_proxy_url")
         assert.error_matches(function()
             game_config.build(defaults, {
                 http_client = { egress_proxy_url = "http://localhost:18080/proxy" },

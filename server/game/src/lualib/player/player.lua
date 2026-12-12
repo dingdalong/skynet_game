@@ -274,8 +274,9 @@ function Player:mark_dirty(module_name)
     self.module_dirty_rev[module_name] = (self.module_dirty_rev[module_name] or 0) + 1
 end
 
+---判断是否存在尚未写入 MongoDB 的脏字段或未结清的收件箱条目（不包含“已落盘仅待重发”的 `outbox`）。
 ---@return boolean
-function Player:has_dirty()
+function Player:_has_unsaved_db_fields()
     if self.meta_dirty_rev > self.meta_saved_rev then
         return true
     end
@@ -285,7 +286,12 @@ function Player:has_dirty()
             return true
         end
     end
-    return self.outbox_dirty_rev > self.outbox_saved_rev or #self.claimed_inbox_ids > 0 or #self.outbox > 0
+    return self.outbox_dirty_rev > self.outbox_saved_rev or #self.claimed_inbox_ids > 0
+end
+
+---@return boolean
+function Player:has_dirty()
+    return self:_has_unsaved_db_fields() or #self.outbox > 0
 end
 
 ---@return string[]
@@ -423,7 +429,7 @@ function Player:create_initial_doc()
         last_week_index = self.last_week_index,
         flags = table.deep_copy(self.flags),
         applied_migrations = table.deep_copy(self.applied_migrations),
-        outbox = {},
+        outbox = table.deep_copy(self.outbox),
         modules = modules_doc,
     }
 
@@ -479,12 +485,25 @@ function Player:load(doc)
                 end
             else
                 skipped_invalid = true
+                local raw_entry = doc.outbox[i]
                 local msg = string.format(
                     "跳过非法历史 outbox 条目 player_id=%s index=%d err=%s",
                     self.player_id,
                     i,
                     tostring(mail_err)
                 )
+                -- 丢弃前必须将原始条目完整写入审计日志（含 biz_key、标题、正文与附件），便于运维核查与人工补发。
+                audit.emit("outbox_mail_invalid", {
+                    player_id = self.player_id,
+                    index = i,
+                    error = tostring(mail_err),
+                    biz_key = type(raw_entry) == "table" and raw_entry.biz_key or nil,
+                    title = type(raw_entry) == "table" and raw_entry.title or nil,
+                    content = type(raw_entry) == "table" and raw_entry.content or nil,
+                    attachments = type(raw_entry) == "table" and raw_entry.attachments or nil,
+                    source = type(raw_entry) == "table" and raw_entry.source or nil,
+                    raw = raw_entry,
+                })
                 log.failure("player", "outbox_load", msg)
                 alert.emit("player", "outbox_load_invalid", msg, { player_id = self.player_id })
             end
@@ -765,21 +784,36 @@ function Player:commit_save_snapshot(snapshot)
     return true
 end
 
----同步等待在途存盘完成后将当前全部脏数据落库（用于宽限期卸载与关服停机）。
+---同步等待在途存盘完成后将当前全部脏数据落库（用于宽限期卸载与关服停机）；
+---若本轮发件箱投递成功并清空了 `outbox`，会自动再落一次库将 `players.outbox` 清空，避免日后邮件过期重登复活。
 ---@return boolean ok
 ---@return any? err
 function Player:flush_save()
-    while self.saving do
-        local co = coroutine.running()
-        self.save_waiters[#self.save_waiters + 1] = co
-        skynet.wait(co)
+    local max_passes = 4
+    for pass = 1, max_passes do
+        while self.saving do
+            local co = coroutine.running()
+            self.save_waiters[#self.save_waiters + 1] = co
+            skynet.wait(co)
+        end
+        if pass == 1 then
+            if not self:has_dirty() then
+                return true
+            end
+        elseif not self:_has_unsaved_db_fields() then
+            return true
+        end
+        local snapshot = self:_build_save_snapshot()
+        self.saving = true
+        local ok, err = self:commit_save_snapshot(snapshot)
+        if not ok then
+            return false, err
+        end
     end
-    if not self:has_dirty() then
+    if not self:_has_unsaved_db_fields() then
         return true
     end
-    local snapshot = self:_build_save_snapshot()
-    self.saving = true
-    return self:commit_save_snapshot(snapshot)
+    return false, "flush_save_exceeded_max_passes"
 end
 
 ---开发环境自检：在卸载前比对当前模块快照与最近一次落库快照，定位漏调 `mark_dirty()` 的模块。

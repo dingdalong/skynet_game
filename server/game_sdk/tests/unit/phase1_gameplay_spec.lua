@@ -402,6 +402,67 @@ return {
         assert.is_nil(ok_del)
         assert.matches("1003", err_del)
         assert.is_not_nil(datatable.get("item")[1003])
+
+        -- 局部重载隔离测试：磁盘上 drop.lua 有未完工改动（min_count = 999），只重载 item 时绝不误把磁盘上的 drop 改动上线；
+        -- 且因线上 drop 处理结果未变化，cascaded 为空、checked_dependents 列出 drop。
+        write_text(dir .. "/drop.lua", [[
+return {
+    [1] = {
+        id = 1,
+        mode = "independent",
+        entries = {
+            { item_id = 1003, min_count = 999, max_count = 999, prob = 10000 },
+        },
+    },
+}
+]])
+        write_text(dir .. "/item.lua", [[
+return {
+    [1001] = { id = 1001, name = "Gold" },
+    [1002] = { id = 1002, name = "Gem" },
+    [1003] = { id = 1003, name = "GreatSword" },
+}
+]])
+        local rel_only_item, rel_item_err, rel_detail =
+            datatable.reload(dir, { "item" }, { validators = validators })
+        assert.is_nil(rel_item_err)
+        assert.are.same({ "item" }, rel_only_item)
+        assert.are.same({ "drop" }, rel_detail.checked_dependents)
+        assert.are.same({}, rel_detail.cascaded)
+        assert.are.equal("GreatSword", datatable.get("item")[1003].name)
+        assert.are.equal(2, datatable.get("drop")[1].entries[1].min_count) -- 磁盘上的 999 未被带上线
+
+        -- 下游二次派生表输出真正变化时，自动级联发布并在 detail.cascaded 中单独列明
+        write_text(dir .. "/summary.lua", [[
+return {
+    featured_item_id = 1003,
+}
+]])
+        validators.summary = function(data, get_table)
+            local items = get_table("item")
+            local it = assert(items[data.featured_item_id], "missing featured item")
+            return { featured_item_id = it.id, featured_name = it.name }
+        end
+        local rel_sum, rel_sum_err = datatable.reload(dir, { "summary" }, { validators = validators })
+        assert.is_nil(rel_sum_err)
+        assert.are.same({ "summary" }, rel_sum)
+        assert.are.equal("GreatSword", datatable.get("summary").featured_name)
+
+        write_text(dir .. "/item.lua", [[
+return {
+    [1001] = { id = 1001, name = "Gold" },
+    [1002] = { id = 1002, name = "Gem" },
+    [1003] = { id = 1003, name = "LegendSword" },
+}
+]])
+        local rel_cas, rel_cas_err, cas_detail =
+            datatable.reload(dir, { "item" }, { validators = validators })
+        assert.is_nil(rel_cas_err)
+        assert.are.same({ "item", "summary" }, rel_cas)
+        assert.are.same({ "drop", "summary" }, cas_detail.checked_dependents)
+        assert.are.same({ "summary" }, cas_detail.cascaded)
+        assert.are.equal("LegendSword", datatable.get("summary").featured_name)
+        assert.are.equal(2, datatable.get("drop")[1].entries[1].min_count)
     end)
 
     it("game.condition：原生挂接 Player.events、add/load 强制 evaluate 达成已有状态并支持热修方法名回调", function()

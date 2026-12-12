@@ -802,6 +802,13 @@ describe("login service", function()
                 if reload_mode == "nil_err" then
                     return nil, "invalid demo.lua"
                 end
+                if reload_mode == "cascaded" then
+                    return { "item", "summary" }, nil, {
+                        requested = { "item" },
+                        checked_dependents = { "drop", "summary" },
+                        cascaded = { "summary" },
+                    }
+                end
                 return names or { "demo" }
             end,
             player_gm_hook = function(_target, pid, cmd, args)
@@ -906,6 +913,15 @@ describe("login service", function()
         local r_rel_ok = env.service:gm_execute({}, "reload_data", { names = { "demo" } })
         assert.is_true(r_rel_ok.ok)
         assert.are.same({ reloaded = { "demo" } }, r_rel_ok.result)
+
+        reload_mode = "cascaded"
+        local r_rel_cas = env.service:gm_execute({}, "reload_data", { names = { "item" } })
+        assert.is_true(r_rel_cas.ok)
+        assert.are.same({
+            reloaded = { "item", "summary" },
+            checked_dependents = { "drop", "summary" },
+            cascaded = { "summary" },
+        }, r_rel_cas.result)
 
         reload_mode = "throw"
         local r_rel_throw = env.service:gm_execute({}, "reload_data", {})

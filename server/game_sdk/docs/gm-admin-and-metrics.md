@@ -80,7 +80,7 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | 4 | `broadcast` | `{ title?, content }` | 通过 `game.push.broadcast` 向全服推送 `SystemNoticePush`，返回 `{ broadcast = true }` |
 | 5 | `ban` | `{ account? \| player_id?, ban_until, message? }` | 更新 `accounts.ban_until`（`0` 表示解封）；若封禁生效且在线立即 `KICK_BANNED(4005)` 致命踢出并写 `ban` 审计 |
 | 6 | `maintenance` | `{ enabled, maintain_at?, whitelist?, notify?, title?, content? }` | 切换维护模式与白名单（数组或集合）；`notify=true` 且提供 `content` 时顺带广播 `SystemNoticePush` |
-| 7 | `reload_data` | `{ names? }` | 调用 `game.datatable.reload` 原子重载全部或指定配表并同步集群对端 `game` 节点（单节点全有或全无校验，失败零发布）；多节点部分失败时返回失败节点名单，运维修复对端后重试 `reload_data` 直至全部节点成功，返回 `{ reloaded }` |
+| 7 | `reload_data` | `{ names? }` | 调用 `game.datatable.reload` 原子重载全部或指定配表并同步集群对端 `game` 节点（局部重载时用下游表**当前线上版本**复检依赖，绝不误把磁盘未上线改动带上线，仅在下游二次处理结果变化时级联发布）；返回 `{ reloaded, checked_dependents?, cascaded? }` |
 | 8 | `log_level` | `{ level }` | 调 `.main:set_log_level` 广播切换本节点全部服务日志级别（`debug`/`info`/`warn`/`error`） |
 | 9 | `clock_offset` | `{ offset_sec? \| add_sec? \| target_time? \| reset?, trigger_rollover? }` | 调整逻辑时钟偏移并通过 `datacenter + multicast` 与 `agent` 扇出同步全服（支持按秒偏移、增量、目标时间串或归零，默认触发在线玩家 `check_rollover`）；**`prod` 环境强制返回 `FORBIDDEN (403)`** |
 | 10 | `set_open_time` | `{ open_time? \| open_time_str?, force? }` | 动态写入 MongoDB `server_meta` 开服时间并广播刷新全服缓存（`prod` 已开服后必须传 `force = true` 否则返回 `FORBIDDEN (403)`），返回 `{ open_time, is_opened, open_day }` |
@@ -120,7 +120,7 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 - `inbox_failed`：收件箱毒消息无模块处理或抛错被隔离（`player_id`、`op_id`、`kind`、`error`）
 - `inbox_done`：玩家档落盘成功后收件箱条目批量翻为终态 `done`（`player_id`、`op_ids`、`count`）
 - `economy_change`：三段式经济事务扣费/发奖/溢出记录（`player_id`、`reason`、`biz_id`、`costs`、`grants`、`overflow`、`overflow_mail_biz_key`）
-- `mail_sent` / `mail_claimed` / `outbox_mail_dispatched`：个人邮件发送、原子领取与玩家发件箱（`players.outbox`）落盘后投递全链路留痕
+- `mail_sent` / `mail_claimed` / `outbox_mail_dispatched` / `outbox_mail_invalid`：个人邮件发送、原子领取、玩家发件箱（`players.outbox`）投递与历史非法条目丢弃前留底全链路留痕
 - `payment_paid` / `payment_claimed` / `payment_done` / `payment_reissued`：支付订单入账、原子认领、发货完成与 GM 补发全链路留痕
 - `player_rename`：玩家唯一改名成功留痕（`player_id`、`old_name`、`new_name`）
 

@@ -104,6 +104,15 @@ function GameConfig.is_private_or_loopback_ip(host)
     if not a then
         return false
     end
+    -- 严禁前导 0（如 010.0.0.1），避免字符串校验按十进制放行而底层套接字按八进制解析为公网地址。
+    if
+        (#a > 1 and a:sub(1, 1) == "0")
+        or (#b > 1 and b:sub(1, 1) == "0")
+        or (#c > 1 and c:sub(1, 1) == "0")
+        or (#d > 1 and d:sub(1, 1) == "0")
+    then
+        return false
+    end
     local n1, n2, n3, n4 = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
     if not (n1 and n2 and n3 and n4) or n1 > 255 or n2 > 255 or n3 > 255 or n4 > 255 then
         return false

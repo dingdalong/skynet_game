@@ -2384,5 +2384,87 @@ describe("agent service", function()
             end
         end
         assert.is_true(found_dispatch_audit)
+
+        -- 故障 4：卸载/关服单次 flush_save 必须循环把已发出邮件从 MongoDB players.outbox 清空（防 30 天过期复活）
+        p2:queue_outbox_mail({
+            biz_key = "unload:100301:1",
+            title = "关服前发信",
+            content = "test",
+            attachments = { { id = 2, count = 1 } },
+            source = "system",
+        })
+        assert.is_true(p2:flush_save())
+        assert.are.equal(0, #p2.outbox)
+        assert.are.equal(0, #env.db_players["100301"].outbox)
+        assert.are.equal("unload:100301:1", env.mail_sends[#env.mail_sends].spec.biz_key)
+
+        -- 故障 5：创角 on_create 中发出的欢迎邮件必须随初始玩家档一起落库 players.outbox 并在登录后自动补发
+        local DemoMod = require("player.modules.demo")
+        local orig_on_create = DemoMod.on_create
+        DemoMod.on_create = function(self_mod)
+            orig_on_create(self_mod)
+            self_mod:send_outbox_mail({
+                biz_key = "welcome:" .. self_mod.player.player_id,
+                title = "创角欢迎礼",
+                content = "欢迎来到游戏",
+                attachments = { { id = 1, count = 100 } },
+                source = "welcome",
+            })
+        end
+        local ok_create_login = env.service:login({}, {
+            player_id = "100302",
+            account = "new_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-3",
+            session_id = 3,
+            seq = 1,
+        }).ok
+        DemoMod.on_create = orig_on_create
+        assert.is_true(ok_create_login)
+        assert.are.equal(1, #env.db_players["100302"].outbox)
+        assert.are.equal("welcome:100302", env.db_players["100302"].outbox[1].biz_key)
+        env.flush_forks()
+        assert.are.equal("welcome:100302", env.mail_sends[#env.mail_sends].spec.biz_key)
+
+        -- 故障 6：加载历史存档遇到非法 outbox 条目时，丢弃前必须写完整 outbox_mail_invalid 审计留底（含 biz_key 与附件）
+        env.db_players["100303"] = {
+            player_id = "100303",
+            account = "legacy_user",
+            created_at = 1700000000,
+            last_login_at = 1700000000,
+            last_day_index = 19675,
+            last_week_index = 2810,
+            flags = {},
+            applied_migrations = {},
+            outbox = {
+                {
+                    biz_key = "legacy:bad:1",
+                    title = "", -- 非法空标题
+                    content = "old content",
+                    attachments = { { id = 2, count = 9 } },
+                    source = "overflow",
+                },
+            },
+            modules = {},
+        }
+        assert.is_true(env.service:login({}, {
+            player_id = "100303",
+            account = "legacy_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-4",
+            session_id = 4,
+            seq = 1,
+        }).ok)
+        local found_invalid_audit = nil
+        for _, a in ipairs(env.audits) do
+            if a.event == "outbox_mail_invalid" and a.fields.biz_key == "legacy:bad:1" then
+                found_invalid_audit = a.fields
+            end
+        end
+        assert.is_not_nil(found_invalid_audit)
+        assert.are.same({ { id = 2, count = 9 } }, found_invalid_audit.attachments)
+        assert.are.equal("old content", found_invalid_audit.content)
     end)
 end)

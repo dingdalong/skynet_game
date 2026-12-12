@@ -35,7 +35,7 @@
 2. **三态防重状态机（`paid → claimed → done`）**：
    - `record_paid` 通过 `$setOnInsert` 以渠道 `order_id` 为主键幂等落账 `status = "paid"`（金额强整数 `amount_cents`，严禁浮点）；
    - `claim_for_delivery` 通过原子 `find_and_modify` 将 `paid → claimed`，全集群至多仅一次能抢占发货权；重复回调直接返回 `duplicate = true`；
-   - 发货（推荐调 `.mail:send` 带 `biz_key = "order:" .. order_id`）成功后 `mark_done` 翻为终态 `done`（若 `mark_done` 失败或未命中，必须记错误并向 `.alert` 告警，绝不静默报成功）；
+   - 发货**必须**与 GM 补发共用同一持久化幂等凭据（默认调 `.mail:send` 并固定 `biz_key = "order:" .. order_id`；因为超过 `stale_sec` 后，防止慢首发与 GM 补发重发全靠两路共享同一 `biz_key` 去重），成功后 `mark_done` 翻为终态 `done`（若 `mark_done` 失败或未命中，必须记错误并向 `.alert` 告警，绝不静默报成功）；
    - 若发货中途抛错或进程被杀，订单留在 `claimed` 绝不回退 `paid`、绝不重发，并立即上报 `.alert`。
 3. **滞留对账与 GM 补发**：
    - 运维可定期调用签名接口 `POST /gm/orders_stuck`（走 `orders` 集合 `(status, claimed_at)` 索引）发现超时滞留 `claimed`（或崩溃卡在 `reissuing`）订单；

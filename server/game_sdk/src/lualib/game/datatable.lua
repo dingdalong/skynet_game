@@ -1,6 +1,7 @@
 local DATACENTER_GROUP = "game"
 local DATACENTER_KEY = "datatable_channel"
 local DATACENTER_DEPS_KEY = "datatable_deps"
+local RAW_TABLE_PREFIX = "__raw:"
 local MAX_PACK_DEPTH = 31
 local MAX_GET_RETRIES = 8
 
@@ -61,6 +62,69 @@ local function clear_table(tbl)
     for key in pairs(tbl) do
         tbl[key] = nil
     end
+end
+
+---@param val any
+---@param ancestors table<table, boolean>?
+---@param depth integer?
+---@return any copied
+---@return boolean ok
+local function safe_copy_value(val, ancestors, depth)
+    if type(val) ~= "table" then
+        return val, true
+    end
+    local d = depth or 1
+    if d > MAX_PACK_DEPTH then
+        return nil, false
+    end
+    local anc = ancestors or {}
+    if anc[val] then
+        return nil, false
+    end
+    anc[val] = true
+    local out = {}
+    for k, v in pairs(val) do
+        if type(k) == "number" and k ~= k then
+            anc[val] = nil
+            return nil, false
+        end
+        local ck, ok_k = safe_copy_value(k, anc, d + 1)
+        if not ok_k then
+            anc[val] = nil
+            return nil, false
+        end
+        local cv, ok_v = safe_copy_value(v, anc, d + 1)
+        if not ok_v then
+            anc[val] = nil
+            return nil, false
+        end
+        out[ck] = cv
+    end
+    anc[val] = nil
+    return out, true
+end
+
+---@param a any
+---@param b any
+---@return boolean
+local function deep_equal(a, b)
+    if a == b then
+        return true
+    end
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    for k, va in pairs(a) do
+        if not deep_equal(va, b[k]) then
+            return false
+        end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
 end
 
 ---@param key "sharetable"|"multicast"|"datacenter"|"lfs"
@@ -268,20 +332,35 @@ local function load_raw_table(clean_dir, name)
 end
 
 ---两段式加载与校验（起服 `load_dir` 与局部热更 `reload` 共用同一套逻辑，零热更特判）：
----Pass 1 先把本批目标原始表全部读入 `raw_staged`；
+---Pass 1 将显式待加载表从磁盘读入 `raw_staged`，将仅因依赖被带入复检的下游表直接使用 `online_raw_overrides`（当前线上版本，绝不误读磁盘未上线改动）；
 ---Pass 2 统一执行 `datacheck(data, get_table)`（其中 `get_table(other)` 优先取本批已校验/暂存表，否则读已上线 `DataTable.get(other)`），
 ---并自动记录每张表的跨表依赖边，供后续局部热更自动联动复检下游依赖表。
 ---@param clean_dir string
 ---@param target_names string[]
 ---@param opts game.DataTableOptions?
+---@param online_raw_overrides table<string, table>?
 ---@return table<string, table> validated_staged
 ---@return table<string, table<string, boolean>> recorded_deps
-local function stage_and_validate(clean_dir, target_names, opts)
+---@return table<string, table> raw_snapshots
+local function stage_and_validate(clean_dir, target_names, opts, online_raw_overrides)
     ---@type table<string, table>
     local raw_staged = {}
+    ---@type table<string, table>
+    local raw_snapshots = {}
     for index = 1, #target_names do
         local name = target_names[index]
-        raw_staged[name] = load_raw_table(clean_dir, name)
+        local raw
+        if online_raw_overrides and online_raw_overrides[name] ~= nil then
+            local copied = safe_copy_value(online_raw_overrides[name])
+            raw = assert(copied, "复制线上原始配表快照失败: " .. name)
+        else
+            raw = load_raw_table(clean_dir, name)
+        end
+        raw_staged[name] = raw
+        local snap, ok_snap = safe_copy_value(raw)
+        if ok_snap then
+            raw_snapshots[name] = snap
+        end
     end
 
     ---@type table<string, table>
@@ -358,7 +437,7 @@ local function stage_and_validate(clean_dir, target_names, opts)
         validate_one(target_names[index])
     end
 
-    return validated_staged, recorded_deps
+    return validated_staged, recorded_deps, raw_snapshots
 end
 
 ---从本 VM 与 datacenter 汇总最新跨表依赖图（解决 main 起服加载、.login 执行局部热更跨 VM 场景）。
@@ -400,13 +479,11 @@ local function publish_deps_graph(datacenter)
     end
 end
 
----给定本次待局部重载的表名集合，按反向依赖图（BFS）补齐所有间接/直接依赖它们的下游配表名。
----@param clean_dir string
----@param target_names string[]
+---给定本次显式待重载的表名集合，按反向依赖图（BFS）找出所有直接或间接依赖它们的下游配表名（不含显式目标本身）。
+---@param requested_names string[]
 ---@param deps_graph table<string, table<string, boolean>>
----@param lfs_mod table
 ---@return string[]
-local function expand_with_dependents(clean_dir, target_names, deps_graph, lfs_mod)
+local function collect_dependent_names(requested_names, deps_graph)
     ---@type table<string, string[]>
     local reverse_deps = {}
     for dependent, upstream_set in pairs(deps_graph) do
@@ -420,16 +497,17 @@ local function expand_with_dependents(clean_dir, target_names, deps_graph, lfs_m
         end
     end
 
-    local expanded = {}
+    local requested_set = {}
     local seen = {}
     local queue = {}
-    for i = 1, #target_names do
-        local name = target_names[i]
+    for i = 1, #requested_names do
+        local name = requested_names[i]
+        requested_set[name] = true
         seen[name] = true
-        expanded[#expanded + 1] = name
         queue[#queue + 1] = name
     end
 
+    local dependents_out = {}
     local head = 1
     while head <= #queue do
         local cur = queue[head]
@@ -439,19 +517,31 @@ local function expand_with_dependents(clean_dir, target_names, deps_graph, lfs_m
             for i = 1, #dependents do
                 local dep = dependents[i]
                 if not seen[dep] then
-                    local dep_path = clean_dir .. "/" .. dep .. ".lua"
-                    if lfs_mod.attributes(dep_path, "mode") == "file" then
-                        seen[dep] = true
-                        expanded[#expanded + 1] = dep
-                        queue[#queue + 1] = dep
+                    seen[dep] = true
+                    if not requested_set[dep] then
+                        dependents_out[#dependents_out + 1] = dep
                     end
+                    queue[#queue + 1] = dep
                 end
             end
         end
     end
 
-    table.sort(expanded)
-    return expanded
+    table.sort(dependents_out)
+    return dependents_out
+end
+
+---为存在跨表依赖的配表保存当前线上原始快照至 sharetable，供后续局部重载上游表时用线上版本复检（绝不误读磁盘未上线改动）。
+---@param sharetable table
+---@param name string
+---@param deps_set table<string, boolean>?
+---@param raw_snapshot table?
+local function store_raw_snapshot_if_needed(sharetable, name, deps_set, raw_snapshot)
+    if type(deps_set) == "table" and next(deps_set) ~= nil and type(raw_snapshot) == "table" then
+        if pcall(validate_pack_value, raw_snapshot, RAW_TABLE_PREFIX .. name, {}, 1) then
+            sharetable.loadtable(RAW_TABLE_PREFIX .. name, raw_snapshot)
+        end
+    end
 end
 
 ---配置默认依赖注入（主要供单元测试使用）。
@@ -473,11 +563,12 @@ function DataTable.load_dir(dir, opts)
     local datacenter = get_dep("datacenter", "skynet.datacenter", opts)
 
     local clean_dir, names = scan_lua_files(dir, lfs_mod)
-    local staged, recorded_deps = stage_and_validate(clean_dir, names, opts)
+    local staged, recorded_deps, raw_snapshots = stage_and_validate(clean_dir, names, opts)
 
     for index = 1, #names do
         local name = names[index]
         sharetable.loadtable(name, staged[name])
+        store_raw_snapshot_if_needed(sharetable, name, recorded_deps[name], raw_snapshots[name])
         state.table_names[name] = true
         invalidate_table(name)
     end
@@ -511,9 +602,12 @@ local function reload_impl(dir, names, opts)
     local datacenter = get_dep("datacenter", "skynet.datacenter", opts)
 
     local clean_dir
-    local target_names
+    local requested_names
+    local dependent_names = {}
+    ---@type table<string, table>?
+    local online_raw_overrides = nil
     if names == nil then
-        clean_dir, target_names = scan_lua_files(dir, lfs_mod)
+        clean_dir, requested_names = scan_lua_files(dir, lfs_mod)
     else
         if type(dir) ~= "string" or dir == "" then
             fail("配表目录不能为空")
@@ -539,7 +633,7 @@ local function reload_impl(dir, names, opts)
             fail("reload names 必须是连续数组")
         end
         local seen = {}
-        target_names = {}
+        requested_names = {}
         for index = 1, #names do
             local name = names[index]
             if type(name) ~= "string" or name:match("^[%a_][%w_]*$") == nil then
@@ -547,23 +641,65 @@ local function reload_impl(dir, names, opts)
             end
             if not seen[name] then
                 seen[name] = true
-                target_names[#target_names + 1] = name
+                requested_names[#requested_names + 1] = name
             end
         end
-        table.sort(target_names)
-        -- 局部重载时沿反向依赖图自动补齐引用了目标表的下游依赖表，确保跨表引用与二次处理表一致校验。
+        table.sort(requested_names)
+        -- 局部重载时仅用下游表“当前线上版本”重新校验（绝不误把磁盘上未完工的下游改动带上线）。
         local deps_graph = load_deps_graph(datacenter)
-        target_names = expand_with_dependents(clean_dir, target_names, deps_graph, lfs_mod)
+        local raw_deps = collect_dependent_names(requested_names, deps_graph)
+        if #raw_deps > 0 then
+            online_raw_overrides = {}
+            for i = 1, #raw_deps do
+                local dep = raw_deps[i]
+                local online_raw = sharetable.query(RAW_TABLE_PREFIX .. dep)
+                if type(online_raw) ~= "table" then
+                    online_raw = sharetable.query(dep)
+                end
+                if type(online_raw) == "table" then
+                    dependent_names[#dependent_names + 1] = dep
+                    online_raw_overrides[dep] = online_raw
+                end
+            end
+        end
     end
 
-    local staged, recorded_deps = stage_and_validate(clean_dir, target_names, opts)
+    local check_names = {}
+    for i = 1, #requested_names do
+        check_names[#check_names + 1] = requested_names[i]
+    end
+    for i = 1, #dependent_names do
+        check_names[#check_names + 1] = dependent_names[i]
+    end
+    table.sort(check_names)
 
-    for index = 1, #target_names do
-        local name = target_names[index]
+    local staged, recorded_deps, raw_snapshots =
+        stage_and_validate(clean_dir, check_names, opts, online_raw_overrides)
+
+    local published_names = {}
+    local cascaded_names = {}
+    for index = 1, #requested_names do
+        local name = requested_names[index]
         sharetable.loadtable(name, staged[name])
+        store_raw_snapshot_if_needed(sharetable, name, recorded_deps[name], raw_snapshots[name])
         state.table_names[name] = true
         invalidate_table(name)
+        published_names[#published_names + 1] = name
     end
+    for index = 1, #dependent_names do
+        local dep = dependent_names[index]
+        local current_online = sharetable.query(dep)
+        -- 只有下游表经新上游表二次处理后的结果真正发生变化时，才重新发布并记入 cascaded。
+        if not deep_equal(staged[dep], current_online) then
+            sharetable.loadtable(dep, staged[dep])
+            state.table_names[dep] = true
+            invalidate_table(dep)
+            published_names[#published_names + 1] = dep
+            cascaded_names[#cascaded_names + 1] = dep
+        end
+    end
+    table.sort(published_names)
+    table.sort(cascaded_names)
 
     if names == nil then
         clear_table(state.deps_by_table)
@@ -588,30 +724,36 @@ local function reload_impl(dir, names, opts)
         end
     end
     if state.pub_channel ~= nil then
-        state.pub_channel:publish({ names = target_names })
+        state.pub_channel:publish({ names = published_names })
     end
 
-    return target_names
+    return published_names, {
+        requested = requested_names,
+        checked_dependents = dependent_names,
+        cascaded = cascaded_names,
+    }
 end
 
 ---原子重载全部或指定配表：先全量加载校验，全部通过后再写入 `sharetable` 并组播通知各服务失效本地缓存；
+---局部重载时自动用线上版本复检所有下游依赖表（不读磁盘未上线改动），仅在二次处理结果变化时级联发布并在第 3 返回值 `detail` 中标明；
 ---任一配表加载或校验失败时零发布并返回 `nil, err`，不破坏在线数据。
 ---@param dir string
 ---@param names string[]?
 ---@param opts game.DataTableOptions?
 ---@return string[]? reloaded_names
 ---@return string? err
+---@return { requested: string[], checked_dependents: string[], cascaded: string[] }? detail
 function DataTable.reload(dir, names, opts)
     local queue, queue_err = get_reload_queue(opts)
     if queue_err ~= nil then
         return nil, queue_err
     end
     local run = function()
-        local ok, result = pcall(reload_impl, dir, names, opts)
+        local ok, result, detail = pcall(reload_impl, dir, names, opts)
         if not ok then
-            return nil, tostring(result)
+            return nil, tostring(result), nil
         end
-        return result, nil
+        return result, nil, detail
     end
     if queue ~= nil then
         return queue(run)
