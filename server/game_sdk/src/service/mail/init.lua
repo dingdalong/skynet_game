@@ -3,7 +3,6 @@ local log = require("log")
 local Metrics = require("helper.metrics")
 local mail = require("game.mail")
 local uuid = require("game.uuid")
-local clock = require("game.clock")
 
 ---@class game_sdk.MailServiceDeps
 ---@field rpc table?
@@ -35,7 +34,6 @@ end
 ---@param params { deps: game_sdk.MailServiceDeps? }?
 function MailService:init(params)
     self._deps = type(params) == "table" and type(params.deps) == "table" and params.deps or {}
-    clock.attach()
     if self._deps.uuid_gen == nil then
         local init_opts = {}
         if self._deps.db_addr ~= nil then
@@ -81,13 +79,10 @@ end
 ---@param spec game.MailSpec
 ---@param opts game.MailOptions?
 ---@return table doc
----@return boolean created
 function MailService:send(_, player_id, spec, opts)
-    local doc, created = mail.send(player_id, spec, self:_build_opts(opts))
-    if created then
-        self.sent_total = self.sent_total + 1
-    end
-    return doc, created
+    local doc = mail.send(player_id, spec, self:_build_opts(opts))
+    self.sent_total = self.sent_total + 1
+    return doc
 end
 
 ---@param _ base.CommandContext
@@ -123,7 +118,6 @@ end
 
 ---@return boolean
 function MailService:close()
-    clock.detach()
     return true
 end
 

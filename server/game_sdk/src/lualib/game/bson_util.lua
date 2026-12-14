@@ -1,7 +1,106 @@
+local base_error = require("base_error")
+
 local MAX_BSON_DEPTH = 64
+local MAX_BSON_DATE_TS = 0xFFFFFFFF
 
 ---@class game.BsonUtil
 local BsonUtil = {}
+
+BsonUtil.MAX_BSON_DATE_TS = MAX_BSON_DATE_TS
+
+---校验字符串非空（或允许空串）、无 NUL 字节且为合法 UTF-8。
+---@param value any
+---@param label string
+---@param allow_empty boolean?
+---@return boolean ok
+---@return string? err
+function BsonUtil.check_safe_string(value, label, allow_empty)
+    if type(value) ~= "string" then
+        return false, label .. " 必须是字符串"
+    end
+    if not allow_empty and value == "" then
+        return false, label .. " 不能为空"
+    end
+    if value:find("%z") or utf8.len(value) == nil then
+        return false, label .. " 不能包含 NUL 或非法 UTF-8"
+    end
+    return true, nil
+end
+
+---断言字符串安全合法（非空、无 NUL、合法 UTF-8）。
+---@param value any
+---@param label string
+---@param allow_empty boolean?
+function BsonUtil.assert_safe_string(value, label, allow_empty)
+    local ok, err = BsonUtil.check_safe_string(value, label, allow_empty)
+    assert(ok, err)
+end
+
+---解析 BSON 模块（优先使用 `opts.bson`，未注入时尝试加载 `bson`）。
+---@param opts table?
+---@return table?
+function BsonUtil.resolve_bson(opts)
+    if type(opts) == "table" and opts.bson ~= nil then
+        return opts.bson
+    end
+    local ok, mod = pcall(require, "bson")
+    if ok and type(mod) == "table" and type(mod.date) == "function" then
+        return mod
+    end
+    return nil
+end
+
+---按物理秒与 TTL 计算并构造 BSON Date（断言在 32 位 `bson.date` 合法范围内）。
+---@param now integer
+---@param ttl_sec integer
+---@param bson_mod table
+---@param label string?
+---@return any bson_date
+---@return integer expire_ts
+function BsonUtil.make_expire_date(now, ttl_sec, bson_mod, label)
+    local tag = label or "expire_ts"
+    assert(type(now) == "number" and math.type(now) == "integer", "now 必须是整数时间戳")
+    assert(type(ttl_sec) == "number" and math.type(ttl_sec) == "integer" and ttl_sec >= 1, tag .. " ttl_sec 必须是正整数")
+    local expire_ts = now + ttl_sec
+    assert(
+        expire_ts >= now and expire_ts >= 0 and expire_ts <= MAX_BSON_DATE_TS,
+        tag .. " 超出 bson.date 32 位范围 [0, 0xFFFFFFFF]: " .. tostring(expire_ts)
+    )
+    return bson_mod.date(expire_ts), expire_ts
+end
+
+---基于 `$setOnInsert` + `upsert = true` 执行幂等单次写入，遇并发 E11000（`call_fail`）自动按同一 `query` 回读既有文档。
+---@param rpc table
+---@param db_addr any
+---@param collection string
+---@param query table
+---@param doc_to_insert table
+---@param opts { fields: table? }?
+---@return integer code
+---@return table? doc
+---@return boolean created
+---@return table? last_err
+function BsonUtil.upsert_once(rpc, db_addr, collection, query, doc_to_insert, opts)
+    local fields = opts and opts.fields or nil
+    local req = {
+        query = query,
+        update = { ["$setOnInsert"] = doc_to_insert },
+        fields = fields,
+        upsert = true,
+        new = true,
+    }
+    local code, doc, last_err = rpc.call_no_timeout(db_addr, "find_and_modify", collection, req)
+    if code == base_error.call_fail and type(rpc.call) == "function" then
+        local r_code, existing = rpc.call(db_addr, "find_one", collection, query, fields)
+        if r_code == base_error.succ and type(existing) == "table" then
+            code, doc, last_err = base_error.succ, existing, { updatedExisting = true }
+        end
+    end
+    local created = code == base_error.succ
+        and type(last_err) == "table"
+        and (last_err.updatedExisting == false or last_err.upserted ~= nil)
+    return code, doc, created, last_err
+end
 
 ---将单层表的键统一转为字符串键（用于将整数键 map 转为安全 BSON 文档），检测转换后键冲突。
 ---@param tbl table

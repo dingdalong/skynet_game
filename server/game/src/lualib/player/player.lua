@@ -18,8 +18,6 @@ local Migrations = require("player.migrations")
 local DEFAULT_REPLAY_RING_SIZE = 128
 local DEFAULT_REPLAY_RING_MAX_BYTES = 262144
 local UINT32_MAX = 0xFFFFFFFF
-local MAX_RAW_LOG_BYTES = 2048
-local MAX_RAW_LOG_DEPTH = 6
 
 ---@class game.ReplayEntry
 ---@field sid integer
@@ -32,8 +30,8 @@ local MAX_RAW_LOG_DEPTH = 6
 ---@field mod_revs table<string, integer>
 ---@field mod_copies table<string, table>?
 ---@field done_ids string[]
----@field outbox_rev integer?
----@field outbox_to_dispatch game.MailSpec[]
+---@field pending_name string?
+---@field pending_mails game.MailSpec[]
 ---@field dump_failed boolean
 ---@field dump_error string?
 
@@ -51,6 +49,7 @@ local MAX_RAW_LOG_DEPTH = 6
 ---@field agent table?
 ---@field config table
 ---@field db_addr string?
+---@field mail_addr string?
 
 ---@class game.PlayerModules: table<string, game.PlayerModule>
 ---@field demo game.DemoModule
@@ -101,10 +100,9 @@ local MAX_RAW_LOG_DEPTH = 6
 ---@field saving boolean
 ---@field resave_after_flight boolean
 ---@field save_waiters thread[]
+---@field pending_name string? 本次改名待随正常增量存档提交的目标角色名（仅单次提交生效，不持久化）
 ---@field claimed_inbox_ids string[]
----@field outbox game.MailSpec[] 持久化玩家发件箱（随玩家档同一次 `$set` 落盘，落盘后幂等投递 `.mail`）
----@field outbox_dirty_rev integer
----@field outbox_saved_rev integer
+---@field pending_mails game.MailSpec[] 仅存于内存的待发普通邮件（随对应存档批次成功后取走并发一次，失败或崩溃不重投）
 ---@field need_immediate_save boolean
 ---@field mail_addr string
 ---@field last_saved_snapshots table<string, table>
@@ -161,62 +159,6 @@ local function deep_equal(a, b)
     return true
 end
 
----不依赖 cjson 的纯 Lua 文本展开（安全容忍 NaN、稀疏数组、循环引用并限长），用于损坏 outbox 条目日志兜底留底。
----@param val any
----@param depth integer?
----@param visited table<table, boolean>?
----@return string
-local function format_raw_for_log(val, depth, visited)
-    local t = type(val)
-    if t == "string" then
-        return string.format("%q", val)
-    end
-    if t ~= "table" then
-        return tostring(val)
-    end
-    local d = depth or 1
-    if d > MAX_RAW_LOG_DEPTH then
-        return "{...}"
-    end
-    local seen = visited or {}
-    if seen[val] then
-        return "{<cycle>}"
-    end
-    seen[val] = true
-    local keys = {}
-    for k in pairs(val) do
-        keys[#keys + 1] = k
-    end
-    table.sort(keys, function(a, b)
-        local ta, tb = type(a), type(b)
-        if ta ~= tb then
-            return ta < tb
-        end
-        if ta == "number" or ta == "string" then
-            if a ~= a then
-                return false
-            end
-            if b ~= b then
-                return true
-            end
-            return a < b
-        end
-        return tostring(a) < tostring(b)
-    end)
-    local parts = {}
-    for i = 1, #keys do
-        local k = keys[i]
-        local ks = type(k) == "string" and k or ("[" .. tostring(k) .. "]")
-        parts[#parts + 1] = ks .. "=" .. format_raw_for_log(val[k], d + 1, seen)
-    end
-    seen[val] = nil
-    local out = "{" .. table.concat(parts, ", ") .. "}"
-    if d == 1 and #out > MAX_RAW_LOG_BYTES then
-        return out:sub(1, MAX_RAW_LOG_BYTES) .. "...(truncated)"
-    end
-    return out
-end
-
 ---@param opts game.PlayerOptions
 function Player:ctor(opts)
     assert(type(opts) == "table", "Player opts 必须是 table")
@@ -228,7 +170,7 @@ function Player:ctor(opts)
 
     self.player_id = opts.player_id
     self.account = opts.account or ""
-    self.name = nil
+    self.name = type(opts.name) == "string" and opts.name ~= "" and opts.name or nil
     self.is_gm = opts.is_gm == true
     self.registry = opts.registry
     self.agent = opts.agent
@@ -286,11 +228,10 @@ function Player:ctor(opts)
     self.saving = false
     self.resave_after_flight = false
     self.save_waiters = {}
+    self.pending_name = nil
 
     self.claimed_inbox_ids = {}
-    self.outbox = {}
-    self.outbox_dirty_rev = 0
-    self.outbox_saved_rev = 0
+    self.pending_mails = {}
     self.need_immediate_save = false
     self.last_saved_snapshots = {}
     self._auth_frame_collector = nil
@@ -334,10 +275,9 @@ function Player:mark_dirty(module_name)
     self.module_dirty_rev[module_name] = (self.module_dirty_rev[module_name] or 0) + 1
 end
 
----判断是否存在尚未写入 MongoDB 的脏字段或未结清的收件箱条目（不包含“已落盘仅待重发”的 `outbox`）。
 ---@return boolean
-function Player:_has_unsaved_db_fields()
-    if self.meta_dirty_rev > self.meta_saved_rev then
+function Player:has_dirty()
+    if self.meta_dirty_rev > self.meta_saved_rev or self.pending_name ~= nil then
         return true
     end
     for i = 1, #self.registry.order do
@@ -346,12 +286,7 @@ function Player:_has_unsaved_db_fields()
             return true
         end
     end
-    return self.outbox_dirty_rev > self.outbox_saved_rev or #self.claimed_inbox_ids > 0
-end
-
----@return boolean
-function Player:has_dirty()
-    return self:_has_unsaved_db_fields() or #self.outbox > 0
+    return #self.claimed_inbox_ids > 0 or #self.pending_mails > 0
 end
 
 ---@return string[]
@@ -359,6 +294,9 @@ function Player:dirty_module_names()
     local names = {}
     if self.meta_dirty_rev > self.meta_saved_rev then
         names[#names + 1] = "_meta"
+    end
+    if self.pending_name ~= nil then
+        names[#names + 1] = "_name"
     end
     for i = 1, #self.registry.order do
         local name = self.registry.order[i].name
@@ -369,39 +307,105 @@ function Player:dirty_module_names()
     if #self.claimed_inbox_ids > 0 then
         names[#names + 1] = "_inbox"
     end
-    if self.outbox_dirty_rev > self.outbox_saved_rev or #self.outbox > 0 then
-        names[#names + 1] = "_outbox"
+    if #self.pending_mails > 0 then
+        names[#names + 1] = "_pending_mails"
     end
     return names
 end
 
----通用玩家发件箱入队（服务背包溢出及一切需要与玩家存档绑定的发信场景）：
----1. 入队前强校验标题/正文/附件/BSON 合法性，非法参数立刻拒绝绝不污染存档；
----2. 随本次玩家档原子写入 `players.outbox` 并立刻触发存盘，避免扣费未落盘先发信刷物；
----3. 存档成功后幂等投递 `.mail`（按 `biz_key` 去重）并从内存移除、标脏待下次存盘清理 `players.outbox`；
----4. 若存档后发信前进程崩溃，下次玩家登录加载时发现 `players.outbox` 非空会自动幂等补发。
+---将与当前玩家存档绑定的普通个人邮件暂存在内存队列中：
+---入队时写 `mail_queued` 审计留存应发明细（不额外写库，便于崩溃漏发时客服按 `biz_id` 核实）；
+---仅在该批脏数据明确落盘成功后取走并向 `.mail` 尝试发送一次，不写入 `players` 文档，失败、未知或崩溃均不自动重投。
 ---@param mail_spec game.MailSpec
 ---@return game.MailSpec normalized
-function Player:queue_outbox_mail(mail_spec)
-    local normalized, err = mail.validate_spec(mail_spec, { require_biz_key = true })
-    assert(normalized ~= nil, "player outbox mail 无效: " .. tostring(err))
-    for i = 1, #self.outbox do
-        if self.outbox[i].biz_key == normalized.biz_key then
-            self.need_immediate_save = true
-            return self.outbox[i]
-        end
-    end
-    self.outbox[#self.outbox + 1] = normalized
-    self.outbox_dirty_rev = self.outbox_dirty_rev + 1
+function Player:queue_pending_mail(mail_spec)
+    local normalized, err = mail.validate_spec(mail_spec)
+    assert(normalized ~= nil, "player pending mail 无效: " .. tostring(err))
+    self.pending_mails[#self.pending_mails + 1] = normalized
     self.need_immediate_save = true
+    audit.emit("mail_queued", {
+        player_id = self.player_id,
+        biz_id = normalized.biz_id,
+        source = normalized.source or "system",
+        title = normalized.title,
+        attachments = normalized.attachments,
+        ttl_sec = normalized.ttl_sec or mail.DEFAULT_TTL_SEC,
+    })
     return normalized
 end
 
----背包溢出邮件快捷入口（统一复用持久化玩家发件箱 `queue_outbox_mail`）。
----@param mail_spec game.MailSpec
----@return game.MailSpec
-function Player:queue_overflow_mail(mail_spec)
-    return self:queue_outbox_mail(mail_spec)
+---在玩家串行队列内执行改名：复检目标名、执行可选扣卡回调，将新名称与扣卡及已有脏模块通过同一份正常增量存档提交；
+---仅当本次存档明确成功后更新 `self.name` 并派发 `player_renamed` 事件；若因重名冲突或数据库故障落盘失败，
+---冲突名称不会混入后续普通存档，也不阻断正常存盘或重登（不自动退卡，留痕供客服核实）。
+---@param new_name string
+---@param apply_cost_fn (fun(new_name: string): boolean, any?)?
+---@return boolean ok
+---@return string? err
+---@return { cost_applied: boolean, unknown: boolean?, old_name: string? } detail
+function Player:rename(new_name, apply_cost_fn)
+    local old_name = self.name
+    local ok_name, name_err = bson_util.check_safe_string(new_name, "player name", false)
+    if not ok_name then
+        return false, tostring(name_err), { cost_applied = false, old_name = old_name }
+    end
+
+    while self.saving do
+        local co = coroutine.running()
+        self.save_waiters[#self.save_waiters + 1] = co
+        skynet.wait(co)
+    end
+
+    if self.state == "unloaded" then
+        return false, "player_unloaded", { cost_applied = false, old_name = self.name }
+    end
+
+    old_name = self.name
+    if old_name == new_name then
+        return false, "same_name", { cost_applied = false, old_name = old_name }
+    end
+
+    local cost_applied = false
+    if apply_cost_fn ~= nil then
+        assert(type(apply_cost_fn) == "function", "apply_cost_fn 必须是函数或 nil")
+        local ok_call, cost_res, cost_err = xpcall(apply_cost_fn, debug.traceback, new_name)
+        if not ok_call then
+            return false, tostring(cost_res), {
+                cost_applied = true,
+                unknown = true,
+                old_name = old_name,
+            }
+        end
+        if cost_res ~= true then
+            if cost_res == false then
+                return false, tostring(cost_err or "rename_cost_rejected"), {
+                    cost_applied = false,
+                    old_name = old_name,
+                }
+            end
+            return false, tostring(cost_err or ("rename_cost_invalid_return:" .. type(cost_res))), {
+                cost_applied = true,
+                unknown = true,
+                old_name = old_name,
+            }
+        end
+        cost_applied = true
+    end
+
+    self.pending_name = new_name
+    local ok_save, save_err = self:flush_save()
+    if self.pending_name == new_name then
+        self.pending_name = nil
+    end
+    if not ok_save then
+        return false, tostring(save_err or "rename_save_failed"), {
+            cost_applied = cost_applied,
+            old_name = old_name,
+        }
+    end
+    return true, nil, {
+        cost_applied = cost_applied,
+        old_name = old_name,
+    }
 end
 
 ---首次创角：按模块顺序执行 `on_create`，生成初始文档并写入 MongoDB（fail-closed）。
@@ -489,9 +493,11 @@ function Player:create_initial_doc()
         last_week_index = self.last_week_index,
         flags = table.deep_copy(self.flags),
         applied_migrations = table.deep_copy(self.applied_migrations),
-        outbox = table.deep_copy(self.outbox),
         modules = modules_doc,
     }
+    if self.name ~= nil then
+        doc.name = self.name
+    end
 
     local code, count = network_rpc.call_no_timeout(self.db_addr, "insert", "players", doc)
     if code ~= base_error.succ or count ~= 1 then
@@ -504,7 +510,6 @@ function Player:create_initial_doc()
     end
 
     self.meta_saved_rev = self.meta_dirty_rev
-    self.outbox_saved_rev = self.outbox_dirty_rev
     for i = 1, #self.registry.order do
         local name = self.registry.order[i].name
         self.module_saved_rev[name] = self.module_dirty_rev[name]
@@ -524,59 +529,14 @@ function Player:load(doc)
     local now = clock.now()
     self.account = doc.account or self.account
     self.name = type(doc.name) == "string" and doc.name or nil
+    self.pending_name = nil
     self.created_at = doc.created_at or now
     self.last_login_at = doc.last_login_at or 0
     self.last_day_index = doc.last_day_index or calendar.day_index(self.created_at, self.config.calendar)
     self.last_week_index = doc.last_week_index or calendar.week_index(self.created_at, self.config.calendar)
     self.flags = type(doc.flags) == "table" and table.deep_copy(doc.flags) or {}
     self.applied_migrations = type(doc.applied_migrations) == "table" and table.deep_copy(doc.applied_migrations) or {}
-    self.outbox = {}
-    self.outbox_dirty_rev = 0
-    self.outbox_saved_rev = 0
-    if type(doc.outbox) == "table" then
-        local seen_keys = {}
-        local skipped_invalid = false
-        for i = 1, #doc.outbox do
-            local normalized, mail_err = mail.validate_spec(doc.outbox[i], { require_biz_key = true })
-            if normalized ~= nil then
-                if not seen_keys[normalized.biz_key] then
-                    seen_keys[normalized.biz_key] = true
-                    self.outbox[#self.outbox + 1] = normalized
-                end
-            else
-                skipped_invalid = true
-                local raw_entry = doc.outbox[i]
-                local raw_text = format_raw_for_log(raw_entry)
-                local msg = string.format(
-                    "跳过非法历史 outbox 条目 player_id=%s index=%d err=%s",
-                    self.player_id,
-                    i,
-                    tostring(mail_err)
-                )
-                -- 丢弃前必须将原始条目完整写入审计日志，并额外以纯文本形式落入 log.failure 兜底（防止 NaN/稀疏数组导致 cjson 编码丢失现场）。
-                audit.emit("outbox_mail_invalid", {
-                    player_id = self.player_id,
-                    index = i,
-                    error = tostring(mail_err),
-                    biz_key = type(raw_entry) == "table" and raw_entry.biz_key or nil,
-                    title = type(raw_entry) == "table" and raw_entry.title or nil,
-                    content = type(raw_entry) == "table" and raw_entry.content or nil,
-                    attachments = type(raw_entry) == "table" and raw_entry.attachments or nil,
-                    source = type(raw_entry) == "table" and raw_entry.source or nil,
-                    raw = raw_entry,
-                })
-                log.failure("player", "outbox_load", msg .. " raw=" .. raw_text)
-                alert.emit("player", "outbox_load_invalid", msg, { player_id = self.player_id })
-            end
-        end
-        if skipped_invalid then
-            self.outbox_dirty_rev = self.outbox_dirty_rev + 1
-        end
-        if #self.outbox > 0 then
-            -- 存在上次崩溃未完成发信的残留 outbox：登录后立刻触发一次异步存盘并按 biz_key 幂等补发。
-            self.need_immediate_save = true
-        end
-    end
+    self.pending_mails = {}
 
     local modules_doc = type(doc.modules) == "table" and doc.modules or {}
     for i = 1, #self.registry.order do
@@ -618,8 +578,8 @@ function Player:_build_save_snapshot()
         mod_revs = {},
         mod_copies = self:_save_check_enabled() and {} or nil,
         done_ids = {},
-        outbox_rev = nil,
-        outbox_to_dispatch = {},
+        pending_name = nil,
+        pending_mails = {},
         dump_failed = false,
         dump_error = nil,
     }
@@ -678,16 +638,17 @@ function Player:_build_save_snapshot()
         end
     end
 
-    if self.outbox_dirty_rev > self.outbox_saved_rev then
-        snapshot.fields.outbox = table.deep_copy(self.outbox)
-        snapshot.outbox_rev = self.outbox_dirty_rev
+    if self.pending_name ~= nil then
+        snapshot.fields.name = self.pending_name
+        snapshot.pending_name = self.pending_name
+        self.pending_name = nil
     end
 
     for i = 1, #self.claimed_inbox_ids do
         snapshot.done_ids[i] = self.claimed_inbox_ids[i]
     end
-    for i = 1, #self.outbox do
-        snapshot.outbox_to_dispatch[i] = table.deep_copy(self.outbox[i])
+    for i = 1, #self.pending_mails do
+        snapshot.pending_mails[i] = self.pending_mails[i]
     end
 
     return snapshot
@@ -705,7 +666,7 @@ function Player:begin_async_save()
     return snapshot
 end
 
----提交一份已采集的存盘快照（执行 `$set` 落盘，仅成功后推进 `saved_rev` 并将已认领收件箱条目翻为 `"done"`）。
+---提交一份已采集的存盘快照（执行 `$set` 落盘，仅成功后推进 `saved_rev`、更新改名结果、翻收件箱 `"done"` 并尝试发送本批待发邮件一次）。
 ---@param snapshot game.SaveSnapshot
 ---@return boolean ok
 ---@return any? err
@@ -742,15 +703,28 @@ function Player:commit_save_snapshot(snapshot)
                 tostring(matched)
             )
             log.failure("player", "save", err)
+            if type(snapshot.pending_mails) == "table" and #snapshot.pending_mails > 0 then
+                local biz_ids = {}
+                for i = 1, #snapshot.pending_mails do
+                    local m = snapshot.pending_mails[i]
+                    if m.biz_id ~= nil then
+                        biz_ids[#biz_ids + 1] = m.biz_id
+                    end
+                end
+                audit.emit("player_save_failed", {
+                    player_id = self.player_id,
+                    code = code,
+                    matched = matched,
+                    pending_mail_count = #snapshot.pending_mails,
+                    pending_mail_biz_ids = biz_ids,
+                })
+            end
             return false, err
         end
     end
 
     if snapshot.meta_rev ~= nil and snapshot.meta_rev > self.meta_saved_rev then
         self.meta_saved_rev = snapshot.meta_rev
-    end
-    if snapshot.outbox_rev ~= nil and snapshot.outbox_rev > self.outbox_saved_rev then
-        self.outbox_saved_rev = snapshot.outbox_rev
     end
     for name, rev in pairs(snapshot.mod_revs) do
         if rev > (self.module_saved_rev[name] or 0) then
@@ -762,75 +736,123 @@ function Player:commit_save_snapshot(snapshot)
             self.last_saved_snapshots[name] = copy
         end
     end
+    if snapshot.pending_name ~= nil then
+        local old_name = self.name
+        self.name = snapshot.pending_name
+        self:emit("player_renamed", {
+            player_id = self.player_id,
+            old_name = old_name or "",
+            new_name = self.name,
+        })
+    end
 
-    -- 玩家档成功落盘后，将本批已认领的收件箱条目翻为终态 done（不删除文档，保留防重插与对账）。
+    -- 玩家档成功落盘后，将本批已认领的收件箱条目翻为终态 done（核对实际更新数，部分匹配绝不审计成全部成功）。
     if #snapshot.done_ids > 0 then
+        local expected_done = #snapshot.done_ids
         local ok_done, done_res, done_err = pcall(inbox.mark_done, snapshot.done_ids, self.db_addr)
-        if ok_done and done_res ~= false then
+        if ok_done and type(done_res) == "number" and done_res == expected_done then
             self.claimed_inbox_ids = remove_claimed_ids(self.claimed_inbox_ids, snapshot.done_ids)
             audit.emit("inbox_done", {
                 player_id = self.player_id,
                 op_ids = snapshot.done_ids,
-                count = #snapshot.done_ids,
+                expected = expected_done,
+                updated = done_res,
+                count = done_res,
+            })
+        elseif ok_done and type(done_res) == "number" then
+            -- 玩家档已落盘，绝不重复应用；但部分条目未匹配（可能已过期或被外部修改），如实记部分匹配审计与告警。
+            self.claimed_inbox_ids = remove_claimed_ids(self.claimed_inbox_ids, snapshot.done_ids)
+            local msg = string.format(
+                "收件箱标记 done 数量不匹配（玩家档已落盘且不会重复应用） player_id=%s expected=%d updated=%d op_ids=%s",
+                self.player_id,
+                expected_done,
+                done_res,
+                table.concat(snapshot.done_ids, ",")
+            )
+            audit.emit("inbox_done_partial", {
+                player_id = self.player_id,
+                op_ids = snapshot.done_ids,
+                expected = expected_done,
+                updated = done_res,
+            })
+            log.failure("player", "inbox_done_partial", msg)
+            alert.emit("player", "inbox_done_partial", msg, {
+                player_id = self.player_id,
+                expected = expected_done,
+                updated = done_res,
             })
         else
+            -- 玩家档已成功落盘且收件箱条目已原子认领，标记 done 失败绝不会导致重复应用；
+            -- 解耦玩家存盘结果：清理内存队列、写审计与告警交人工核实，不阻断改名、本批发信或玩家卸载。
+            self.claimed_inbox_ids = remove_claimed_ids(self.claimed_inbox_ids, snapshot.done_ids)
             local err = (not ok_done and done_res) or done_err or "inbox mark_done failed"
-            log.warn(
-                "player",
-                "inbox_done",
-                "收件箱标记 done 失败（玩家档已落盘且不会重发），将在下次存盘重试 player_id=%s err=%s",
+            local msg = string.format(
+                "收件箱标记 done 失败（玩家档已落盘且不会重复应用，请按 inbox_stuck 核实） player_id=%s expected=%d op_ids=%s err=%s",
                 self.player_id,
+                expected_done,
+                table.concat(snapshot.done_ids, ","),
                 tostring(err)
             )
-            if self.agent and self.agent._record_save then
-                self.agent:_record_save(false)
-            end
-            return false, err
+            audit.emit("inbox_done_failed", {
+                player_id = self.player_id,
+                op_ids = snapshot.done_ids,
+                expected = expected_done,
+                error = tostring(err),
+            })
+            log.failure("player", "inbox_done_failed", msg)
+            alert.emit("player", "inbox_done_failed", msg, {
+                player_id = self.player_id,
+                expected = expected_done,
+            })
         end
     end
 
-    -- 玩家档（含 players.outbox）成功落盘后，再幂等投递发件箱中的普通个人邮件（按 biz_key 去重）；
-    -- 落盘前崩溃绝不提前发信刷物；落盘后发信前崩溃则保留在 players.outbox，下次登录自动补发；
-    -- 单封邮件投递异常仅告警并保留在 outbox 重试，绝不卡死玩家后续存档与卸载。
+    -- 玩家档明确落盘成功后，仅取走本批待发邮件并向 `.mail` 尝试发送一次；
+    -- 在途存盘期间新入队的邮件留在 `self.pending_mails` 等待下一批落盘后再发；失败或超时留痕告警，绝不自动重投。
     local dispatched_any = false
-    if type(snapshot.outbox_to_dispatch) == "table" and #snapshot.outbox_to_dispatch > 0 then
-        local sent_keys = {}
-        for i = 1, #snapshot.outbox_to_dispatch do
-            local m = snapshot.outbox_to_dispatch[i]
-            local m_code, m_doc = network_rpc.call_no_timeout(self.mail_addr, "send", self.player_id, m)
-            if m_code == base_error.succ then
-                sent_keys[m.biz_key] = true
-                dispatched_any = true
-                audit.emit("outbox_mail_dispatched", {
-                    player_id = self.player_id,
-                    biz_key = m.biz_key,
-                    mail_id = type(m_doc) == "table" and m_doc._id or nil,
-                    source = m.source or "system",
-                })
-            else
-                local err_msg = string.format(
-                    "outbox mail send failed player_id=%s biz_key=%s code=%s",
-                    self.player_id,
-                    tostring(m.biz_key),
-                    tostring(m_code)
-                )
-                log.failure("player", "outbox_mail", err_msg)
-                alert.emit("player", "outbox_mail_failed", err_msg, {
-                    player_id = self.player_id,
-                    biz_key = m.biz_key,
-                })
+    if type(snapshot.pending_mails) == "table" and #snapshot.pending_mails > 0 then
+        local taken_set = {}
+        for i = 1, #snapshot.pending_mails do
+            taken_set[snapshot.pending_mails[i]] = true
+        end
+        local remaining = {}
+        for i = 1, #self.pending_mails do
+            local item = self.pending_mails[i]
+            if not taken_set[item] then
+                remaining[#remaining + 1] = item
             end
         end
-        if next(sent_keys) ~= nil then
-            local remaining = {}
-            for i = 1, #self.outbox do
-                local item = self.outbox[i]
-                if not sent_keys[item.biz_key] then
-                    remaining[#remaining + 1] = item
-                end
+        self.pending_mails = remaining
+
+        for i = 1, #snapshot.pending_mails do
+            local m = snapshot.pending_mails[i]
+            local m_code, m_doc = network_rpc.call_no_timeout(self.mail_addr, "send", self.player_id, m)
+            if m_code == base_error.succ and type(m_doc) == "table" then
+                dispatched_any = true
+            else
+                local err_msg = string.format(
+                    "pending mail send failed player_id=%s biz_id=%s code=%s",
+                    self.player_id,
+                    tostring(m.biz_id or ""),
+                    tostring(m_code)
+                )
+                audit.emit("mail_dispatch_failed", {
+                    player_id = self.player_id,
+                    biz_id = m.biz_id,
+                    title = m.title,
+                    attachments = m.attachments,
+                    source = m.source or "system",
+                    ttl_sec = m.ttl_sec or mail.DEFAULT_TTL_SEC,
+                    code = m_code,
+                    outcome = "unknown",
+                })
+                log.failure("player", "mail_dispatch", err_msg)
+                alert.emit("player", "mail_dispatch_failed", err_msg, {
+                    player_id = self.player_id,
+                    biz_id = m.biz_id,
+                    code = m_code,
+                })
             end
-            self.outbox = remaining
-            self.outbox_dirty_rev = self.outbox_dirty_rev + 1
         end
     end
 
@@ -845,36 +867,21 @@ function Player:commit_save_snapshot(snapshot)
     return true
 end
 
----同步等待在途存盘完成后将当前全部脏数据落库（用于宽限期卸载与关服停机）；
----若本轮发件箱投递成功并清空了 `outbox`，会自动再落一次库将 `players.outbox` 清空，避免日后邮件过期重登复活。
+---同步等待在途存盘完成后将当前全部脏数据落库（用于改名提交、宽限期卸载与关服停机）。
 ---@return boolean ok
 ---@return any? err
 function Player:flush_save()
-    local max_passes = 4
-    for pass = 1, max_passes do
-        while self.saving do
-            local co = coroutine.running()
-            self.save_waiters[#self.save_waiters + 1] = co
-            skynet.wait(co)
-        end
-        if pass == 1 then
-            if not self:has_dirty() then
-                return true
-            end
-        elseif not self:_has_unsaved_db_fields() then
-            return true
-        end
-        local snapshot = self:_build_save_snapshot()
-        self.saving = true
-        local ok, err = self:commit_save_snapshot(snapshot)
-        if not ok then
-            return false, err
-        end
+    while self.saving do
+        local co = coroutine.running()
+        self.save_waiters[#self.save_waiters + 1] = co
+        skynet.wait(co)
     end
-    if not self:_has_unsaved_db_fields() then
+    if not self:has_dirty() then
         return true
     end
-    return false, "flush_save_exceeded_max_passes"
+    local snapshot = self:_build_save_snapshot()
+    self.saving = true
+    return self:commit_save_snapshot(snapshot)
 end
 
 ---开发环境自检：在卸载前比对当前模块快照与最近一次落库快照，定位漏调 `mark_dirty()` 的模块。
@@ -993,9 +1000,10 @@ function Player:apply_claimed_inbox_ops(ops)
                 local mod = self.modules[name]
                 local fn = mod and mod.on_inbox
                 if type(fn) == "function" then
-                    local ok_op, res = xpcall(fn, debug.traceback, mod, op)
-                    if not ok_op then
-                        fail_err = string.format("module=%s err=%s", name, tostring(res))
+                    local ok_op, res, res_err = xpcall(fn, debug.traceback, mod, op)
+                    if not ok_op or ((res == false or res == nil) and res_err ~= nil) then
+                        local reason = not ok_op and tostring(res) or tostring(res_err)
+                        fail_err = string.format("module=%s err=%s", name, reason)
                         log.failure(
                             "player",
                             "on_inbox",
@@ -1005,7 +1013,7 @@ function Player:apply_claimed_inbox_ops(ops)
                                 name,
                                 op_id,
                                 tostring(op.kind),
-                                tostring(res)
+                                reason
                             )
                         )
                         break

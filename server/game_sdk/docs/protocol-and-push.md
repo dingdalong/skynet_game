@@ -2,7 +2,24 @@
 
 本手册说明 `game_sdk` 的协议与路由推送能力（`game.protocol`、`game.error`、`game.route`、`game.push`、`game.player_call`），以及 `gate` 节点（`ws_gate` + `gate.session`）的连接管理、限流防护与跨节点保活机制。客户端视角的二进制线协议契约详见 [proto/README.md](../../../proto/README.md)。
 
-## 能力与源码入口
+<a id="ready-flow"></a>
+## 完整登录的就绪流程（已定设计，尚未实现）
+
+客户端需要先用 `LoginRes` 初始化模块。提前到达的业务推送会访问尚未建立的客户端状态，因此服务器以 `ReadyReq` 作为允许同步业务数据的信号。客户端无需缓存初始化期间的业务消息。
+
+| 阶段 | 客户端 | 游戏服 |
+| --- | --- | --- |
+| 登录 | 发送 `LoginReq`，收到 `LoginRes` 后使用必要信息初始化模块 | 鉴权、绑定会话、返回必要信息。连接已建立，业务上尚未上线 |
+| 等待就绪 | 初始化完成后必须发 `ReadyReq` | 不计在线，不发布在线路由，不下发业务推送，不入待发队列或回放环，不消耗业务 `sid`。鉴权结果、心跳和踢人等控制消息仍可送达 |
+| 全量同步 | Ready 后按模块拉取全量数据。服务器主动同步的模块接收全量推送 | 校验当前会话，按玩家串行处理 Ready，切换上线只做一次。每次 Ready 都可重新生成当前全量数据 |
+| 增量 | 以全量结果覆盖本地状态，再应用后续变更 | 各模块先发送当前完整状态，再发送其后的增量，避免增量抢在对应全量之前 |
+
+- **就绪前丢弃的是通知**。邮件、奖励、跨天和其他持久状态照常处理，Ready 全量按最新状态生成。不得把重要事实只存于待发送消息中。未收到 Ready 时保持未上线，沿用连接清理机制，不增加专门的兜底推送或催发任务。
+- **重复 Ready 可重入**。全量同步可反复执行，不能重复计在线、注册监听、创建定时器、扣款、发奖或重复结算。把首次上线动作与可重复的全量同步分开。已上线会话再次 Ready 不清空现有序号。
+- **重连单独处理**。已就绪会话保留 `ReconnectRes` 先于回放、回放先于新增量的顺序。未就绪即断线时建议重新完整登录。完整登录不再需要缓存初始化期业务推送。移除共用的 `AuthFrameCollector` 或 `pending_deliver` 前，需验证重连期间并发推送仍然有序。
+- **验收**覆盖初始化期间收到广播和邮件、重复 Ready、未就绪断线、全量与增量交错以及已上线重连补帧。无需为客户端跳过必经步骤设计自动修复流程。
+
+## 能力与源码入口（当前实现）
 
 | 场景 | 用什么 | 源码（以源码为准） |
 | --- | --- | --- |
@@ -77,7 +94,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 - **同玩家同步自调用死锁守卫**：
   - `agent` 在进入玩家串行队列处理请求、定时器、`player_cmd`、`player_gm` 与登录/重连钩子时，通过 `<close>` 守卫登记 `player_call.set_current_player(pid)`（存储在弱键表 `active_players[coroutine.running()]` 中）。
   - 若玩家协程内对**自身**发起同步 `player_call.call(pid, ...)`，因当前协程正持有该 `pid` 的 `keyed_queue` 锁，等待必定死锁；`player_call.call` 会立即 `error()` 阻断。
-  - 离线奖励和结算发奖走[普通邮件](gameplay-core.md)，绑定玩家存档的发信走 `players.outbox`。只有静默离线变更才使用 [game.inbox](datatable-and-inbox.md#inbox)。
+  - 离线奖励和结算发奖走[普通邮件](gameplay-core.md)，与玩家档绑定的发信在对应存档成功后只尝试一次。静默变更走 [game.inbox](datatable-and-inbox.md#inbox)。网关发包微批与邮件无关。
 
 ---
 
@@ -89,7 +106,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 
 - 每个连接建连时分配进程内单调递增的 `session_id`（`Session._state.next_session_id` 热修保活），**绝不直接拿操作系统会复用的 `fd` 当会话标识**，彻底消除 fd ABA 串流风险。
 - 状态转换：`connected` → `authing`（`begin_auth`）→ `online`（`bind_online`）→ `closed`（幂等 `mark_closed`）；任何认证失败回退到 `connected` 时均轮换 `session_id`（`cancel_auth` 保留原 `connected_at`），防止迟到帧串号或同连接重试自踢。
-- **`authing` 暂存与唯一结果返回路径**：`agent` 在登录/重连 RPC 返回值内直接携带控制帧（`LoginRes` / `ReconnectRes`）及有上限的初始/回放帧（默认 512 KiB，超限溢流走 `deliver`）；网关在 `authing` 态收到 `deliver` 仅入有上限的 `pending_deliver` 暂存队列（默认 256 KiB，超限锁存溢出位维持严格 FIFO 前缀）而不直接写套接字，待鉴权 RPC 确认成功后先切换 `online` 并按“控制帧/初始帧 → 暂存推送”顺序写出，失败或超时则丢弃暂存队列并轮换 `session_id`，确保同一登录请求绝不产生成功帧与错误帧矛盾。**业务约束**：`on_login` 同步首推总量应控制在 RPC 采集上限（512 KiB）以内，海量列表数据（如大背包、邮件列表、排行榜）应改为客户端登录后按需分页拉取，避免超过网关暂存与回放环容量导致反复丢帧重登。
+- **`authing` 暂存与唯一结果返回路径**：`agent` 在登录/重连 RPC 返回值内直接携带控制帧（`LoginRes` / `ReconnectRes`）及有上限的初始/回放帧（默认 512 KiB，超限溢流走 `deliver`）；网关在 `authing` 态收到 `deliver` 仅入有上限的 `pending_deliver` 暂存队列（默认 256 KiB，超限锁存溢出位维持严格 FIFO 前缀）而不直接写套接字，待鉴权 RPC 确认成功后先切换 `online` 并按“控制帧/初始帧 → 暂存推送”顺序写出，失败或超时则丢弃暂存队列并轮换 `session_id`，确保同一登录请求绝不产生成功帧与错误帧矛盾。**当前实现的容量限制**：`on_login` 同步首推总量应控制在 RPC 采集上限（512 KiB）以内，海量列表数据（如大背包、邮件列表、排行榜）应改为客户端登录后按需分页拉取，避免超过网关暂存与回放环容量导致反复丢帧重登。
 - **写出失败主动断连**：`ws_gate` 在 `deliver` 或鉴权成功写出帧时若 `websocket.write` 返回失败，立即清理会话、通知 `agent` 解绑并异步关闭套接字，避免静默丢帧后继续写出后续帧造成客户端状态失步。
 - **在线心跳透传**：未登录连接的 `PingReq` 由 `ws_gate` 本地回复（`head_sid = 0`）；进入 `online` 态后，`PingReq` 直接转发给目标 `agent`，由 `agent` 刷新玩家活跃租约并返回携带 `head_sid = player.head_sid` 的 `PingRes(sid=0)`，供客户端及时发现尾帧丢失。
 - **断线通知仅为可选优化**：客户端关闭连接或鉴权中段断连时，`ws_gate` 尽力向目标 `agent` 发送 `disconnect` 以便尽快解绑会话；即使通知因网络故障或进程崩溃丢失，`agent` 侧单一活动租约也会在 `session_timeout_sec` 后自动回收，不依赖断线通知必达。

@@ -2,6 +2,8 @@
 
 本目录是客户端与服务端共享的 Protobuf 协议唯一真源，入口文件为 [schema.proto](schema.proto)。服务端由 `helper.protobuf.load` 加载并由 [protocol.lua](../server/game_sdk/src/lualib/game/protocol.lua) 与 [error.lua](../server/game_sdk/src/lualib/game/error.lua) 在启动期建立路由与错误码索引。
 
+> [完整登录的 Ready 设计](../server/game_sdk/docs/protocol-and-push.md#ready-flow)已确定，尚未加入当前协议。目标流程为客户端根据 `LoginRes` 初始化模块，发送 `ReadyReq` 后全量同步，再处理增量。当前客户端仍按下文已实现的协议接入。
+
 ---
 
 ## 一、WebSocket 传输与握手约束

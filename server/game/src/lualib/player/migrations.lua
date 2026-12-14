@@ -32,8 +32,9 @@ function Migrations.apply(player, entries)
         assert(type(entry.fn) == "function", "迁移 fn 必须是函数: " .. entry.id)
 
         if not player.applied_migrations[entry.id] then
-            local ok, err = xpcall(entry.fn, debug.traceback, player)
-            if not ok then
+            local ok, res, res_err = xpcall(entry.fn, debug.traceback, player)
+            if not ok or res == false or (res == nil and res_err ~= nil) then
+                local err = not ok and res or (res_err or "migration_returned_false")
                 require("log").failure(
                     "migrations",
                     entry.id,

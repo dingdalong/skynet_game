@@ -10,9 +10,10 @@
 
 ## 接入正式游戏业务时
 
-- [ ] **离线发奖改为独立邮件集合 + 持久化去重凭证**
-  - 现状：`game.inbox`（`pending_ops`）定位为“至少送达一次（at-least-once）”的静默投递通道，在 `players` 落盘成功与 `inbox.ack` 删库之间存在极小崩溃重放窗口（见 [datatable-and-inbox.md](server/game_sdk/docs/datatable-and-inbox.md) 与 [AGENTS.md](AGENTS.md)）。
-  - 方案：运营补偿、排行/活动结算、好友赠礼、离线充值发货等统一落独立邮件集合（按唯一业务来源幂等写入、玩家领奖原子防重）；若某模块确需经 `game.inbox` 做静默增益，须在模块自身存档中随同一次 `$set` 原子写入已处理 `op_id` 凭证。
+- [ ] **按[节点固定编号与共享序列](server/game_sdk/docs/gameplay-core.md#uuid-lifetime)重构 UUID**。保留 30/16/17 位布局。节点内统一发号，支持单次 RPC 批量取号。验证新增服务及重启不消耗节点编号、并发取号不重复、编号越界不回绕。
+- [ ] **按[充值职责](server/game_sdk/docs/external-and-commerce.md#gm-payment)对接外部 GM 后台**（服内补发入口 `order_reissue` / `reissue_stuck` 已移除，待接入游戏服向外部 GM 后台申请订单与通知发货入口）。验证重复通知、超时和客服核账。
+- [ ] **实现 [Ready 就绪流程](server/game_sdk/docs/protocol-and-push.md#ready-flow)**。同步调整协议、客户端接入说明、网关、玩家模块和集成测试。验证 Ready 前无业务推送、重复全量同步无重复副作用、已就绪重连按序补帧。
+- [ ] **简化[登录与人数控制](server/game_sdk/docs/player-and-modules.md)**。去掉封号尾部复查，验证角色存档不覆盖账号封禁。令牌桶配合低频人数估算，容许短暂超员。
 
 ## 运营监控与多节点扩服时
 

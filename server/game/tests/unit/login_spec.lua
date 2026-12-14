@@ -1626,7 +1626,7 @@ describe("login service", function()
         assert.are.equal(1704153600, server_meta.get_open_time())
     end)
 
-    it("GM orders_stuck 与 order_reissue 支持滞留支付订单查询、未超时互斥拦截、空奖励拦截与幂等邮件补发", function()
+    it("GM orders_stuck 支持只读查询滞留支付订单，且服内 order_reissue 补发入口已移除", function()
         local env = setup_login({
             now_sec = 1710000500,
             orders = {
@@ -1650,16 +1650,6 @@ describe("login service", function()
                     status = "claimed",
                     claimed_at = 1710000495, -- 仅认领 5 秒，尚在首次发货窗口内
                 },
-                ["ord-empty-1"] = {
-                    _id = "ord-empty-1",
-                    order_id = "ord-empty-1",
-                    player_id = "100001",
-                    product_id = "sku_0",
-                    amount_cents = 600,
-                    rewards = {}, -- 空奖励不可发出空邮件并标完成
-                    status = "claimed",
-                    claimed_at = 1710000000,
-                },
                 ["ord-done-1"] = {
                     _id = "ord-done-1",
                     order_id = "ord-done-1",
@@ -1674,36 +1664,18 @@ describe("login service", function()
             env.scope:restore()
         end)
 
+        -- 只读查询滞留 claimed 订单（仅返回超过 stale_sec 的 ord-stuck-1）
         local r_stuck = env.service:gm_execute({}, "orders_stuck", { stale_sec = 60 })
         assert.is_true(r_stuck.ok)
-        assert.are.equal(2, r_stuck.result.count)
+        assert.are.equal(1, r_stuck.result.count)
+        assert.are.equal("ord-stuck-1", r_stuck.result.items[1]._id)
 
-        -- 故障测试 1：未超时 claimed 订单（可能正在首次发货中）拒绝补发
-        local r_fresh = env.service:gm_execute({}, "order_reissue", { order_id = "ord-fresh-1" })
-        assert.is_false(r_fresh.ok)
-        assert.are.equal(game_error.BAD_REQUEST, r_fresh.code)
-        assert.are.equal("order_not_stale", r_fresh.error)
-        assert.are.equal(0, #env.mail_sends)
-
-        -- 故障测试 2：rewards 为空时拒绝补发，订单保持 claimed 不被悄悄标 done
-        local r_empty = env.service:gm_execute({}, "order_reissue", { order_id = "ord-empty-1" })
-        assert.is_false(r_empty.ok)
-        assert.are.equal(game_error.BAD_REQUEST, r_empty.code)
-        assert.are.equal("empty_order_rewards", r_empty.error)
-        assert.are.equal("claimed", env.orders["ord-empty-1"].status)
-        assert.are.equal(0, #env.mail_sends)
-
-        -- 对已完成的订单拒绝补发
-        local r_done = env.service:gm_execute({}, "order_reissue", { order_id = "ord-done-1" })
-        assert.is_false(r_done.ok)
-        assert.are.equal(game_error.BAD_REQUEST, r_done.code)
-
-        -- 对滞留 claimed 订单触发幂等邮件补发（biz_key = "order:ord-stuck-1"）并翻 done
+        -- 充值补发由外部 GM 后台负责，游戏服内不再注册 order_reissue
         local r_reissue = env.service:gm_execute({}, "order_reissue", { order_id = "ord-stuck-1" })
-        assert.is_true(r_reissue.ok)
-        assert.are.equal("done", env.orders["ord-stuck-1"].status)
-        assert.are.equal(1, #env.mail_sends)
-        assert.are.equal("order:ord-stuck-1", env.mail_sends[1].spec.biz_key)
+        assert.is_false(r_reissue.ok)
+        assert.are.equal(game_error.NOT_FOUND, r_reissue.code)
+        assert.are.equal("unknown_command", r_reissue.error)
+        assert.are.equal(0, #env.mail_sends)
     end)
 
     it("登录/重连沿全链路透传剩余时间预算，超时、call_fail、缺少 frames 或复检失败时按四元组清理迟到绑定", function()

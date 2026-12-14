@@ -35,11 +35,11 @@ function PlayerModule:send(push_name, body)
     self.player:send_push(push_name, body)
 end
 
----通过持久化玩家发件箱（`players.outbox`）发送与玩家存档强绑定的普通个人邮件（存档成功后按 `biz_key` 幂等落入 `mails`）。
+---将与当前玩家存档绑定的普通个人邮件暂存在内存队列中，仅在对应存档落盘成功后向 `.mail` 尝试发送一次（失败或崩溃不自动重投）。
 ---@param mail_spec game.MailSpec
 ---@return game.MailSpec
-function PlayerModule:send_outbox_mail(mail_spec)
-    return self.player:queue_outbox_mail(mail_spec)
+function PlayerModule:send_mail_after_save(mail_spec)
+    return self.player:queue_pending_mail(mail_spec)
 end
 
 ---触发玩家内局部事件。

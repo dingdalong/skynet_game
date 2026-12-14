@@ -308,12 +308,9 @@ describe("game_sdk", function()
         assert.are.equal("expire_at_ttl", indexed_collections.pending_ops[3].name)
         assert.are.equal(0, indexed_collections.pending_ops[3].expireAfterSeconds)
 
-        assert.are.equal(3, #indexed_collections.mails)
+        assert.are.equal(2, #indexed_collections.mails)
         assert.are.equal("player_created", indexed_collections.mails[1].name)
         assert.are.equal("expire_at_ttl", indexed_collections.mails[2].name)
-        assert.are.equal("biz_key_unique", indexed_collections.mails[3].name)
-        assert.is_true(indexed_collections.mails[3].unique)
-        assert.are.same({ biz_key = { ["$type"] = "string" } }, indexed_collections.mails[3].partialFilterExpression)
 
         assert.are.equal(2, #indexed_collections.orders)
         assert.are.equal("player_created", indexed_collections.orders[1].name)

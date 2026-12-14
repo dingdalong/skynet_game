@@ -1,6 +1,6 @@
-# 出站 HTTP、支付防重账本、文本审核、缓存式改名与名片缓存
+# 出站 HTTP、支付防重账本、文本审核、改名与名片缓存
 
-本手册说明 Phase 2 引入的商业化、风控与外围缓存能力：节点出站 HTTP 服务（`.http_client`）、支付验签与防重账本（`game.payment`）、基于 `lua-utf8` 的文本合规与外部敏感词审核（`game.text`）、Redis 缓存占坑式唯一改名（`game.name_registry`）与离线玩家名片缓存（`game.profile_cache`）。
+本手册说明 Phase 2 引入的商业化、风控与外围缓存能力：节点出站 HTTP 服务（`.http_client`）、支付验签与防重账本（`game.payment`）、基于 `lua-utf8` 的文本合规与外部敏感词审核（`game.text`）、唯一改名（`game.name_registry`）与离线玩家名片缓存（`game.profile_cache`）。
 
 ## 能力与源码入口
 
@@ -9,7 +9,7 @@
 | 节点出站 HTTP 服务（限并发、超时、幂等重试、SB-005 Sidecar 代理） | `http_client` 服务（`.http_client`） | [service/http_client/init.lua](../src/service/http_client/init.lua) |
 | 支付回调验签（HMAC/RSA/ECDSA）、AES-GCM 解密与防重订单账本 | `require("game.payment")` | [payment.lua](../src/lualib/game/payment.lua) |
 | `lua-utf8` 文本显示宽度/控制符校验与外部 HTTP 敏感词审核 | `require("game.text")` | [text.lua](../src/lualib/game/text.lua) |
-| Redis `SADD` 缓存占坑 + `players.name` 部分唯一索引四步改名 | `require("game.name_registry")` | [name_registry.lua](../src/lualib/game/name_registry.lua) |
+| 玩家改名与唯一名称校验 | `require("game.name_registry")` | [name_registry.lua](../src/lualib/game/name_registry.lua) |
 | Redis `MGET`/`MSETEX` 离线名片缓存与 MongoDB 索引回源 | `require("game.profile_cache")` | [profile_cache.lua](../src/lualib/game/profile_cache.lua) |
 
 ---
@@ -25,34 +25,34 @@
 
 ---
 
-## 二、支付验签与防重订单账本（`game.payment` + `orders`）
+<a id="gm-payment"></a>
+## 二、充值由外部 GM 后台管理，游戏服按通知发货
 
-支付发货严格遵循**“宁可少发不能多发，少发可发现可补发”**红线，严禁删除订单记录：
+**接入设计，尚未全链路实现。** 外部 GM 后台负责订单、支付结果确认、客服对账和补偿。仓库里的 `admin` 与 `login` 是游戏服组件，不能代替外部 GM 后台。
 
-1. **回调验签与解密**：
-   - `Payment.verify_callback` 支持 `hmac_sha256`、`rsa_sha256`、`ecdsa_sha256`（底层调用 `skynet_base` OpenSSL `helper.crypto.verify_pem`）；
-   - `Payment.decrypt_aes_gcm` 支持微信支付 v3 等渠道的 AES-GCM 认证解密。
-2. **三态防重状态机（`paid → claimed → done`）**：
-   - `record_paid` 通过 `$setOnInsert` 以渠道 `order_id` 为主键幂等落账 `status = "paid"`（金额强整数 `amount_cents`，严禁浮点）；
-   - `claim_for_delivery` 通过原子 `find_and_modify` 将 `paid → claimed`，全集群至多仅一次能抢占发货权；重复回调直接返回 `duplicate = true`；
-   - 发货**必须**与 GM 补发共用同一持久化幂等凭据（默认调 `.mail:send` 并固定 `biz_key = "order:" .. order_id`；因为超过 `stale_sec` 后，防止慢首发与 GM 补发重发全靠两路共享同一 `biz_key` 去重），成功后 `mark_done` 翻为终态 `done`（若 `mark_done` 失败或未命中，必须记错误并向 `.alert` 告警，绝不静默报成功）；
-   - 若发货中途抛错或进程被杀，订单留在 `claimed` 绝不回退 `paid`、绝不重发，并立即上报 `.alert`。
-3. **滞留对账与 GM 补发**：
-   - 运维可定期调用签名接口 `POST /gm/orders_stuck`（走 `orders` 集合 `(status, claimed_at)` 索引）发现超时滞留 `claimed`（或崩溃卡在 `reissuing`）订单；
-   - 人工核实未到账后调用 `POST /gm/order_reissue`：强制校验订单已超过 `stale_sec`（默认 60s，与在途首次发货互斥）且 `rewards` 非空（杜绝空邮件补发掩盖少发），再原子抢占 `claimed → reissuing`（杜绝多 GM 并发双补）并通过幂等 `biz_key = "order:" .. order_id` 个人邮件补发后翻为 `done`（写 `payment_reissued` 审计；发货 RPC 失败自动回退 `claimed` 供修复后重试）。
+| 步骤 | 发起方 → 接收方 | 职责 |
+| --- | --- | --- |
+| 1 | 游戏服 → GM 后台 | 按玩家和商品配置确定商品、金额与归属，向后台申请订单。金额用整数分。后台创建订单并返回订单号 |
+| 2 | 游戏服 → 客户端 → 支付 SDK | 客户端领取订单号，用该订单号发起支付 |
+| 3 | 客户端 → GM 后台 | 支付完成后通知后台。由后台确认支付结果，客户端消息不能触发游戏服发奖 |
+| 4 | GM 后台 → 游戏服 | 后台通知发货。游戏服验证通知来源、订单号、玩家、商品和金额，按订单号持久化防重，至多执行一次发货并返回实际结果 |
+| 5 | 客服 → GM 后台 | 出现漏单、部分到账或结果不明，客服按订单核实，确认缺失后从后台发起有记录的人工补偿 |
+
+- 游戏服只保留发货所需的凭证和审计。订单号与业务内容冲突时拒绝并告警。重复通知返回已知结果，处理中或结果未知不能当成已到账，也不能再发一次。超时、异常或回调没有明确成功时保留现场，不自动重试、回滚、扫描卡单或发补偿邮件。
+- 离线首发可用普通邮件。发信成功只能证明投递成功。邮件过期后订单防重仍须有效。充值漏发统一按[人工处置规则](reliability-and-defense-levels.md)处理，客服补偿关联原订单，禁止通过重新执行原订单补偿。
+- **接入边界**　[game.payment](../src/lualib/game/payment.lua) 按唯一订单号直接插入 `claimed`，核对玩家、渠道、商品、金额和奖励。首次明确插入成功才执行发货，回调明确返回 `true` 才标记 `done`。重复通知看状态，`claimed` 需要核实，不能仅凭接口调用成功认定已到账。[login](../../game/src/service/login/init.lua) 提供只读 `orders_stuck` 对账。外部 GM 后台的建单和发货通知入口待接入。
 
 ---
 
-## 三、文本校验（`game.text`）与缓存式唯一改名（`game.name_registry`）
+## 三、文本校验（`game.text`）与唯一改名（`game.name_registry`）
 
 - **轻量本地校验 + 外部 HTTP 敏感词（不维护本地词库）**：
   - `Text.validate` 基于 `skynet_base` 编译的 `lua-utf8` 执行 UTF-8 合法性、显示宽度（`utf8.width`，汉字计 2 / ASCII 计 1）、字符集检查，并拦截 ASCII/C1 控制符、零宽字符（`U+200B..200F`/`U+FEFF`）与 BiDi 双向排版欺骗字符（`U+202A..202E`/`U+2066..2069`）；
   - `Text.check_censor` 经 `.http_client` 异步调用外部风控接口（**必须在 `keyed_queue` 外执行**），超时按 `fail_policy`（`"open"` 或 `"closed"`）降级并向 `.alert` 上报去重告警。
-- **四步缓存式唯一改名（无额外 `pending` 落盘表、启动 0 全表扫描）**：
-  1. 合规校验、只读前置验卡（不扣费）与外部敏感词审核全放最前（队列外）；
-  2. Redis `SADD names:used <new_name>` 纯缓存占坑（挡多节点并发重名）；
-  3. 缓存未命中或 Redis 抖动时，走 MongoDB `players.name` 部分唯一索引（`partialFilterExpression = { name = { ["$type"] = "string" } }`）做 O(log N) 点查——既免去启动期全表扫描，又在 Redis 清库后自然按需回源预热缓存；
-  4. 最后入玩家 `keyed_queue` 复检扣改名卡、改 `player.name` 并立即 `$set` 落盘 `players.name`（若撞 MongoDB 唯一索引则调用 `rollback_fn` 退卡并保留缓存；非重名冲突失败则顺手 `SREM` 释放刚占的缓存坑位）。
+- **唯一改名流程（`game.name_registry` + `Player:rename`）**：
+  1. 队列外校验格式、是否同名、可选只读预检、外部敏感词与 `players.name` 唯一索引点查，均不修改状态。
+  2. 回到玩家串行队列复核当前玩家与改名卡余额，通过 `Player:rename` 将新名字、扣卡变更及已有脏模块随同一份正常增量存档提交，沿用 `players.name` 唯一索引兜底并发抢名。抢名或落盘失败时冲突名称自动清除，绝不混入后续普通存档。
+  3. 落盘成功后更新 `player.name` 并触发 `player_renamed` 事件（`EventBus` 隔离各监听异常）。榜单、名片等各自异步消费，允许局部不同步。扣卡后落盘失败或结果不明时写 `player_rename_failed` 审计与告警（含原名、目标名、扣卡状态与业务号），误扣由客服核实补卡，不自动退卡、不阻断后续普通存档或重登。
 
 ---
 

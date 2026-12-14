@@ -1,47 +1,58 @@
 local base_error = require("base_error")
+local bson_util = require("game.bson_util")
 local Text = require("game.text")
 local audit = require("game.audit")
+local alert = require("game.alert")
 
-local DEFAULT_REDIS_ADDR = ".redis"
 local DEFAULT_DB_ADDR = ".database"
-local DEFAULT_CACHE_KEY = "names:used"
 local DEFAULT_PLAYERS_COL = "players"
-local DEFAULT_RPC_TIMEOUT_TICKS = 300
+
+---@class game.NameRegistryCommitDetail
+---@field cost_applied boolean? 本次提交是否已执行扣卡（用于区分前置拒绝与扣卡后落盘失败）
+---@field unknown boolean? 扣卡或提交结果是否未知（需告警转人工核实）
+---@field old_name string? 队列内确认的原角色名
 
 ---@class game.NameRegistryOptions
+---@field biz_id string? 可选业务单号（写入改名审计与异常告警，便于人工核账）
 ---@field text_opts game.TextValidateOptions? 文本格式校验选项（默认 `charset = "name", min_width = 2, max_width = 16`）
----@field censor_opts game.TextCensorOptions? 可选外部敏感词审核配置（放队列外执行）
----@field precheck_fn (fun(): boolean, string?)? 前置只读资源检查（如查改名卡余额，绝不扣费）
----@field commit_fn fun(new_name: string): boolean, string? 在玩家 `keyed_queue` 内执行最终复检、扣改名卡与更新内存 `player.name`
----@field rollback_fn (fun())? 若 `commit_fn` 后立即 `$set` 落盘 `players.name` 撞唯一索引或失败时执行回滚（退回改名卡与内存旧名）
----@field old_name string? 原角色名（成功改名后如 `release_old_name == true` 可选从缓存移除）
----@field release_old_name boolean? 改名成功后是否从 Redis 缓存释放旧名（默认 `false`）
----@field cache_key string? Redis Set 键名（默认 `"names:used"`）
----@field redis_addr any? 默认 `".redis"`
+---@field censor_opts game.TextCensorOptions? 可选外部敏感词审核配置（在队列外执行）
+---@field precheck_fn (fun(): boolean, string?)? 可选队列外前置只读检查（如查改名卡余额，必须明确返回 `true` 才放行，绝不扣费）
+---@field old_name string? 原角色名（用于快速拦截同名及审计留痕）
+---@field run_in_queue (fun(fn: fun(): boolean, string?): boolean, string?)? 可选玩家串行队列包装（在 `keyed_queue` 内执行 `commit_fn`）
+---@field commit_fn fun(new_name: string): boolean, string?, game.NameRegistryCommitDetail? 在队列内复核状态、扣卡并随同一份正常玩家存档提交新名称（如 `player:rename(new_name, apply_cost_fn)`），必须明确返回 `true` 才算成功
 ---@field db_addr any? 默认 `".database"`
 ---@field players_collection string? 默认 `"players"`
 ---@field rpc table? 可选 RPC 依赖注入
----@field skip_db_persist boolean? 若 `commit_fn` 自行处理 `$set players.name` 可设 `true`（默认由本模块立即落盘 `players.name`）
+---@field audit_mod table?
+---@field alert_mod table?
 
 ---@class game.NameRegistry
 local NameRegistry = {}
 
----四步缓存式唯一改名流程（无额外 `pending` 落盘表、启动 0 全表扫描、资源消耗放最后）：
----1. **合规/外部敏感词/只读前置验卡放最前**（均在玩家 `keyed_queue` 外，不扣资源）；
----2. **Redis `SADD` 纯缓存占坑**（多节点防并发重名；Redis 不可用时平滑回源 MongoDB）；
----3. **缓存未命中按 `players.name` 部分唯一索引点查 MongoDB**（零全表扫描；命中则直接留在 Redis 缓存热起并拒绝）；
----4. **最后提交**：调用 `commit_fn`（在玩家串行队列内复检并扣改名卡 + 改 `player.name`）并立即 `$set` 落盘 `players.name`（撞唯一索引则自动触发 `rollback_fn` 绝不扣卡）。
+---@param log_action string
+---@param msg string
+local function log_failure_safe(log_action, msg)
+    local ok_log, log_mod = pcall(require, "log")
+    if ok_log and type(log_mod) == "table" and type(log_mod.failure) == "function" then
+        log_mod.failure("name_registry", log_action, msg)
+    end
+end
+
+---精简唯一改名流程（无 Redis 占坑锁、无多阶段预构造/回查、无异常禁存与自动退卡）：
+---1. **队列外前置校验**：格式校验、同名拦截、可选只读预检、外部 HTTP 敏感词审核及 `players.name` 唯一索引点查（均不修改状态）；
+---2. **队列内正常存档提交**：在玩家串行队列内调用 `commit_fn(new_name)`（如 `player:rename`），把新名称与扣卡及已有脏模块随同一份正常增量存档写入 MongoDB，由 `players.name` 唯一索引兜底抢名；
+---3. **事件通知与人工兜底**：提交成功后写 `player_rename` 审计，榜单与名片通过 `player_renamed` 事件异步跟随；若扣卡后落盘失败或结果不明，记 `player_rename_failed` 审计与告警供客服核实补卡，不自动退卡，不阻断后续普通存档或重登。
 ---@param player_id string
 ---@param new_name string
 ---@param opts game.NameRegistryOptions
 ---@return boolean ok
 ---@return string? err
 function NameRegistry.rename(player_id, new_name, opts)
-    assert(type(player_id) == "string" and player_id ~= "", "player_id 必须是非空字符串")
+    bson_util.assert_safe_string(player_id, "player_id")
     assert(type(opts) == "table", "opts 必须是 table")
     assert(type(opts.commit_fn) == "function", "name_registry 缺少 opts.commit_fn")
 
-    -- Step 1: 文本合规校验 -> 前置只读验卡 -> 外部 HTTP 敏感词审核（全程不扣资源、不锁队列）
+    -- Step 1: 队列外合规校验 -> 同名检查 -> 前置只读验卡 -> 外部 HTTP 敏感词审核
     local text_opts = opts.text_opts or {
         charset = "name",
         min_width = 2,
@@ -58,13 +69,16 @@ function NameRegistry.rename(player_id, new_name, opts)
 
     if type(opts.precheck_fn) == "function" then
         local pre_ok, pre_err = opts.precheck_fn()
-        if not pre_ok then
+        if pre_ok ~= true then
             return false, tostring(pre_err or "precheck_failed")
         end
     end
 
     if type(opts.censor_opts) == "table" then
-        local censor_opts = table.deep_copy(opts.censor_opts)
+        local censor_opts = {}
+        for k, v in pairs(opts.censor_opts) do
+            censor_opts[k] = v
+        end
         censor_opts.scene = censor_opts.scene or "nickname"
         censor_opts.player_id = censor_opts.player_id or player_id
         local allowed, censor_err = Text.check_censor(new_name, censor_opts)
@@ -74,90 +88,96 @@ function NameRegistry.rename(player_id, new_name, opts)
     end
 
     local rpc = opts.rpc or require("network.rpc")
-    local redis_addr = opts.redis_addr or DEFAULT_REDIS_ADDR
     local db_addr = opts.db_addr or DEFAULT_DB_ADDR
-    local cache_key = opts.cache_key or DEFAULT_CACHE_KEY
     local players_col = opts.players_collection or DEFAULT_PLAYERS_COL
+    local audit_mod = opts.audit_mod or audit
+    local alert_mod = opts.alert_mod or alert
 
-    -- Step 2: Redis SADD 纯缓存占坑（不落盘；仅在非重名冲突失败时顺手 SREM 释放，异常崩溃后重启/清缓存自然恢复）
-    local sadd_code, sadd_added
-    if type(rpc.call_timeout) == "function" then
-        sadd_code, sadd_added = rpc.call_timeout(redis_addr, DEFAULT_RPC_TIMEOUT_TICKS, "sadd", cache_key, new_name)
-    else
-        sadd_code, sadd_added = rpc.call(redis_addr, "sadd", cache_key, new_name)
-    end
-    local claimed_in_redis = false
-    if sadd_code == base_error.succ then
-        if sadd_added == 0 then
-            return false, "name_taken"
-        end
-        claimed_in_redis = true
-    end
-
-    local function release_claimed_in_redis()
-        if claimed_in_redis then
-            claimed_in_redis = false
-            if type(rpc.send) == "function" then
-                rpc.send(redis_addr, "srem", cache_key, new_name)
-            end
-        end
-    end
-
-    -- Step 3: 缓存未命中或 Redis 抖动 -> 走 players.name 部分唯一索引点查 MongoDB（启动 0 全表扫描）
+    -- Step 2: 走 players.name 部分唯一索引点查 MongoDB，前置拦截已知重名
     local find_code, existing = rpc.call(db_addr, "find_one", players_col, { name = new_name }, { player_id = 1 })
     if find_code ~= base_error.succ then
-        release_claimed_in_redis()
         return false, "name_lookup_failed"
     end
     if type(existing) == "table" then
         if existing.player_id == player_id then
             return false, "same_name"
         end
-        -- 保留 new_name 在 Redis 集合中自然预热缓存，后续同名请求不再打 DB。
         return false, "name_taken"
     end
 
-    -- Step 4: 最后入队复检扣卡、改名并立即 $set 落盘 players.name（唯一索引终极兜底）
-    local commit_ok, commit_err = opts.commit_fn(new_name)
-    if not commit_ok then
-        release_claimed_in_redis()
-        return false, tostring(commit_err or "commit_failed")
-    end
+    -- Step 3: 回到玩家串行队列内复核、扣卡并随正常增量存档提交（唯一索引兜底并发抢名）
+    local function commit_step()
+        local ok_call, commit_ok, commit_err, detail = xpcall(opts.commit_fn, debug.traceback, new_name)
+        local old_name = (type(detail) == "table" and type(detail.old_name) == "string" and detail.old_name)
+            or opts.old_name
+            or ""
+        local cost_applied = type(detail) == "table" and detail.cost_applied == true or false
 
-    if opts.skip_db_persist ~= true then
-        local upd_code, matched = rpc.call_no_timeout(
-            db_addr,
-            "update_fields",
-            players_col,
-            { player_id = player_id },
-            { name = new_name },
-            { upsert = false }
-        )
-        if upd_code ~= base_error.succ or matched ~= 1 then
-            if type(opts.rollback_fn) == "function" then
-                pcall(opts.rollback_fn)
-            end
-            if upd_code == base_error.call_fail then
-                -- 撞 MongoDB 唯一索引说明已被他人占用，保留在 Redis 缓存挡住后续请求。
-                return false, "name_taken"
-            end
-            release_claimed_in_redis()
-            return false, "persist_name_failed"
+        if ok_call and commit_ok == true then
+            audit_mod.emit("player_rename", {
+                player_id = player_id,
+                biz_id = opts.biz_id,
+                old_name = old_name,
+                new_name = new_name,
+                cost_applied = cost_applied,
+            })
+            return true, nil
         end
-    end
 
-    if opts.release_old_name == true and type(opts.old_name) == "string" and opts.old_name ~= "" then
-        if type(rpc.send) == "function" then
-            rpc.send(redis_addr, "srem", cache_key, opts.old_name)
+        local outcome = "failed"
+        local err_str
+        local need_alert = cost_applied
+        if not ok_call then
+            outcome = "exception_unknown"
+            err_str = tostring(commit_ok)
+            need_alert = true
+        elseif commit_ok ~= false then
+            outcome = "unknown"
+            err_str = tostring(commit_err or ("commit_invalid_return:" .. type(commit_ok)))
+            need_alert = true
+        else
+            err_str = tostring(commit_err or "rename_commit_failed")
+            if type(detail) == "table" and detail.unknown == true then
+                outcome = "unknown"
+                need_alert = true
+            end
         end
+
+        if need_alert then
+            local msg = string.format(
+                "改名提交失败或结果不明（不自动退卡，请按日志核实） player_id=%s biz_id=%s old_name=%s new_name=%s cost_applied=%s outcome=%s err=%s",
+                player_id,
+                tostring(opts.biz_id or ""),
+                old_name,
+                new_name,
+                tostring(cost_applied),
+                outcome,
+                err_str
+            )
+            audit_mod.emit("player_rename_failed", {
+                player_id = player_id,
+                biz_id = opts.biz_id,
+                old_name = old_name,
+                new_name = new_name,
+                cost_applied = cost_applied,
+                outcome = outcome,
+                error = err_str,
+            })
+            log_failure_safe("commit_failed", msg)
+            alert_mod.emit("name_registry", "commit_failed", msg, {
+                player_id = player_id,
+                biz_id = opts.biz_id,
+                outcome = outcome,
+            })
+        end
+
+        return false, err_str
     end
 
-    audit.emit("player_rename", {
-        player_id = player_id,
-        old_name = opts.old_name or "",
-        new_name = new_name,
-    })
-    return true, nil
+    if type(opts.run_in_queue) == "function" then
+        return opts.run_in_queue(commit_step)
+    end
+    return commit_step()
 end
 
 return NameRegistry

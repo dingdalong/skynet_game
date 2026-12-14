@@ -1081,16 +1081,32 @@ describe("player.player and migrations", function()
         assert.are.same({}, player:check_unsaved_mutations())
     end)
 
-    it("commit_save_snapshot 在 inbox.mark_done 失败时保留玩家档已落盘状态、不重发，重试跳过 update_fields 仅重试 mark_done", function()
+    it("玩家档落盘与附属操作解耦：inbox.mark_done 失败不误报改名失败、不阻断本批发信与卸载，普通发信留存应发审计", function()
         local done_mode = "throw"
         local update_calls = 0
         local done_calls = 0
+        local mail_sends = {}
+        local audits = {}
+        local alerts = {}
         local save_metrics = { ok = 0, fail = 0 }
 
         local scope = Scope.new({
-            skynet = { time = function() return 1700000000 end },
+            skynet = {
+                time = function() return 1700000000 end,
+                wait = function() end,
+                wakeup = function() end,
+            },
             log = { info = function() end, warn = function() end, failure = function() end },
-            ["game.audit"] = { emit = function() end },
+            ["game.audit"] = {
+                emit = function(ev, fields)
+                    audits[#audits + 1] = { event = ev, fields = table.deep_copy(fields) }
+                end,
+            },
+            ["game.alert"] = {
+                emit = function(tag, action, msg, meta)
+                    alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
+                end,
+            },
             ["game.inbox"] = {
                 mark_done = function(ids)
                     done_calls = done_calls + 1
@@ -1104,7 +1120,11 @@ describe("player.player and migrations", function()
                 end,
             },
             ["network.rpc"] = {
-                call_no_timeout = function(_addr, cmd)
+                call_no_timeout = function(addr, cmd, col, arg1)
+                    if addr == ".mail" and cmd == "send" then
+                        mail_sends[#mail_sends + 1] = { player_id = col, spec = table.deep_copy(arg1) }
+                        return base_error.succ, { _id = "M-" .. #mail_sends }
+                    end
                     if cmd == "update_fields" then
                         update_calls = update_calls + 1
                     end
@@ -1122,6 +1142,7 @@ describe("player.player and migrations", function()
         local player = Player:new({
             player_id = "100001",
             account = "alice",
+            name = "OldAlice",
             registry = reg,
             agent = {
                 _record_save = function(_, ok)
@@ -1135,40 +1156,64 @@ describe("player.player and migrations", function()
             config = make_config(),
         })
         assert.is_true(player:create_initial_doc())
+
+        -- 场景 1：同批存在已认领收件箱 + 普通模块待发邮件 + 改名，mark_done 抛错绝不误报改名失败或阻断本批邮件发送
         assert.are.equal(1, player:apply_claimed_inbox_ops({
             { _id = "op-done-1", player_id = "100001", kind = "demo_grant", payload = { count = 4 } },
         }))
+        player.modules.demo:send_mail_after_save({
+            biz_id = "mod-mail-1",
+            title = "普通模块奖励",
+            content = "hi",
+            attachments = { { id = 1001, count = 7 } },
+            source = "quest",
+        })
+        -- 普通模块入队即写 mail_queued 审计留存应发明细（不额外写库）
+        local queued_audit = nil
+        for _, a in ipairs(audits) do
+            if a.event == "mail_queued" and a.fields.biz_id == "mod-mail-1" then
+                queued_audit = a.fields
+            end
+        end
+        assert.is_not_nil(queued_audit)
+        assert.are.same({ { id = 1001, count = 7 } }, queued_audit.attachments)
+        assert.are.equal("quest", queued_audit.source)
 
-        -- 首次存盘：update_fields 成功推进 saved_rev，但 mark_done 抛错 -> 必须返回 false 并保留待 done ID
-        local ok1, err1 = player:flush_save()
-        assert.is_false(ok1)
-        assert.is_truthy(tostring(err1):find("mark_done rpc timeout", 1, true))
+        local ok_ren, err_ren = player:rename("NewAlice")
+        assert.is_true(ok_ren, tostring(err_ren))
+        assert.are.equal("NewAlice", player.name)
         assert.are.equal(1, update_calls)
         assert.are.equal(1, done_calls)
-        assert.are.equal(player.module_dirty_rev.demo, player.module_saved_rev.demo)
-        assert.is_true(player:has_dirty())
-        assert.are.equal(0, save_metrics.ok)
-        assert.are.equal(1, save_metrics.fail)
-
-        -- 第二次重试：mark_done 返回 false -> 跳过 update_fields，仍返回 false
-        done_mode = "false"
-        local ok2, err2 = player:flush_save()
-        assert.is_false(ok2)
-        assert.are.equal("mark_done rejected", err2)
-        assert.are.equal(1, update_calls)
-        assert.are.equal(2, done_calls)
-        assert.is_true(player:has_dirty())
-        assert.are.equal(0, save_metrics.ok)
-        assert.are.equal(2, save_metrics.fail)
-
-        -- 第三次重试恢复成功：仍跳过 update_fields，仅完成 mark_done 并清理脏状态
-        done_mode = "ok"
-        assert.is_true(player:flush_save())
-        assert.are.equal(1, update_calls)
-        assert.are.equal(3, done_calls)
+        assert.are.equal(1, #mail_sends)
+        assert.are.equal("mod-mail-1", mail_sends[1].spec.biz_id)
         assert.is_false(player:has_dirty())
+        assert.are.same({}, player.claimed_inbox_ids)
         assert.are.equal(1, save_metrics.ok)
-        assert.are.equal(2, save_metrics.fail)
+        assert.are.equal(0, save_metrics.fail)
+
+        local saw_done_fail = false
+        for _, a in ipairs(audits) do
+            if a.event == "inbox_done_failed" then
+                saw_done_fail = true
+                assert.are.same({ "op-done-1" }, a.fields.op_ids)
+                assert.is_truthy(tostring(a.fields.error):find("mark_done rpc timeout", 1, true))
+            end
+        end
+        assert.is_true(saw_done_fail)
+        assert.are.equal(1, #alerts)
+
+        -- 场景 2：mark_done 返回 false 同样不阻断玩家存盘，写 inbox_done_failed 审计与告警并清队
+        done_mode = "false"
+        assert.are.equal(1, player:apply_claimed_inbox_ops({
+            { _id = "op-done-2", player_id = "100001", kind = "demo_grant", payload = { count = 2 } },
+        }))
+        assert.is_true(player:flush_save())
+        assert.are.equal(2, update_calls)
+        assert.are.equal(2, done_calls)
+        assert.is_false(player:has_dirty())
+        assert.are.equal(2, save_metrics.ok)
+        assert.are.equal(0, save_metrics.fail)
+        assert.are.equal(2, #alerts)
     end)
 
     it("send_* 编码失败时不推进 head_sid、不清空回放环且不产生 sid 断层；matches_session 拒绝空会话", function()
@@ -1341,5 +1386,425 @@ describe("player.player and migrations", function()
         assert.are.equal(1, #replay)
         local f = assert(protocol.decode_frame(replay[1]))
         assert.are.equal("NewDayPush", protocol.name_of(f.id))
+    end)
+
+    it("S-24/S-23/S-05 与回调语义：部分完成核对、交错存档一次发信、正常增量改名与显式错误拦截", function()
+        local wall_now = 1710000000
+        local audits = {}
+        local alerts = {}
+        local mail_sends = {}
+        local db_updates = {}
+        local db_docs = {}
+        local on_update_hook = nil
+        local fail_next_mail = false
+
+        local scope = Scope.new({
+            skynet = {
+                time = function() return wall_now end,
+                wait = function() end,
+                wakeup = function() end,
+            },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.audit"] = {
+                emit = function(ev, fields)
+                    audits[#audits + 1] = { event = ev, fields = table.deep_copy(fields) }
+                end,
+            },
+            ["game.alert"] = {
+                emit = function(tag, action, msg, meta)
+                    alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
+                end,
+            },
+            ["game.inbox"] = {
+                mark_done = function(ids)
+                    -- 故意模拟部分匹配：预期 2 条实际仅更新 1 条
+                    return 1, #ids
+                end,
+            },
+            ["network.rpc"] = {
+                call_no_timeout = function(addr, cmd, col, arg1, arg2)
+                    if addr == ".mail" and cmd == "send" then
+                        if fail_next_mail then
+                            fail_next_mail = false
+                            return base_error.timeout
+                        end
+                        mail_sends[#mail_sends + 1] = { player_id = col, spec = table.deep_copy(arg1) }
+                        return base_error.succ, { _id = "M-" .. #mail_sends }
+                    end
+                    if cmd == "insert" and col == "players" then
+                        db_docs[arg1.player_id] = table.deep_copy(arg1)
+                        return base_error.succ, 1
+                    end
+                    if cmd == "update_fields" and col == "players" then
+                        db_updates[#db_updates + 1] = table.deep_copy(arg2)
+                        if on_update_hook then
+                            local code, matched = on_update_hook(arg1, arg2)
+                            if code ~= nil then
+                                return code, matched
+                            end
+                        end
+                        local d = db_docs[arg1.player_id]
+                        if d then
+                            for k, v in pairs(arg2) do
+                                local mod_name = k:match("^modules%.(.+)$")
+                                if mod_name then
+                                    d.modules = d.modules or {}
+                                    d.modules[mod_name] = table.deep_copy(v)
+                                else
+                                    d[k] = table.deep_copy(v)
+                                end
+                            end
+                        end
+                        return base_error.succ, 1
+                    end
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+            ["player.migrations"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local PlayerModule = require("player.module")
+        local class = require("class")
+
+        -- 构造带双模块（demo + bag）的注册表，验证改名时不拆写其他脏模块及 on_inbox 传递语义
+        local BagMod = setmetatable(class(), { __index = PlayerModule })
+        BagMod.name = "bag"
+        function BagMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.rename_cards = 2
+            self.inbox_mode = "pass"
+            self.inbox_calls = 0
+        end
+
+        function BagMod:load(data)
+            self.rename_cards = type(data) == "table" and data.rename_cards or 2
+        end
+
+        function BagMod:dump()
+            return { rename_cards = self.rename_cards }
+        end
+
+        function BagMod:on_inbox(op)
+            if op.kind ~= "test_cb" then
+                return false
+            end
+            self.inbox_calls = self.inbox_calls + 1
+            if self.inbox_mode == "pass_false" then
+                return false
+            end
+            if self.inbox_mode == "pass_nil" then
+                return nil
+            end
+            if self.inbox_mode == "fail_false_err" then
+                return false, "bag_bad_false"
+            end
+            if self.inbox_mode == "fail_nil_err" then
+                return nil, "bag_bad_nil"
+            end
+            if self.inbox_mode == "throw" then
+                error("bag_boom")
+            end
+            return true
+        end
+
+        local CatchMod = setmetatable(class(), { __index = PlayerModule })
+        CatchMod.name = "catcher"
+        function CatchMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.handled = 0
+        end
+
+        function CatchMod:on_inbox(op)
+            if op.kind == "test_cb" then
+                self.handled = self.handled + 1
+                return true
+            end
+            return false
+        end
+
+        local demo_cls = require("player.modules.demo")
+        local reg = Registry.build({ demo_cls, BagMod, CatchMod }, protocol)
+        local player = Player:new({
+            player_id = "100001",
+            account = "alice",
+            name = "InitAlice",
+            registry = reg,
+            config = make_config(),
+        })
+        assert.is_true(player:create_initial_doc())
+        assert.is_nil(db_docs["100001"].outbox) -- 严禁持久化 players.outbox
+        assert.are.equal("InitAlice", db_docs["100001"].name)
+
+        -- 1. S-24：inbox mark_done 部分匹配 -> 记 inbox_done_partial（而非 inbox_done）并告警，且不重复应用
+        local applied = player:apply_claimed_inbox_ops({
+            { _id = "op-a", player_id = "100001", kind = "demo_grant", payload = { count = 2 } },
+            { _id = "op-b", player_id = "100001", kind = "demo_grant", payload = { count = 3 } },
+        })
+        assert.are.equal(2, applied)
+        assert.is_true(player:flush_save())
+        assert.are.same({}, player.claimed_inbox_ids)
+
+        local saw_partial, saw_done = false, false
+        for _, a in ipairs(audits) do
+            if a.event == "inbox_done_partial" then
+                saw_partial = true
+                assert.are.equal(2, a.fields.expected)
+                assert.are.equal(1, a.fields.updated)
+            elseif a.event == "inbox_done" then
+                saw_done = true
+            end
+        end
+        assert.is_true(saw_partial)
+        assert.is_false(saw_done)
+        assert.is_true(#alerts >= 1)
+
+        -- 2. S-23：两轮异步存档交错时邮件不提前发；普通发信零额外清队列写库；失败/超时后后续存档与重登均不再发
+        db_updates = {}
+        mail_sends = {}
+        audits = {}
+        alerts = {}
+
+        player.modules.demo.echo_count = 10
+        player.modules.demo:mark_dirty()
+        player:queue_pending_mail({
+            biz_id = "batch-1",
+            title = "批次1邮件",
+            content = "c1",
+            attachments = { { id = 1, count = 1 } },
+            source = "overflow",
+        })
+        local snap1 = assert(player:begin_async_save())
+        -- 模拟 Save 1 在途写库期间，玩家发生第二笔变更并暂存 batch-2 邮件
+        on_update_hook = function()
+            on_update_hook = nil
+            player.modules.demo.echo_count = 20
+            player.modules.demo:mark_dirty()
+            player:queue_pending_mail({
+                biz_id = "batch-2",
+                title = "批次2邮件",
+                content = "c2",
+                attachments = { { id = 1, count = 2 } },
+                source = "overflow",
+            })
+            return nil
+        end
+        assert.is_true(player:commit_save_snapshot(snap1))
+        -- Save 1 仅执行 1 次 DB 写（无 outbox 字段、无清队列二次写库），且只发了 batch-1，绝未提前发 batch-2
+        assert.are.equal(1, #db_updates)
+        assert.is_nil(db_updates[1].outbox)
+        assert.are.equal(1, #mail_sends)
+        assert.are.equal("batch-1", mail_sends[1].spec.biz_id)
+        assert.are.equal(1, #player.pending_mails)
+        assert.are.equal("batch-2", player.pending_mails[1].biz_id)
+
+        -- Save 2 落盘 batch-2 后仅再写 1 次 DB 并发送 batch-2 一次
+        assert.is_true(player:flush_save())
+        assert.are.equal(2, #db_updates)
+        assert.are.equal(2, #mail_sends)
+        assert.are.equal("batch-2", mail_sends[2].spec.biz_id)
+        assert.are.equal(0, #player.pending_mails)
+        assert.is_false(player:has_dirty())
+
+        -- 首次发信超时/失败：留痕告警，且已从内存取走，后续存盘与重登均不再发
+        player.modules.demo.echo_count = 21
+        player.modules.demo:mark_dirty()
+        player:queue_pending_mail({
+            biz_id = "fail-once-3",
+            title = "超时邮件",
+            content = "c3",
+            attachments = { { id = 1, count = 3 } },
+            source = "overflow",
+        })
+        fail_next_mail = true
+        assert.is_true(player:flush_save())
+        assert.are.equal(3, #db_updates)
+        assert.are.equal(2, #mail_sends) -- 失败未增加成功数
+        assert.are.equal(0, #player.pending_mails)
+        local saw_dispatch_fail = false
+        for _, a in ipairs(audits) do
+            if a.event == "mail_dispatch_failed" and a.fields.biz_id == "fail-once-3" then
+                saw_dispatch_fail = true
+            end
+        end
+        assert.is_true(saw_dispatch_fail)
+
+        -- 再次存盘及重新加载存档：绝不再重发 fail-once-3
+        player.modules.demo.echo_count = 22
+        player.modules.demo:mark_dirty()
+        assert.is_true(player:flush_save())
+        assert.are.equal(2, #mail_sends)
+
+        local reloaded = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config(),
+        })
+        assert.is_true(reloaded:load(db_docs["100001"]))
+        assert.are.equal(0, #reloaded.pending_mails)
+        assert.is_true(reloaded:flush_save())
+        assert.are.equal(2, #mail_sends)
+
+        -- 存档失败时：未发出的待发邮件留在内存，随脏数据重存成功后才发出一次
+        player.modules.demo.echo_count = 23
+        player.modules.demo:mark_dirty()
+        player:queue_pending_mail({
+            biz_id = "save-fail-4",
+            title = "先落盘再发",
+            content = "c4",
+            attachments = { { id = 1, count = 4 } },
+            source = "overflow",
+        })
+        on_update_hook = function()
+            on_update_hook = nil
+            return base_error.call_fail, 0
+        end
+        assert.is_false(player:flush_save())
+        assert.are.equal(2, #mail_sends)
+        assert.are.equal(1, #player.pending_mails)
+        assert.is_true(player:flush_save())
+        assert.are.equal(3, #mail_sends)
+        assert.are.equal("save-fail-4", mail_sends[3].spec.biz_id)
+        assert.are.equal(0, #player.pending_mails)
+
+        -- 3. S-05：改名与扣卡随同一份正常增量存档提交，另一脏模块不拆写；榜单监听异常或抢名冲突后均不影响后续存档与重登
+        db_updates = {}
+        local rename_events = {}
+        local board_listener = {
+            on_renamed = function(_, ev)
+                rename_events[#rename_events + 1] = ev
+                error("simulated leaderboard offline")
+            end,
+        }
+        player:on_event("player_renamed", board_listener, "on_renamed")
+
+        -- 同时弄脏另一个模块 demo，改名时扣 bag 改名卡：必须合并为同 1 次 update_fields
+        player.modules.demo.echo_count = 77
+        player.modules.demo:mark_dirty()
+        local ok_ren, err_ren, det_ren = player:rename("DragonOne", function()
+            player.modules.bag.rename_cards = player.modules.bag.rename_cards - 1
+            player.modules.bag:mark_dirty()
+            return true
+        end)
+        assert.is_true(ok_ren, tostring(err_ren))
+        assert.is_true(det_ren.cost_applied)
+        assert.are.equal("DragonOne", player.name)
+        assert.are.equal(1, #db_updates) -- 单次正常增量提交，未拆写 demo 与 bag
+        assert.are.equal("DragonOne", db_updates[1].name)
+        assert.are.equal(77, db_updates[1]["modules.demo"].echo_count)
+        assert.are.equal(1, db_updates[1]["modules.bag"].rename_cards)
+        assert.are.equal(1, #rename_events)
+        assert.are.equal("InitAlice", rename_events[1].old_name)
+        assert.are.equal("DragonOne", rename_events[1].new_name)
+
+        -- 模拟并发抢名撞唯一索引（E11000 -> call_fail）：
+        -- 不自动退卡、不修改 player.name、且冲突名称绝不混入后续正常存档与重登
+        db_updates = {}
+        on_update_hook = function()
+            on_update_hook = nil
+            return base_error.call_fail, 0
+        end
+        local ok_race, _, det_race = player:rename("RaceTaken", function()
+            player.modules.bag.rename_cards = player.modules.bag.rename_cards - 1
+            player.modules.bag:mark_dirty()
+            return true
+        end)
+        assert.is_false(ok_race)
+        assert.is_true(det_race.cost_applied)
+        assert.are.equal("DragonOne", player.name)
+        assert.are.equal(0, player.modules.bag.rename_cards) -- 保留已扣卡事实，不自动退卡
+        assert.are.equal("RaceTaken", db_updates[1].name)
+
+        -- 后续普通存档必须正常成功且不再携带冲突名称 RaceTaken
+        player.modules.demo.echo_count = 88
+        player.modules.demo:mark_dirty()
+        assert.is_true(player:flush_save())
+        assert.are.equal(2, #db_updates)
+        assert.is_nil(db_updates[2].name)
+        assert.are.equal(88, db_updates[2]["modules.demo"].echo_count)
+        assert.are.equal(0, db_updates[2]["modules.bag"].rename_cards)
+
+        -- 重登加载正常恢复，绝不卡死
+        local relog_after_race = Player:new({
+            player_id = "100001",
+            account = "alice",
+            registry = reg,
+            config = make_config(),
+        })
+        assert.is_true(relog_after_race:load(db_docs["100001"]))
+        assert.are.equal("DragonOne", relog_after_race.name)
+        assert.are.equal(88, relog_after_race.modules.demo.echo_count)
+        assert.are.equal(0, relog_after_race.modules.bag.rename_cards)
+
+        -- 4. 回调与迁移返回语义：区分未处理、失败（false/nil+err/抛错）和成功（无返回值/true）
+        local Mig = require("player.migrations")
+        local ok_m_ok, applied_m_ok = Mig.apply(player, {
+            { id = "m_void", fn = function() end },
+            { id = "m_true", fn = function() return true end },
+        })
+        assert.is_true(ok_m_ok)
+        assert.are.equal(2, applied_m_ok)
+        assert.is_true(player.applied_migrations["m_void"])
+        assert.is_true(player.applied_migrations["m_true"])
+
+        local ok_m_false, applied_mf, failed_mf = Mig.apply(player, {
+            { id = "m_ret_false",   fn = function() return false, "bad_state" end },
+            { id = "m_after_false", fn = function() end },
+        })
+        assert.is_false(ok_m_false)
+        assert.are.equal(0, applied_mf)
+        assert.are.equal("m_ret_false", failed_mf)
+        assert.is_nil(player.applied_migrations["m_ret_false"])
+        assert.is_nil(player.applied_migrations["m_after_false"])
+
+        local ok_m_nil, applied_mn, failed_mn, err_mn = Mig.apply(player, {
+            { id = "m_ret_nil_err", fn = function() return nil, "nil_failure" end },
+            { id = "m_after_nil",   fn = function() end },
+        })
+        assert.is_false(ok_m_nil)
+        assert.are.equal(0, applied_mn)
+        assert.are.equal("m_ret_nil_err", failed_mn)
+        assert.are.equal("nil_failure", err_mn)
+        assert.is_nil(player.applied_migrations["m_ret_nil_err"])
+        assert.is_nil(player.applied_migrations["m_after_nil"])
+
+        -- on_inbox：return false / return nil 表示未认领并交给下个模块；return false,err / nil,err / 抛错立即中止，绝不传给下个模块
+        player.modules.bag.inbox_mode = "pass_false"
+        local app1, fail1 = player:apply_claimed_inbox_ops({ { _id = "cb-1", kind = "test_cb" } })
+        assert.are.equal(1, app1)
+        assert.are.equal(0, #fail1)
+        assert.are.equal(1, player.modules.catcher.handled)
+
+        player.modules.bag.inbox_mode = "pass_nil"
+        local app2, fail2 = player:apply_claimed_inbox_ops({ { _id = "cb-2", kind = "test_cb" } })
+        assert.are.equal(1, app2)
+        assert.are.equal(0, #fail2)
+        assert.are.equal(2, player.modules.catcher.handled)
+
+        player.modules.bag.inbox_mode = "fail_false_err"
+        local app3, fail3 = player:apply_claimed_inbox_ops({ { _id = "cb-3", kind = "test_cb" } })
+        assert.are.equal(0, app3)
+        assert.are.equal(1, #fail3)
+        assert.matches("bag_bad_false", fail3[1].error)
+        assert.are.equal(2, player.modules.catcher.handled)
+
+        player.modules.bag.inbox_mode = "fail_nil_err"
+        local app4, fail4 = player:apply_claimed_inbox_ops({ { _id = "cb-4", kind = "test_cb" } })
+        assert.are.equal(0, app4)
+        assert.are.equal(1, #fail4)
+        assert.matches("bag_bad_nil", fail4[1].error)
+        assert.are.equal(2, player.modules.catcher.handled)
+
+        player.modules.bag.inbox_mode = "throw"
+        local app5, fail5 = player:apply_claimed_inbox_ops({ { _id = "cb-5", kind = "test_cb" } })
+        assert.are.equal(0, app5)
+        assert.are.equal(1, #fail5)
+        assert.matches("bag_boom", fail5[1].error)
+        assert.are.equal(2, player.modules.catcher.handled)
     end)
 end)

@@ -69,7 +69,7 @@ local chunk = load(source, "@" .. path, "t", {})
 
 ## 二、离线/延迟操作收件箱（`game.inbox` + `pending_ops`）
 
-需要静默生效的离线变更通过 `game.inbox` 写入 MongoDB `pending_ops`，仅用 `game.push` 或 `player_call.send` 会在离线时丢失。采用至多一次原子认领（`pending → claimed → done | failed`），记录只由 TTL 清理。离线奖励按唯一业务来源幂等写入普通邮件，绑定玩家存档的发信及背包溢出走 `players.outbox`。增益必须持久化防重、可审计、可对账补发。
+需要静默生效的离线变更通过 `game.inbox` 写入 MongoDB `pending_ops`，采用至多一次原子认领（`pending → claimed → done | failed`），记录只由 TTL 清理。离线奖励走[普通邮件](gameplay-core.md)，背包溢出在对应玩家存档成功后只发一次。不能用静默收件箱代替邮件重投。
 
 ### 2.1 数据模型与索引
 
@@ -117,4 +117,4 @@ sequenceDiagram
    - 崩溃与对账语义：
      - **`claim_next` 前崩溃**：仍为 `"pending"`，下次上线正常认领；
      - **认领后、玩家存档前崩溃**时条目停留在 `claimed`，不再自动认领。通过签名接口 `POST /gm/inbox_stuck`（`Inbox.list_stuck`）排查滞留 `claimed`（默认超过 60 秒）及 `failed` 条目。结合业务凭证、玩家存档和审计确认缺失后再按授权补发。仅凭 `inbox_applied` 只能确认内存处理，不能判定落盘。
-     - **玩家存档后、标记完成前崩溃或网络失败**时，存档已生效，条目可能仍为 `claimed`。不要重复应用。在线时后续存盘可重试 `mark_done`。缺少 `inbox_done` 也不能推断存档失败。
+     - **玩家存档后、标记完成前崩溃或网络失败**时，存档已生效，条目可能仍为 `claimed`，绝不重复应用；`commit_save_snapshot()` 写 `inbox_done_failed` 审计与告警交人工按 `inbox_stuck` 核实，不为此阻断改名、本批发信或玩家卸载，缺少 `inbox_done` 也不能推断存档失败。

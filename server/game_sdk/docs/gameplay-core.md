@@ -1,6 +1,6 @@
 # 玩法核心基础包（UUID、经济、纯整数掉落、个人邮件、条件引擎与告警）
 
-本手册说明 Phase 1 引入的游戏公共玩法基础件：实体 UUID（`game.uuid`）、惰性配额与冷却（`game.quota` / `game.cooldown`）、动态开服时间（`game.server_meta`）、声明式条件进度引擎（`game.condition`）、道具合并与纯整数掉落（`game.item_util` / `game.drop`）、个人邮件（`game.mail` / `.mail`）、三段式事务经济门面（`game.economy`）及节点级去重告警（`game.alert` / `.alert`）。
+本手册说明 Phase 1 引入的游戏公共玩法基础件：实体 UUID（`game.uuid`）、惰性配额与冷却（`game.quota` / `game.cooldown`）、动态开服时间（`game.server_meta`）、声明式条件进度引擎（`game.condition`）、道具合并与纯整数掉落（`game.item_util` / `game.drop`）、个人邮件（`game.mail` / `.mail`）、经济操作（`game.economy`）及节点级去重告警（`game.alert` / `.alert`）。
 
 ## 能力与源码入口
 
@@ -13,21 +13,37 @@
 | 声明式条件进度引擎（挂接 `Player.events`，支持热修） | `require("game.condition")` | [condition.lua](../src/lualib/game/condition.lua) |
 | 道具列表去重合并、正整数校验与 64 位防溢出 | `require("game.item_util")` | [item_util.lua](../src/lualib/game/item_util.lua) |
 | 纯整数掉落（万分比独立概率 + `datacheck` 预计算前缀和二分） | `require("game.drop")` | [drop.lua](../src/lualib/game/drop.lua) |
-| 个人邮件逻辑库（`biz_key` 幂等发送、原子领奖、列表与已读） | `require("game.mail")` | [mail.lua](../src/lualib/game/mail.lua) |
+| 个人邮件（一次发送、原子领奖、列表与已读） | `require("game.mail")` | [mail.lua](../src/lualib/game/mail.lua) |
 | 节点个人邮件服务（`.mail`，O(1) 指标） | `mail` 服务 | [service/mail/init.lua](../src/service/mail/init.lua) |
-| 三段式事务经济门面（合并 → 校验 → 执行 + 审计 + 溢出邮发） | `require("game.economy")` | [economy.lua](../src/lualib/game/economy.lua) |
+| 经济操作（合并 → 校验 → 执行 + 审计 + 溢出邮发） | `require("game.economy")` | [economy.lua](../src/lualib/game/economy.lua) |
 | 节点级去重告警安装器与主动上报门面 | `require("game.alert")` | [alert.lua](../src/lualib/game/alert.lua) |
 | 节点级去重与限流告警服务（`.alert`，60s FNV-1a 指纹窗口） | `alert` 服务 | [service/alert/init.lua](../src/service/alert/init.lua) |
 
 ---
 
+<a id="uuid-lifetime"></a>
 ## 一、ID 分工：对外短 ID（`game.id`）vs 内部实体 UUID（`game.uuid`）
 
 - **`game.id`**：专供对外展示的短数字 ID（如 `player_id`、未来 `guild_id`），默认号段已调大至 `1000`，减少 `counters` 集合访问频率。
-- **`game.uuid`**：专供海量内部实体（道具实例、邮件、订单、战报等），采用 63 位正整数布局 `[30b 秒级相对时间戳 | 16b worker_id | 17b 同秒序号]` 并编码为 13 位定长 Crockford Base32（字典序单调递增）：
-  1. **严格物理墙钟**：永远读取 `os.time()`，完全不受测试环境 `game.clock` 调表影响。
-  2. **时钟回拨保护**：物理时钟倒退时停留在 `last_ts` 递增 `seq`（满 `131071` 顺延至 `last_ts + 1`），绝不撞号、绝不阻塞协程。
-  3. **启动领一次 `worker_id`**：服务 `init()` 调用 `uuid.init()` 向 MongoDB `counters`（`_id = "uuid_worker_id"`）原子领一次 `next_id % 65536`，1 秒内快重启拿到不同 `worker_id` 零碰撞，运行期 **0 DB、0 让出**。
+- **`game.uuid`** 用于道具实例、邮件、战报等内部实体。发号使用物理时间，不受游戏调表影响，运行期不查数据库。仅在需要实体 ID 时取号，普通邮件的 ID 由邮件服务分配，经济库无需再为重投预生成一个 ID。
+
+### UUID 容量与节点内发号（重构目标）
+
+使用 64 位有符号整数的低 63 位，保留 13 位定长 Crockford Base32 表示。
+
+| 字段 | 位数 | 含义 |
+| --- | ---: | --- |
+| `time_stamp` | 30 | 相对物理秒，跨度约 34 年 |
+| `fix_id` | 16 | 同一唯一性范围内按稳定节点名分配的固定编号，从 1 到 65,535 |
+| `sequence` | 17 | 同一节点、同一时间戳下所有服务共享的序号，最大值 131,071 |
+
+**容量按节点规划。** 新节点名首次登记时原子分配编号并保存映射，重启复用。一个节点增加 Agent、Mail 或其他服务不消耗额外编号。禁止按服务分配固定编号、从序列中切位给服务，或在编号耗尽时截断回绕。按每节点 16 个 Agent 和 1 个 Mail 估算，按服务分配只能覆盖 3,855 个这样的节点，按节点分配可覆盖 65,535 个。这里计算的是累计登记的不同节点名，重启次数不占额度。
+
+**节点内统一分配序号与简单防撞。** 每个节点一个 `.uuid_mgr` 发号服务，所有调用方共享同一份真实物理时间与序列状态，支持 `gen(N)` 单次本地 RPC 批取。当前秒序列耗尽时等待进入下一个真实自然秒，禁止透支未来时间戳。依托“同一节点不并发多实例”的部署约束，`.uuid_mgr` 初始化时等待进入下一个自然秒再开始发号，无需同时要求 Docker 延时，**不引入**持久化上次发号时间、时间租约、实例代际号、额外分布式锁或运行期 DB/Redis 协调；运行期检测到真实时钟回拨时简单等待或拒绝发号并告警。
+
+**验证边界。** 检查不同节点名分配不同编号、同名重启复用、扩缩服务不占新编号、并发单取和批取不重复、编号越界明确报错、初始化与序列耗尽等待下一自然秒不透支未来时间。节点映射不能因缓存清理而被重新分配给其他节点。
+
+**当前实现差距。** [uuid.lua](../src/lualib/game/uuid.lua#L147) 在每个生成器初始化时递增 MongoDB 的 `uuid_worker_id`，取低 16 位。不同服务和重启都会消耗编号。当前 `gen(N)` 在本地循环生成。迁移时同时调整编号归属和序列分配，只改成共用一个编号会让独立生成器产生相同的 ID。
 
 ---
 
@@ -42,27 +58,25 @@
 
 ---
 
-## 三、三段式事务经济（`game.economy`）、纯整数掉落（`game.drop`）与个人邮件（`.mail`）
+## 三、经济操作（`game.economy`）、纯整数掉落（`game.drop`）与个人邮件（`.mail`）
 
-1. **三段式经济事务（`Coalesce → Validate → Apply`）**：
-   - **Coalesce**：经 `game.item_util.normalize` 合并重复 `id` 并拦截浮点、非正数与 64 位溢出，彻底堵死“拆多条同 `id` 绕过余额校验”漏洞。
-   - **Validate**：全量前置校验余额、背包容量与入包后 64 位防溢出，失败原子返回零修改。
-   - **Apply**：扣费与直接入包全程受 `xpcall` + 快照/逆向回滚保护，零半扣半发；成功后强制写入 `economy_change` 审计日志并触发 `economy_changed` / `item_consumed` / `item_gained` 事件。
-2. **通用持久化玩家发件箱（`players.outbox`）与背包溢出（零第二套表、零刷物、零丢物）**：
-   - `overflow_mode = "mail"`（默认）或业务模块调用 `self:send_outbox_mail(...)` 时，先经 `Mail.validate_spec` 强校验标题/正文/附件/BSON 合法性（非法参数前置拒绝，绝不污染存档），随后写入 `player.outbox` 并触发本轮结束后立刻异步存盘；
-   - `players.outbox` 随本次玩家档的货币/道具变更在**同一次 MongoDB `$set`** 中原子落盘；
-   - 仅当 `Player:commit_save_snapshot` 确认 `players` 落盘成功后，才按幂等 `biz_key` 调用 `.mail:send` 写入 `mails` 集合、记录 `outbox_mail_dispatched` 审计并从内存移除（下一次存盘清理 `players.outbox`）：
-     - 落盘前崩溃：扣费与 `outbox` 均未落库、邮件未发出 → **零刷物**；
-     - 落盘后、发邮件前崩溃：待发记录已持久化在 `players.outbox`，玩家下次登录加载时自动幂等补发 → **零丢物**；
-     - 单封发信遇到 `.mail` 故障：记录 `log.failure` + `.alert` 告警并留在 `outbox` 等待重试，**绝不阻塞玩家后续正常存档与卸载**。
-   - 主动开箱/购买也可选择 `overflow_mode = "reject"`，背包满时直接提示清理。
+遵守[防御分级与人工处置](reliability-and-defense-levels.md)：
+
+1. **扣减和发放**
+   - 购买、结算、领奖各自检查已有业务记录。经济库合并相同道具，校验参数、余额、容量、整数范围及逐项数量守恒。溢出策略为 `reject` 时在扣费前拒绝，为 `mail` 时先校验附件。
+   - 按序扣减、入包、标脏。`apply_cost` 与 `apply_grant` 明确返回 `true` 才继续。失败立即停止，保留已有变更并记录应扣、实扣、应发、已确认和未知项，不回滚、不退款、不重跑。
+2. **发信只尝试一次**
+   - 不依赖玩家档的离线奖励，业务源头确认后直接发一次普通邮件。与玩家档绑定的邮件（含溢出）先记应发明细，随对应存档批次在内存中暂存。该批扣减等变更明确落盘后，取走本批待发内容并调用一次 `.mail`。在途存档之后新增的邮件不能提前发。
+   - 存档失败保留脏数据，尚未发出的邮件可随对应变更保存成功后首次发送。已尝试发送的邮件无论结果如何都不再投递。没有持久化发件箱、重登扫描、重投时间窗、清队列二次写库或自动补偿。
+   - 按业务号记录玩家、来源、附件和已知结果。允许落盘后发信前崩溃导致漏发，客服核实缺口后从外部 GM 后台补偿。发送超时记为未知。投递、认领、入包是不同结果。
+   - `Mail.list` 使用 `before_created_at` 和 `before_id` 翻页，可选 `unclaimed_only`。同秒多封邮件也要能翻到。
 3. **纯整数掉落（`game.drop`）**：
    - 强约束配表禁用浮点数，独立概率统一万分比整数（`10000 = 100%`）；`datacheck` 期调用 `Drop.compile_table(data, get_table("item"))` 强断言 `math.type == "integer"` 并预计算互斥权重整数前缀和写入 `sharetable`。
    - 运行期 `Drop.roll(datatable.get("drop")[id])` 零浮点、零缓存，互斥权重走 O(log N) 二分查找，局部热更瞬间生效。
 4. **个人邮件（`mails` + `.mail`）**：
    - 覆盖运营补偿、活动/排行发奖、好友赠礼、离线支付发货与背包溢出；
-   - 发送带 `biz_key` 走 MongoDB 部分唯一索引 + `$setOnInsert` 幂等防重；
-   - 领取时严格先用 `find_and_modify` 原子翻 `claimed = true` 并写 `mail_claimed` 审计，再发奖入包。
+   - 发奖来源用已有订单或领取记录防止重复触发。邮件 ID 或业务号用来查账，普通发信不要求额外的去重查询、冲突回读或永久凭证。列表和领取按服务端时间判断是否过期，允许秒级边界误差。MongoDB TTL 负责清理，不能仅靠文档是否还存在判断是否可领。
+   - 领取时严格先用 `find_and_modify` 原子翻 `claimed = true` 并写 `mail_claimed` 审计，再发奖入包。认领成功不证明入包成功，不能据此断定已到账。
 
 ---
 

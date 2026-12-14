@@ -68,9 +68,11 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 
 ---
 
-## 三、15 条内置服级 GM 命令清单
+## 三、14 条内置服级 GM 命令清单（当前实现）
 
-`game` 节点的 `.login` 服务在启动期通过 `game.gm` 注册了全部 15 条服级命令，经 `POST /gm/<command>` 调用，每次执行无论成功或失败均由 `game.gm:execute_server` 自动记录 `audit` 审计事件：
+> 内置命令属于游戏服。充值缺口由客服在外部 GM 后台核账补偿，详见[充值职责](external-and-commerce.md#gm-payment)；游戏服不提供充值补发入口，仅保留只读滞留订单查询供对账。
+
+`game` 节点的 `.login` 服务在启动期通过 `game.gm` 注册了全部 14 条服级命令，经 `POST /gm/<command>` 调用，每次执行无论成功或失败均由 `game.gm:execute_server` 自动记录 `audit` 审计事件：
 
 | # | 命令名 | 请求体 JSON 参数 | 行为与结果 |
 | --- | --- | --- | --- |
@@ -87,8 +89,7 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | 11 | `player_cmd` | `{ player_id, command, args? }` | 路由到目标 `agent:player_gm` 对在线/宽限期玩家执行模块注册的 `module.gm` 命令（支持 `"cmd"` 或 `"<mod>.<cmd>"`） |
 | 12 | `inbox_enqueue` | `{ player_id, kind, id?, payload?, ttl_sec? }` | 调用 `game.inbox.enqueue` 幂等写入 `pending_ops`（`$setOnInsert` 置 `status="pending"`，未传 `id` 时自动生成 `"gm-" .. random_hex(16)`），仅首次创建或仍为 `pending` 时唤醒目标 `agent`，返回 `{ id, player_id, kind, created, status }` |
 | 13 | `inbox_stuck` | `{ stale_sec?, limit?, player_id?, status? }` | 只读调用 `game.inbox.list_stuck` 排查滞留 `claimed`（默认超过 60s）或 `failed` 的收件箱条目（`limit` 默认 50、上限 200），返回 `{ count, items }` 供对账与人工补发 |
-| 14 | `orders_stuck` | `{ stale_sec?, limit?, player_id? }` | 只读调用 `game.payment.list_stuck` 排查超时滞留 `claimed` / `reissuing` 的支付订单（走 `(status, claimed_at)` 索引），返回 `{ count, items }` 供对账 |
-| 15 | `order_reissue` | `{ order_id, stale_sec?, allow_reissuing? }` | 人工核实**已超时**且 `rewards` 非空的滞留订单后，先原子抢占 `claimed → reissuing`（与首次发货互斥），再通过幂等 `biz_key = "order:" .. order_id` 个人邮件补发并翻为终态 `done` |
+| 14 | `orders_stuck` | `{ stale_sec?, limit?, player_id? }` | 只读调用 `game.payment.list_stuck` 排查超时滞留 `claimed` 的支付订单（走 `(status, claimed_at)` 索引），返回 `{ count, items }` 供外部 GM 后台对账 |
 
 ---
 
@@ -118,11 +119,12 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 - `gm_client`：客户端 `GmReq` 执行全路径（`player_id`、`command`、`ok`、`code`、`error`）
 - `inbox_applied`：收件箱条目原子认领后已应用到玩家内存（`player_id`、`op_id`、`kind`）
 - `inbox_failed`：收件箱毒消息无模块处理或抛错被隔离（`player_id`、`op_id`、`kind`、`error`）
-- `inbox_done`：玩家档落盘成功后收件箱条目批量翻为终态 `done`（`player_id`、`op_ids`、`count`）
-- `economy_change`：三段式经济事务扣费/发奖/溢出记录（`player_id`、`reason`、`biz_id`、`costs`、`grants`、`overflow`、`overflow_mail_biz_key`）
-- `mail_sent` / `mail_claimed` / `outbox_mail_dispatched` / `outbox_mail_invalid`：个人邮件发送、原子领取、玩家发件箱（`players.outbox`）投递与历史非法条目丢弃前留底全链路留痕
-- `payment_paid` / `payment_claimed` / `payment_done` / `payment_reissued`：支付订单入账、原子认领、发货完成与 GM 补发全链路留痕
-- `player_rename`：玩家唯一改名成功留痕（`player_id`、`old_name`、`new_name`）
+- `inbox_done` / `inbox_done_partial` / `inbox_done_failed`：玩家档落盘成功后收件箱条目批量翻为终态 `done`（含 `expected`/`updated` 核对；部分匹配记 `inbox_done_partial`，标记失败记 `inbox_done_failed` 并告警交人工核实，不阻断玩家存盘、改名、发信或卸载）
+- `economy_change` / `economy_change_failed` 记录内存执行结果、业务号、玩家、应扣与实扣、入包量和拟发附件。结合现有业务和存档日志核实是否落库，不能从执行成功推断落库成功。
+- `mail_queued` / `mail_sent` / `mail_claimed` / `mail_dispatch_failed`：分别记录绑定玩家档邮件入队时的应发明细（不额外写库）、单次发信投递成功、附件原子认领与存档后发信失败/结果未知，核实后人工补差。
+- `payment_claimed` / `payment_done` / `payment_order_conflict` / `payment_deliver_failed`：支付订单原子落 `claimed`、发货完成、业务字段冲突与发货失败/结果未知全链路留痕
+- `player_rename` / `player_rename_failed`：记录改名原名、目标名、业务号、扣卡状态与结果；榜单或名片不一致不触发自动退卡。
+- `shutdown_save_failed` 记录停机存盘失败的玩家、脏模块和错误。保留脏对象，停服退出策略还须与底座联合验收。
 
 ---
 

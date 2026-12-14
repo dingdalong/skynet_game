@@ -79,12 +79,6 @@ function Database:init()
             name = "player_created",
         },
         { key = { { "expire_at", 1 } }, name = "expire_at_ttl", expireAfterSeconds = 0 },
-        {
-            key = { { "biz_key", 1 } },
-            name = "biz_key_unique",
-            unique = true,
-            partialFilterExpression = { biz_key = { ["$type"] = "string" } },
-        },
     })
     self:ensure_indexes("orders", {
         { key = { { "player_id", 1 }, { "created_at", -1 } }, name = "player_created" },

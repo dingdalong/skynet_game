@@ -175,7 +175,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.are.equal(0, svc.inflight)
     end)
 
-    it("game.payment：RSA/ECDSA/HMAC 验签、AES-GCM 解密、重复回调与发货中途崩溃零多发、滞留对账告警与 GM 补发", function()
+    it("game.payment：两态 claimed->done、未知插入绝不发货、全字段冲突告警、nil 回调绝不误标成功与只读对账", function()
         -- 1. 真实 RSA / ECDSA / HMAC 验签与 AES-GCM 解密
         local hmac_key = "pay-secret"
         local payload = "order=ord1&cents=600"
@@ -218,10 +218,17 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         local plain, dec_err = Payment.decrypt_aes_gcm(aes_key, aes_iv, combined_b64, nil, "wechat_aad", "base64")
         assert.is_nil(dec_err)
         assert.are.equal('{"trade_state":"SUCCESS"}', plain)
+        local bad_plain, bad_dec_err = Payment.decrypt_aes_gcm(aes_key, aes_iv, 12345)
+        assert.is_nil(bad_plain)
+        assert.are.equal("invalid_ciphertext", bad_dec_err)
 
-        -- 2. 订单防重账本 + 中途崩溃零双发 + 滞留告警 + GM 补发
+        -- 2. 两态状态机（claimed -> done）：无 paid 中间态，无服内补发，仅首次明确插入成功者执行发货
+        assert.is_nil(Payment.reissue_stuck)
+        assert.is_nil(Payment.record_paid)
+        assert.is_nil(Payment.claim_for_delivery)
         local orders = {}
         local alerts_emitted = {}
+        local audits_emitted = {}
         local scope = Scope.new({
             skynet = {
                 error = function() end,
@@ -234,49 +241,27 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             scope:restore()
         end)
 
-        local function status_matches(actual, expected)
-            if type(expected) == "table" and type(expected["$in"]) == "table" then
-                for _, item in ipairs(expected["$in"]) do
-                    if actual == item then
-                        return true
-                    end
-                end
-                return false
-            end
-            return actual == expected
-        end
-
-        local function match_query(doc, query)
-            if not doc then
-                return false
-            end
-            if query._id ~= nil and doc._id ~= query._id then
-                return false
-            end
-            if query["$or"] ~= nil then
-                for _, branch in ipairs(query["$or"]) do
-                    if match_query(doc, branch) then
-                        return true
-                    end
-                end
-                return false
-            end
-            if query.status ~= nil and not status_matches(doc.status, query.status) then
-                return false
-            end
-            if query.claimed_at ~= nil and (doc.claimed_at or 0) > query.claimed_at["$lte"] then
-                return false
-            end
-            if query.reissue_started_at ~= nil and (doc.reissue_started_at or 0) > query.reissue_started_at["$lte"] then
-                return false
-            end
-            return true
-        end
+        local fake_audit = {
+            emit = function(ev, f)
+                audits_emitted[#audits_emitted + 1] = { ev = ev, f = f }
+            end,
+        }
+        local fake_alert = {
+            emit = function(tag, action, msg, meta)
+                alerts_emitted[#alerts_emitted + 1] = { tag = tag, action = action, msg = msg, meta = meta }
+            end,
+        }
 
         local force_mark_done_fail = false
+        local force_claim_timeout = false
+        local claim_upsert_calls = 0
         local fake_rpc = {
             call_no_timeout = function(_addr, cmd, _col, arg1, arg2)
                 if cmd == "find_and_modify" and arg1.upsert == true then
+                    claim_upsert_calls = claim_upsert_calls + 1
+                    if force_claim_timeout then
+                        return base_error.timeout, nil
+                    end
                     local id = arg1.query._id
                     if orders[id] then
                         return base_error.succ, table.deep_copy(orders[id]), { updatedExisting = true }
@@ -284,20 +269,12 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                     orders[id] = table.deep_copy(arg1.update["$setOnInsert"])
                     return base_error.succ, table.deep_copy(orders[id]), { updatedExisting = false, upserted = id }
                 end
-                if cmd == "find_and_modify" and arg1.update["$set"] then
-                    local d = orders[arg1.query._id]
-                    if match_query(d, arg1.query) then
-                        for k, v in pairs(arg1.update["$set"]) do d[k] = v end
-                        return base_error.succ, table.deep_copy(d)
-                    end
-                    return base_error.succ, nil
-                end
                 if cmd == "update_fields" then
                     if force_mark_done_fail and arg2 and arg2.status == "done" then
                         return base_error.timeout, 0
                     end
                     local d = orders[arg1._id]
-                    if d and status_matches(d.status, arg1.status) then
+                    if d and d.status == arg1.status then
                         for k, v in pairs(arg2) do d[k] = v end
                         return base_error.succ, 1
                     end
@@ -312,7 +289,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                 if cmd == "find" then
                     local rows = {}
                     for _, d in pairs(orders) do
-                        if status_matches(d.status, filter.status) and (d.claimed_at or 0) <= filter.claimed_at["$lte"] then
+                        if d.status == filter.status and (d.claimed_at or 0) <= filter.claimed_at["$lte"] then
                             rows[#rows + 1] = table.deep_copy(d)
                         end
                     end
@@ -322,9 +299,30 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             end,
         }
 
-        -- 正常发货 + 故障测试：首次发货尚在进行中（未超 stale_sec）时 GM 并发触发补发必须被拦截，绝不双发
+        local pay_opts = { rpc = fake_rpc, now = 1710000000, audit_mod = fake_audit, alert_mod = fake_alert }
+
+        -- 故障测试：首次原子插入 claimed 超时（结果未知）-> 绝不执行 deliver_fn，写告警返回失败
+        force_claim_timeout = true
+        local unk_delivered = false
+        local ok_unk_claim, err_unk_claim = Payment.deliver_order({
+            order_id = "ord-claim-timeout",
+            player_id = "100001",
+            channel = "apple",
+            product_id = "gem_60",
+            amount_cents = 600,
+            rewards = { { id = 1002, count = 60 } },
+        }, function()
+            unk_delivered = true
+            return true
+        end, pay_opts)
+        force_claim_timeout = false
+        assert.is_false(ok_unk_claim)
+        assert.matches("claim_order_unknown", err_unk_claim)
+        assert.is_false(unk_delivered)
+        assert.is_true(#alerts_emitted >= 1)
+
+        -- 正常发货：单次原子 upsert 直接写 claimed（仅 1 次认领写库），deliver_fn 返回 true 后翻 done，extra 持久化
         local grant_count = 0
-        local mid_reissue_ok, mid_reissue_err
         local order1 = {
             order_id = "ord-ok-1",
             player_id = "100001",
@@ -332,22 +330,86 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             product_id = "gem_60",
             amount_cents = 600,
             rewards = { { id = 1002, count = 60 } },
+            extra = { gm_order_no = "GM-9001" },
         }
-        local ok1, res1 = Payment.deliver_order(order1, function()
+        local upserts_before = claim_upsert_calls
+        local ok1, res1 = Payment.deliver_order(order1, function(doc)
+            assert.are.equal("claimed", doc.status)
             grant_count = grant_count + 1
-            -- 首次发货刚认领 5 秒尚在执行期间，GM 调用补发必须因未超时被拦截
-            mid_reissue_ok, mid_reissue_err = Payment.reissue_stuck("ord-ok-1", function()
-                grant_count = grant_count + 100
-                return true
-            end, { rpc = fake_rpc, now = 1710000005, stale_sec = 60 })
             return true
-        end, { rpc = fake_rpc, now = 1710000000 })
-        assert.is_false(mid_reissue_ok)
-        assert.are.equal("order_not_stale", mid_reissue_err)
+        end, pay_opts)
         assert.is_true(ok1)
         assert.is_false(res1.duplicate)
+        assert.is_false(res1.needs_manual_review)
+        assert.are.equal(upserts_before + 1, claim_upsert_calls)
         assert.are.equal(1, grant_count)
         assert.are.equal("done", orders["ord-ok-1"].status)
+        assert.are.same({ gm_order_no = "GM-9001" }, orders["ord-ok-1"].extra)
+
+        -- 重复通知幂等返回已知结果：已完成订单 needs_manual_review = false，绝不重发
+        local ok1_dup, res1_dup = Payment.deliver_order(order1, function()
+            grant_count = grant_count + 1
+            return true
+        end, pay_opts)
+        assert.is_true(ok1_dup)
+        assert.is_true(res1_dup.duplicate)
+        assert.are.equal("done", res1_dup.status)
+        assert.is_false(res1_dup.needs_manual_review)
+        assert.are.equal(1, grant_count)
+
+        -- 故障测试：同 order_id 但金额/商品/奖励冲突 -> 拒绝并写审计与告警（不抛未捕获异常）
+        local alerts_before_conflict = #alerts_emitted
+        local ok_conf, err_conf = Payment.deliver_order({
+            order_id = "ord-ok-1",
+            player_id = "100001",
+            channel = "apple",
+            product_id = "gem_300",
+            amount_cents = 3000,
+            rewards = { { id = 1002, count = 300 } },
+        }, function()
+            grant_count = grant_count + 10
+            return true
+        end, pay_opts)
+        assert.is_false(ok_conf)
+        assert.matches("order_conflict", err_conf)
+        assert.are.equal(1, grant_count)
+        assert.is_true(#alerts_emitted > alerts_before_conflict)
+
+        -- 故障测试：deliver_fn 返回 nil, "timeout"（结果未知）绝不能被当成发货成功翻 done
+        local alerts_before_nil = #alerts_emitted
+        local ok_nil, err_nil = Payment.deliver_order({
+            order_id = "ord-nil-ret",
+            player_id = "100001",
+            channel = "wechat",
+            product_id = "gem_60",
+            amount_cents = 600,
+            rewards = { { id = 1002, count = 60 } },
+        }, function()
+            return nil, "downstream_timeout"
+        end, pay_opts)
+        assert.is_false(ok_nil)
+        assert.are.equal("downstream_timeout", err_nil)
+        assert.are.equal("claimed", orders["ord-nil-ret"].status)
+        assert.is_true(#alerts_emitted > alerts_before_nil)
+
+        -- 对仍停在 claimed 的订单重投通知：返回 duplicate=true, status="claimed", needs_manual_review=true（明确区分待核实，且绝不重发）
+        local nil_re_called = false
+        local ok_nil_dup, res_nil_dup = Payment.deliver_order({
+            order_id = "ord-nil-ret",
+            player_id = "100001",
+            channel = "wechat",
+            product_id = "gem_60",
+            amount_cents = 600,
+            rewards = { { id = 1002, count = 60 } },
+        }, function()
+            nil_re_called = true
+            return true
+        end, pay_opts)
+        assert.is_true(ok_nil_dup)
+        assert.is_true(res_nil_dup.duplicate)
+        assert.are.equal("claimed", res_nil_dup.status)
+        assert.is_true(res_nil_dup.needs_manual_review)
+        assert.is_false(nil_re_called)
 
         -- 故障测试：首次发货成功但末尾 mark_done RPC 失败 -> 返回失败并上报 .alert，绝不静默假装 done
         local alerts_before_md = #alerts_emitted
@@ -361,23 +423,14 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             rewards = { { id = 1002, count = 60 } },
         }, function()
             return true
-        end, { rpc = fake_rpc, now = 1710000000 })
+        end, pay_opts)
         force_mark_done_fail = false
         assert.is_false(ok_md)
         assert.matches("mark_done_failed", err_md)
         assert.are.equal("claimed", orders["ord-md-fail"].status)
         assert.is_true(#alerts_emitted > alerts_before_md)
-        orders["ord-md-fail"].status = "done" -- 清理不影响下方 stuck 断言
 
-        local ok1_dup, res1_dup = Payment.deliver_order(order1, function()
-            grant_count = grant_count + 1
-            return true
-        end, { rpc = fake_rpc, now = 1710000005 })
-        assert.is_true(ok1_dup)
-        assert.is_true(res1_dup.duplicate)
-        assert.are.equal(1, grant_count)
-
-        -- 发货中途失败/模拟进程被杀：订单停留在 claimed 并发告警，渠道重投回调绝不重发
+        -- 发货中途抛错：订单停留在 claimed 并发告警，渠道重投回调绝不重发
         local crash_grants = 0
         local order2 = {
             order_id = "ord-crash-2",
@@ -390,73 +443,32 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         local ok2 = Payment.deliver_order(order2, function()
             crash_grants = crash_grants + 1
             error("simulated crash mid-delivery")
-        end, { rpc = fake_rpc, now = 1710000000 })
+        end, pay_opts)
         assert.is_false(ok2)
         assert.are.equal("claimed", orders["ord-crash-2"].status)
-        assert.is_true(#alerts_emitted >= 1)
 
-        -- 渠道重试回调：因已 claimed，绝不再触发 deliver_fn
         local ok2_retry, res2_retry = Payment.deliver_order(order2, function()
             crash_grants = crash_grants + 1
             return true
-        end, { rpc = fake_rpc, now = 1710000010 })
+        end, pay_opts)
         assert.is_true(ok2_retry)
         assert.is_true(res2_retry.duplicate)
+        assert.are.equal("claimed", res2_retry.status)
+        assert.is_true(res2_retry.needs_manual_review)
         assert.are.equal(1, crash_grants)
 
-        -- 超时后 list_stuck 扫出滞留订单并触发对账告警，随后 GM reissue_stuck 补发翻 done
-        local stuck = Payment.list_stuck({ rpc = fake_rpc, now = 1710000200, stale_sec = 60, alert_on_stuck = true })
-        assert.are.equal(1, #stuck)
-        assert.are.equal("ord-crash-2", stuck[1]._id)
-
-        -- 并发双击补发防护：首次失败自动回退 claimed；在途 reissuing 期间并发第二次直接被拒，零双发
-        local ok_fail_re = Payment.reissue_stuck("ord-crash-2", function()
-            return false, "mail_rpc_timeout"
-        end, { rpc = fake_rpc, now = 1710000205, actor = "ops_admin" })
-        assert.is_false(ok_fail_re)
-        assert.are.equal("claimed", orders["ord-crash-2"].status)
-
-        local reissued_ids = {}
-        local race_ok, race_err
-        local ok_re = Payment.reissue_stuck("ord-crash-2", function(doc)
-            assert.are.equal("reissuing", orders["ord-crash-2"].status)
-            -- 在首个补发尚未完成期间发起并发补发请求：必须被原子拦截
-            race_ok, race_err = Payment.reissue_stuck("ord-crash-2", function()
-                reissued_ids[#reissued_ids + 1] = "DOUBLE_BUG"
-                return true
-            end, { rpc = fake_rpc, now = 1710000210, actor = "ops_admin_2" })
-            reissued_ids[#reissued_ids + 1] = doc.order_id
-            return true
-        end, { rpc = fake_rpc, now = 1710000210, actor = "ops_admin" })
-        assert.is_false(race_ok)
-        assert.are.equal("order_not_claimed:reissuing", race_err)
-        assert.is_true(ok_re)
-        assert.are.same({ "ord-crash-2" }, reissued_ids)
-        assert.are.equal("done", orders["ord-crash-2"].status)
-        assert.are.equal("ops_admin", orders["ord-crash-2"].reissued_by)
-
-        -- 补发中途崩溃卡在 reissuing 超过 stale_sec 后，仍可被 list_stuck 扫出并用 allow_reissuing 恢复
-        orders["ord-reissue-crash"] = {
-            _id = "ord-reissue-crash",
-            order_id = "ord-reissue-crash",
-            player_id = "100001",
-            status = "reissuing",
-            claimed_at = 1710000000,
-            reissue_started_at = 1710000100,
-        }
-        -- 未超 stale_sec（活跃补发中）不误报；超过后准确扫出
-        assert.are.equal(0, #Payment.list_stuck({ rpc = fake_rpc, now = 1710000120, stale_sec = 60 }))
-        local stuck_re = Payment.list_stuck({ rpc = fake_rpc, now = 1710000200, stale_sec = 60 })
-        assert.are.equal(1, #stuck_re)
-        assert.are.equal("ord-reissue-crash", stuck_re[1]._id)
-        local ok_recover = Payment.reissue_stuck("ord-reissue-crash", function()
-            return true
-        end, { rpc = fake_rpc, now = 1710000220, actor = "ops_admin", allow_reissuing = true })
-        assert.is_true(ok_recover)
-        assert.are.equal("done", orders["ord-reissue-crash"].status)
+        -- 只读 list_stuck 扫描全部超时滞留 claimed 订单（不会漏掉旧 paid 态孤儿单）
+        local stuck = Payment.list_stuck({
+            rpc = fake_rpc,
+            now = 1710000200,
+            stale_sec = 60,
+            alert_on_stuck = true,
+            alert_mod = fake_alert,
+        })
+        assert.are.equal(3, #stuck)
     end)
 
-    it("game.text 与 game.name_registry：luautf8 宽度/控制符校验、外部审核超时降级告警、多节点防重名与 Redis 清库回源恢复", function()
+    it("game.text 与 game.name_registry：luautf8 宽度校验、外部审核降级告警与无 Redis 占坑的精简唯一改名", function()
         -- 1. lua-utf8 显示宽度、安全截断与零宽/BiDi 控制符拦截
         assert.are.equal(7, Text.display_width("龙骑士A"))
         assert.are.equal("龙骑", Text.truncate_width("龙骑士A", 5))
@@ -488,16 +500,14 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         end)
 
         local censor_mode = "allow"
-        local redis_sets = {}
         local db_players = {
             ["100001"] = { player_id = "100001", name = "OldHero" },
             ["100002"] = { player_id = "100002", name = "TakenInDB" },
         }
-        local redis_down = false
-        local db_dup_on_update = false
+        local find_one_calls = 0
 
         local fake_rpc = {
-            call_timeout = function(addr, _ticks, cmd, ...)
+            call_timeout = function(addr, _ticks, cmd)
                 if addr == ".http_client" and cmd == "post_json" then
                     if censor_mode == "timeout" then
                         return base_error.timeout
@@ -508,22 +518,14 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                     end
                     return base_error.succ, { ok = true, status = 200, body = cjson.encode({ allowed = true }) }
                 end
-                if addr == ".redis" and cmd == "sadd" then
-                    if redis_down then
-                        return base_error.timeout
-                    end
-                    local key, member = ...
-                    redis_sets[key] = redis_sets[key] or {}
-                    if redis_sets[key][member] then
-                        return base_error.succ, 0
-                    end
-                    redis_sets[key][member] = true
-                    return base_error.succ, 1
+                if addr == ".redis" then
+                    error("精简改名不应调用 Redis 占名锁或 names:used: " .. tostring(cmd))
                 end
                 return base_error.succ, true
             end,
             call = function(addr, cmd, col, filter)
                 if addr == ".database" and cmd == "find_one" and col == "players" then
+                    find_one_calls = find_one_calls + 1
                     for _, doc in pairs(db_players) do
                         if doc.name == filter.name then
                             return base_error.succ, table.deep_copy(doc)
@@ -532,23 +534,6 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                     return base_error.succ, nil
                 end
                 return base_error.succ, nil
-            end,
-            call_no_timeout = function(addr, cmd, col, filter, fields)
-                if addr == ".database" and cmd == "update_fields" and col == "players" then
-                    if db_dup_on_update then
-                        return base_error.call_fail, 0
-                    end
-                    local d = db_players[filter.player_id]
-                    if not d then return base_error.succ, 0 end
-                    for k, v in pairs(fields) do d[k] = v end
-                    return base_error.succ, 1
-                end
-                return base_error.succ, 1
-            end,
-            send = function(addr, cmd, key, member)
-                if addr == ".redis" and cmd == "srem" and redis_sets[key] then
-                    redis_sets[key][member] = nil
-                end
             end,
         }
 
@@ -570,106 +555,156 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.is_false(allow_closed)
         assert.are.equal("censor_unavailable", reason_closed)
 
-        -- 3. NameRegistry 四步改名：
-        --    a) 外部审核不通过 -> 绝不扣改名卡，也不污染 Redis 缓存
+        -- 3. 精简 NameRegistry：队列外格式/审核/点查 -> 队列内单次 commit_fn 提交（零 Redis 占坑、零二次回查、零自动退卡）
+        local mem_name = "OldHero"
+        local mem_cards = 2
+        local audits = {}
+        local fake_audit = {
+            emit = function(ev, f)
+                audits[#audits + 1] = { ev = ev, f = f }
+            end,
+        }
+        local fake_alert = {
+            emit = function(tag, action, msg, meta)
+                alerts_emitted[#alerts_emitted + 1] = { tag = tag, action = action, msg = msg, meta = meta }
+            end,
+        }
+
+        local function commit_ok(new_name)
+            if mem_cards < 1 then
+                return false, "no_card", { cost_applied = false, old_name = mem_name }
+            end
+            local prev = mem_name
+            mem_cards = mem_cards - 1
+            mem_name = new_name
+            db_players["100001"].name = new_name
+            return true, nil, { cost_applied = true, old_name = prev }
+        end
+
+        --    a) 外部审核不通过 -> 绝不扣改名卡，不查库不进队列
         censor_mode = "reject"
-        local cards = 2
+        find_one_calls = 0
         local ok_sens, err_sens = NameRegistry.rename("100001", "BadWord", {
             censor_opts = { url = "http://127.0.0.1:9001/censor", rpc = fake_rpc },
-            precheck_fn = function() return cards >= 1, "no_card" end,
-            commit_fn = function()
-                cards = cards - 1
-                return true
-            end,
+            precheck_fn = function() return mem_cards >= 1, "no_card" end,
+            commit_fn = commit_ok,
             rpc = fake_rpc,
+            audit_mod = fake_audit,
+            alert_mod = fake_alert,
         })
         assert.is_false(ok_sens)
         assert.are.equal("banned_word", err_sens)
-        assert.are.equal(2, cards)
-        assert.is_nil(redis_sets["names:used"])
+        assert.are.equal(0, find_one_calls)
+        assert.are.equal(2, mem_cards)
+        assert.are.equal("OldHero", mem_name)
 
-        --    b) Redis 清库后（空缓存）抢已有 DB 名字 "TakenInDB" -> 按 players.name 索引点查拦截并顺手热起缓存，0 扣卡
+        --    b) DB 已有重名 "TakenInDB" -> 唯一索引点查拦截，0 扣卡
         censor_mode = "allow"
+        find_one_calls = 0
         local ok_db_taken, err_db_taken = NameRegistry.rename("100001", "TakenInDB", {
-            precheck_fn = function() return cards >= 1, "no_card" end,
-            commit_fn = function()
-                cards = cards - 1
-                return true
-            end,
+            precheck_fn = function() return mem_cards >= 1, "no_card" end,
+            commit_fn = commit_ok,
             rpc = fake_rpc,
+            audit_mod = fake_audit,
+            alert_mod = fake_alert,
         })
         assert.is_false(ok_db_taken)
         assert.are.equal("name_taken", err_db_taken)
-        assert.are.equal(2, cards)
-        assert.is_true(redis_sets["names:used"]["TakenInDB"]) -- 缓存已自动预热
+        assert.are.equal(1, find_one_calls)
+        assert.are.equal(2, mem_cards)
 
-        --    c) 占名中途失败（commit_fn 返回失败）-> 不扣改名卡，DB 仍为旧名，且自动 SREM 释放占坑可立刻重试成功
-        local ok_mid_fail, err_mid_fail = NameRegistry.rename("100001", "DragonOne", {
-            precheck_fn = function() return cards >= 1, "no_card" end,
-            commit_fn = function() return false, "transient_busy" end,
-            rpc = fake_rpc,
-        })
-        assert.is_false(ok_mid_fail)
-        assert.are.equal("transient_busy", err_mid_fail)
-        assert.are.equal(2, cards)
-        assert.are.equal("OldHero", db_players["100001"].name)
-        assert.is_nil(redis_sets["names:used"]["DragonOne"]) -- 已自动 SREM 释放，无需等清缓存即可重试成功
-        local ok_ok = NameRegistry.rename("100001", "DragonOne", {
-            old_name = "OldHero",
-            release_old_name = true,
-            precheck_fn = function() return cards >= 1, "no_card" end,
+        --    c) 队列内复检扣卡前拒绝（cost_applied = false）-> 不告警不写失败审计
+        local alerts_before = #alerts_emitted
+        local ok_pre_rej, err_pre_rej = NameRegistry.rename("100001", "DragonOne", {
+            precheck_fn = function() return true end,
             commit_fn = function()
-                cards = cards - 1
-                return true
+                return false, "insufficient_card", { cost_applied = false, old_name = mem_name }
             end,
             rpc = fake_rpc,
+            audit_mod = fake_audit,
+            alert_mod = fake_alert,
+        })
+        assert.is_false(ok_pre_rej)
+        assert.are.equal("insufficient_card", err_pre_rej)
+        assert.are.equal(alerts_before, #alerts_emitted)
+        assert.are.equal(0, #audits)
+
+        --    d) 正常改名成功 -> 仅 1 次 find_one + 队列内 commit_fn，零 Redis 调用，写 player_rename 审计
+        find_one_calls = 0
+        local ran_in_queue = false
+        local ok_ok = NameRegistry.rename("100001", "DragonOne", {
+            old_name = mem_name,
+            biz_id = "rename-1",
+            precheck_fn = function() return mem_cards >= 1, "no_card" end,
+            run_in_queue = function(fn)
+                ran_in_queue = true
+                return fn()
+            end,
+            commit_fn = commit_ok,
+            rpc = fake_rpc,
+            audit_mod = fake_audit,
+            alert_mod = fake_alert,
         })
         assert.is_true(ok_ok)
-        assert.are.equal(1, cards)
-        assert.are.equal("DragonOne", db_players["100001"].name)
+        assert.is_true(ran_in_queue)
+        assert.are.equal(1, find_one_calls)
+        assert.are.equal(1, mem_cards)
+        assert.are.equal("DragonOne", mem_name)
+        assert.are.equal("player_rename", audits[#audits].ev)
+        assert.are.equal("OldHero", audits[#audits].f.old_name)
+        assert.are.equal("DragonOne", audits[#audits].f.new_name)
+        assert.is_true(audits[#audits].f.cost_applied)
 
-        --    d) 多节点并发抢同名 "DragonOne" -> Redis SADD 挡住返回 name_taken，0 扣卡
-        local cards2 = 1
-        local ok_dup = NameRegistry.rename("100002", "DragonOne", {
-            precheck_fn = function() return cards2 >= 1, "no_card" end,
-            commit_fn = function()
-                cards2 = cards2 - 1
-                return true
-            end,
-            rpc = fake_rpc,
-        })
-        assert.is_false(ok_dup)
-        assert.are.equal(1, cards2)
-
-        --    e) 未传 old_name 时改回自己当前已拥有名字 -> Step 3 识别返回 same_name，0 扣卡
-        redis_sets["names:used"] = {}
+        --    e) 未传 old_name 改回自己当前名字 -> 点查识别 same_name，0 扣卡
         local ok_self, err_self = NameRegistry.rename("100001", "DragonOne", {
-            precheck_fn = function() return cards >= 1, "no_card" end,
-            commit_fn = function()
-                cards = cards - 1
-                return true
-            end,
+            precheck_fn = function() return mem_cards >= 1, "no_card" end,
+            commit_fn = commit_ok,
             rpc = fake_rpc,
+            audit_mod = fake_audit,
+            alert_mod = fake_alert,
         })
         assert.is_false(ok_self)
         assert.are.equal("same_name", err_self)
-        assert.are.equal(1, cards)
+        assert.are.equal(1, mem_cards)
 
-        --    f) Redis 不可用且 DB 唯一索引冲突 -> rollback_fn 退回改名卡
-        redis_down = true
-        db_dup_on_update = true
-        local ok_idx, err_idx = NameRegistry.rename("100001", "RaceWinner", {
-            precheck_fn = function() return cards >= 1, "no_card" end,
+        --    f) 扣卡后唯一索引冲突/落盘失败 -> 零二次回查、零自动退卡，记 player_rename_failed 审计与告警供人工补卡
+        find_one_calls = 0
+        alerts_before = #alerts_emitted
+        local ok_race, err_race = NameRegistry.rename("100001", "RaceWinner", {
+            biz_id = "rename-race-1",
+            precheck_fn = function() return mem_cards >= 1, "no_card" end,
             commit_fn = function()
-                cards = cards - 1
-                return true
+                mem_cards = mem_cards - 1
+                return false, "update_fields_e11000", { cost_applied = true, old_name = mem_name }
             end,
-            rollback_fn = function() cards = cards + 1 end,
             rpc = fake_rpc,
+            audit_mod = fake_audit,
+            alert_mod = fake_alert,
         })
-        assert.is_false(ok_idx)
-        assert.are.equal("name_taken", err_idx)
-        assert.are.equal(1, cards)
+        assert.is_false(ok_race)
+        assert.are.equal("update_fields_e11000", err_race)
+        assert.are.equal(1, find_one_calls) -- 绝不额外二次回查
+        assert.are.equal(0, mem_cards)      -- 绝不自动退卡
+        assert.are.equal("DragonOne", mem_name)
+        assert.are.equal("player_rename_failed", audits[#audits].ev)
+        assert.are.equal("rename-race-1", audits[#audits].f.biz_id)
+        assert.is_true(audits[#audits].f.cost_applied)
+        assert.are.equal(alerts_before + 1, #alerts_emitted)
+
+        --    g) commit_fn 返回非法 nil 或抛错 -> 按 unknown/exception_unknown 告警留痕
+        alerts_before = #alerts_emitted
+        local ok_nil = NameRegistry.rename("100001", "NilHero", {
+            biz_id = "rename-nil-1",
+            commit_fn = function()
+                return nil
+            end,
+            rpc = fake_rpc,
+            audit_mod = fake_audit,
+            alert_mod = fake_alert,
+        })
+        assert.is_false(ok_nil)
+        assert.are.equal("unknown", audits[#audits].f.outcome)
+        assert.are.equal(alerts_before + 1, #alerts_emitted)
     end)
 
     it("game.profile_cache：Redis MGET 命中、未命中按索引回源 MongoDB 并 MSETEX 回填、Redis 故障透明降级", function()

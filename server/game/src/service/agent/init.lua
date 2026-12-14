@@ -2150,6 +2150,10 @@ function Agent:_shutdown_one_player(pid, max_retries)
 
         if player:has_session() then
             player:send_kick(game_error.KICK_SERVER_SHUTDOWN, false, "server shutting down")
+            player:detach_session()
+        end
+        if player.state ~= "unloading" then
+            self:_set_player_state(player, "unloading")
         end
         if not player.logged_out then
             player:call_hook("on_logout")
@@ -2172,18 +2176,28 @@ function Agent:_shutdown_one_player(pid, max_retries)
         end
 
         if not ok_save then
-            log.failure(
-                self.service_name,
-                "close_save",
-                string.format(
-                    "停机存盘最终失败 player_id=%s dirty=%s err=%s",
-                    pid,
-                    table.concat(player:dirty_module_names(), ","),
-                    tostring(save_err)
-                )
+            -- 停机存盘失败绝不销毁内存玩家对象，保留脏状态（logged_out 已置 true 避免重试重复跑 on_logout）并输出结构化审计与告警。
+            local dirty_names = player:dirty_module_names()
+            local err_msg = string.format(
+                "停机存盘最终失败，保留内存脏对象待重试或人工处置 player_id=%s dirty=%s err=%s",
+                pid,
+                table.concat(dirty_names, ","),
+                tostring(save_err)
             )
-            self:_unregister_player(player)
-            player:destroy()
+            audit.emit("shutdown_save_failed", {
+                player_id = pid,
+                service = self.service_name,
+                dirty_modules = dirty_names,
+                pending_mail_count = #player.pending_mails,
+                claimed_inbox_ids = table.deep_copy(player.claimed_inbox_ids),
+                attempts = max_retries,
+                error = tostring(save_err),
+            })
+            log.failure(self.service_name, "close_save", err_msg)
+            alert.emit(self.service_name, "shutdown_save_failed", err_msg, {
+                player_id = pid,
+                dirty_modules = dirty_names,
+            })
             return false
         end
 
@@ -2201,7 +2215,7 @@ function Agent:close()
     self.unload_queue_head = 1
     self.unload_queue_tail = 0
     self.unload_pending = {}
-    if self.timer then
+    if self.timer and not self.timer.closed then
         self.timer:close(TIMER_CLOSE_WAIT_SEC)
     end
     self:_flush_all_outboxes()
@@ -2258,9 +2272,11 @@ function Agent:close()
         self:_flush_all_outboxes()
     end
 
-    datatable.detach()
-    clock.detach()
-    server_meta.detach()
+    if all_ok then
+        datatable.detach()
+        clock.detach()
+        server_meta.detach()
+    end
     return all_ok
 end
 

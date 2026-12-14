@@ -548,7 +548,7 @@ return {
         tracker2:destroy()
     end)
 
-    it("game.item_util / game.drop / game.economy：防重复 ID 扣费绕过、防 64 位溢出、异常回滚零半扣半发与纯整数掉落", function()
+    it("game.item_util / game.drop / game.economy：防重复 ID 扣费绕过、逐项数量守恒、异常停止留痕不回滚与纯整数掉落", function()
         -- 1. 重复 id 合并 + 64 位溢出拦截
         local norm, by_id = ItemUtil.normalize({
             { id = 2, count = 5 },
@@ -603,17 +603,26 @@ return {
         end
         assert.are.same({ 902, 902, 902, 904, 904 }, hit_ids)
 
-        -- 3. Economy 3 段式事务：重复 id 余额绕过拦截、异常回滚零半扣半发、背包满 reject vs mail
+        -- 3. Economy：重复 ID 余额拦截、逐项守恒校验、回调明确返回 true、异常停止不自动回滚并留统一对账审计、背包满 reject vs mail
         local balances = { [1] = 100, [2] = 0 }
         local queued_mails = {}
         local audits = {}
+        local alerts = {}
         local emitted = {}
         local boom_on_grant = false
+        local mutate_before_boom = false
+        local boom_on_pending_mail = false
+        local cost_return_override = nil
+        local grant_return_override = nil
 
         local fake_player = {
             player_id = "100001",
-            queue_overflow_mail = function(_, spec)
+            queue_pending_mail = function(_, spec)
+                if boom_on_pending_mail then
+                    error("simulated pending mail queue failure")
+                end
                 queued_mails[#queued_mails + 1] = spec
+                return spec
             end,
             emit = function(_, ev, payload)
                 emitted[#emitted + 1] = { ev = ev, payload = payload }
@@ -630,19 +639,43 @@ return {
                 return count, 0
             end,
             apply_cost = function(id, count)
+                if cost_return_override ~= nil then
+                    if cost_return_override == "false" then
+                        return false, "cost_denied"
+                    end
+                    if cost_return_override == "nil" then
+                        return nil
+                    end
+                end
                 balances[id] = (balances[id] or 0) - count
+                return true
             end,
             apply_grant = function(id, count)
+                if grant_return_override ~= nil then
+                    if grant_return_override == "false" then
+                        return false, "grant_denied"
+                    end
+                    if grant_return_override == "nil" then
+                        return nil
+                    end
+                end
                 if boom_on_grant then
+                    if mutate_before_boom then
+                        balances[id] = (balances[id] or 0) + count
+                    end
                     error("simulated grant failure")
                 end
                 balances[id] = (balances[id] or 0) + count
+                return true
             end,
-            snapshot = function() return table.deep_copy(balances) end,
-            restore = function(s) balances = table.deep_copy(s) end,
         }
         local fake_audit = {
             emit = function(ev, f) audits[#audits + 1] = { ev = ev, f = f } end,
+        }
+        local fake_alert = {
+            emit = function(tag, action, msg, meta)
+                alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
+            end,
         }
 
         -- 拆单重复 id 扣费 60 + 60 = 120 > 余额 100：Phase 1 合并后在 Phase 2 被原子拦截，零扣费
@@ -650,24 +683,150 @@ return {
             costs = { { id = 1, count = 60 }, { id = 1, count = 60 } },
             grants = { { id = 2, count = 1 } },
             reason = "test_dup",
-        }, { adapter = adapter, audit_mod = fake_audit })
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
         assert.is_false(ok_dup)
         assert.are.equal("insufficient_balance", err_dup)
         assert.are.equal(100, balances[1])
         assert.are.equal(0, #audits)
 
-        -- 发放中途抛错：自动快照回滚，已扣金额完好恢复，零半扣半发
+        -- 故障测试：can_grant 破坏数量守恒（如返回 (6, 6) 多发或 (6, 0) 少发）在 Phase 2 被直接拦截，零状态修改
+        local bad_can_grant_adapter = {
+            get_balance = adapter.get_balance,
+            can_grant = function(_id, _count) return 6, 6 end,
+            apply_cost = adapter.apply_cost,
+            apply_grant = adapter.apply_grant,
+        }
+        local ok_cons1, err_cons1 = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 10 } },
+            grants = { { id = 2, count = 10 } },
+            reason = "bad_conservation_over",
+        }, { adapter = bad_can_grant_adapter, audit_mod = fake_audit, alert_mod = fake_alert })
+        assert.is_false(ok_cons1)
+        assert.are.equal("grant_validate_failed", err_cons1)
+        assert.are.equal(100, balances[1])
+
+        -- 故障测试：plan_grants 破坏数量守恒（少发或塞入额外 item_id）同样在 Phase 2 被直接拦截，零状态修改
+        local bad_plan_adapter = {
+            get_balance = adapter.get_balance,
+            plan_grants = function()
+                return { { id = 2, count = 6 } }, { { id = 2, count = 2 } }
+            end,
+            apply_cost = adapter.apply_cost,
+            apply_grant = adapter.apply_grant,
+        }
+        local ok_cons2, err_cons2 = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 10 } },
+            grants = { { id = 2, count = 10 } },
+            reason = "bad_plan_under",
+        }, { adapter = bad_plan_adapter, audit_mod = fake_audit, alert_mod = fake_alert })
+        assert.is_false(ok_cons2)
+        assert.are.equal("grant_validate_failed", err_cons2)
+        assert.are.equal(100, balances[1])
+
+        -- 故障测试：apply_cost 返回 false 或 nil 时必须立即停止，绝不继续执行 apply_grant 发奖
+        cost_return_override = "false"
+        local ok_cf, err_cf, det_cf = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 10 } },
+            grants = { { id = 2, count = 3 } },
+            reason = "cost_false",
+            biz_id = "biz-cf-1",
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
+        cost_return_override = nil
+        assert.is_false(ok_cf)
+        assert.are.equal("apply_failed", err_cf)
+        assert.are.equal("apply_cost", det_cf.stage)
+        assert.are.equal("failed", det_cf.outcome)
+        assert.are.equal(100, balances[1])
+        assert.are.equal(0, balances[2]) -- 绝未白发道具
+        assert.are.equal("economy_change_failed", audits[#audits].ev)
+
+        cost_return_override = "nil"
+        local ok_cn, err_cn, det_cn = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 10 } },
+            grants = { { id = 2, count = 3 } },
+            reason = "cost_nil",
+            biz_id = "biz-cn-1",
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
+        cost_return_override = nil
+        assert.is_false(ok_cn)
+        assert.are.equal("apply_failed", err_cn)
+        assert.are.equal("unknown", det_cn.outcome)
+        assert.are.equal(0, balances[2])
+
+        -- 故障测试：apply_grant 返回 false 时立即停止、不回滚已扣费用并记录审计
+        grant_return_override = "false"
+        local ok_gf, err_gf, det_gf = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 10 } },
+            grants = { { id = 2, count = 3 } },
+            reason = "grant_false",
+            biz_id = "biz-gf-1",
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
+        grant_return_override = nil
+        assert.is_false(ok_gf)
+        assert.are.equal("apply_failed", err_gf)
+        assert.are.equal("apply_grant", det_gf.stage)
+        assert.are.equal("failed", det_gf.outcome)
+        assert.are.equal(90, balances[1]) -- 绝不自动退款
+        assert.are.equal(0, balances[2])
+
+        -- 重置余额继续验证抛错停止与溢出暂存
+        balances[1], balances[2] = 100, 0
+        audits = {}
+        alerts = {}
+
+        -- 发放中途（甚至修改后）抛错：按 L1 规范立即停止，**绝不自动退款或回滚**，保留已发生变更并写对账审计与告警
         boom_on_grant = true
-        local ok_boom, err_boom = Economy.exchange(fake_player, {
+        mutate_before_boom = true
+        local ok_boom, err_boom, detail_boom = Economy.exchange(fake_player, {
             costs = { { id = 1, count = 30 } },
             grants = { { id = 2, count = 2 } },
             reason = "test_boom",
-        }, { adapter = adapter, audit_mod = fake_audit })
+            biz_id = "biz-boom-1",
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
         boom_on_grant = false
+        mutate_before_boom = false
         assert.is_false(ok_boom)
         assert.are.equal("apply_failed", err_boom)
-        assert.are.equal(100, balances[1])
-        assert.are.equal(0, balances[2])
+        -- 绝不自动退款：30 已扣、修改后抛错产生的 2 也保留，交由审计按业务号核账
+        assert.are.equal(70, balances[1])
+        assert.are.equal(2, balances[2])
+        assert.are.equal("apply_grant", detail_boom.stage)
+        assert.are.same({ { id = 1, count = 30 } }, detail_boom.confirmed_costs)
+        assert.are.same({ id = 2, count = 2 }, detail_boom.unknown_grant)
+        assert.are.equal(1, #audits)
+        assert.are.equal("economy_change_failed", audits[1].ev)
+        assert.are.equal("biz-boom-1", audits[1].f.biz_id)
+        assert.are.equal("apply_grant", audits[1].f.failed_stage)
+        assert.are.equal(1, #alerts)
+
+        -- 重置余额继续验证后续场景
+        balances[1], balances[2] = 100, 0
+        audits = {}
+        alerts = {}
+
+        -- 溢出邮件暂存抛错：同样立即停止不回滚，标记 overflow_unknown = true 并写审计与告警
+        boom_on_pending_mail = true
+        local ok_ob_fail, err_ob_fail, detail_ob = Economy.exchange(fake_player, {
+            costs = { { id = 1, count = 15 } },
+            grants = { { id = 2, count = 8 } },
+            reason = "pending_mail_boom",
+            biz_id = "biz-ob-1",
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
+        boom_on_pending_mail = false
+        assert.is_false(ok_ob_fail)
+        assert.are.equal("apply_failed", err_ob_fail)
+        assert.are.equal(85, balances[1])
+        assert.are.equal(5, balances[2])
+        assert.are.equal("queue_overflow_mail", detail_ob.stage)
+        assert.is_true(detail_ob.overflow_unknown)
+        assert.are.equal(1, #audits)
+        assert.are.equal("economy_change_failed", audits[1].ev)
+        assert.are.equal(1, #alerts)
+
+        -- 重置余额继续验证正常拒绝与正常溢出暂存
+        balances[1], balances[2] = 100, 0
+        audits = {}
+        alerts = {}
 
         -- overflow_mode = "reject" 背包满原子拒绝
         local ok_rej, err_rej = Economy.exchange(fake_player, {
@@ -675,7 +834,7 @@ return {
             grants = { { id = 2, count = 8 } },
             reason = "test_reject",
             overflow_mode = "reject",
-        }, { adapter = adapter, audit_mod = fake_audit })
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
         assert.is_false(ok_rej)
         assert.are.equal("bag_full", err_rej)
         assert.are.equal(100, balances[1])
@@ -686,44 +845,43 @@ return {
             grants = { { id = 2, count = 8 } },
             reason = "bad_mail_title",
             mail_title = "",
-        }, { adapter = adapter, audit_mod = fake_audit })
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
         assert.is_false(ok_bad_mail)
         assert.are.equal("invalid_overflow_mail", err_bad_mail)
         assert.are.equal(100, balances[1])
         assert.are.equal(0, #queued_mails)
 
-        -- overflow_mode = "mail"：直接入包 5 个，溢出 3 个挂入玩家发件箱 + 写审计日志 + 发事件
+        -- overflow_mode = "mail"：直接入包 5 个，溢出 3 个挂入内存待发邮件队列 + 写审计日志（含 biz_id）+ 发事件
         local ok_ov, res_ov = Economy.exchange(fake_player, {
             costs = { { id = 1, count = 20 } },
             grants = { { id = 2, count = 8 } },
             reason = "gacha_draw",
             biz_id = "draw-99",
-        }, { adapter = adapter, audit_mod = fake_audit })
+        }, { adapter = adapter, audit_mod = fake_audit, alert_mod = fake_alert })
         assert.is_true(ok_ov)
         assert.are.equal(80, balances[1])
         assert.are.equal(5, balances[2])
         assert.are.same({ { id = 2, count = 3 } }, res_ov.overflow)
         assert.are.equal(1, #queued_mails)
-        assert.are.equal("overflow:100001:draw-99", queued_mails[1].biz_key)
+        assert.are.equal("draw-99", queued_mails[1].biz_id)
+        assert.is_nil(queued_mails[1].biz_key)
         assert.are.equal(1, #audits)
         assert.are.equal("economy_change", audits[1].ev)
+        assert.are.equal("draw-99", audits[1].f.biz_id)
         assert.is_true(#emitted >= 3)
     end)
 
-    it("game.mail 与 .mail 服务：biz_key 幂等发送、列表过滤过期、原子 claim 杜绝双领", function()
+    it("game.mail 与 .mail 服务：单次插入发信、参数与 BSON 校验、游标分页与过期过滤、原子 claim 杜绝双领", function()
         local docs = {}
+        local insert_calls = 0
         local fake_bson = { date = function(ts) return { __d = ts } end }
         local fake_rpc = {
             call_no_timeout = function(_addr, cmd, _col, arg1, arg2)
-                if cmd == "find_and_modify" and arg1.upsert == true then
-                    for _, d in pairs(docs) do
-                        if d.biz_key == arg1.query.biz_key then
-                            return base_error.succ, table.deep_copy(d), { updatedExisting = true }
-                        end
-                    end
-                    local ins = table.deep_copy(arg1.update["$setOnInsert"])
+                if cmd == "insert" then
+                    insert_calls = insert_calls + 1
+                    local ins = table.deep_copy(arg1)
                     docs[ins._id] = ins
-                    return base_error.succ, table.deep_copy(ins), { updatedExisting = false, upserted = ins._id }
+                    return base_error.succ, 1
                 end
                 if cmd == "find_and_modify" and arg1.update["$set"] then
                     local q = arg1.query
@@ -748,29 +906,86 @@ return {
                 end
                 error("unexpected cmd: " .. tostring(cmd))
             end,
-            call = function(_addr, cmd, _col, filter)
+            call = function(_addr, cmd, _col, filter, qopts)
                 assert.are.equal("find", cmd)
                 local rows = {}
                 for _, d in pairs(docs) do
-                    if d.player_id == filter.player_id and d.expire_at.__d > filter.expire_at["$gt"].__d then
+                    local ok_row = d.player_id == filter.player_id
+                        and d.expire_at.__d > filter.expire_at["$gt"].__d
+                    if ok_row and filter.claimed ~= nil then
+                        ok_row = d.claimed == filter.claimed
+                    end
+                    if ok_row and filter.created_at and filter.created_at["$lt"] then
+                        ok_row = d.created_at < filter.created_at["$lt"]
+                    end
+                    if ok_row and filter["$or"] then
+                        local matched_or = false
+                        for _, br in ipairs(filter["$or"]) do
+                            if br.created_at and type(br.created_at) == "table" and br.created_at["$lt"] then
+                                if d.created_at < br.created_at["$lt"] then
+                                    matched_or = true
+                                end
+                            elseif br.created_at == d.created_at and br._id and br._id["$lt"] then
+                                if d._id < br._id["$lt"] then
+                                    matched_or = true
+                                end
+                            end
+                        end
+                        ok_row = matched_or
+                    end
+                    if ok_row then
                         local copy = table.deep_copy(d)
                         copy.expire_at = nil
                         rows[#rows + 1] = copy
                     end
+                end
+                table.sort(rows, function(a, b)
+                    if a.created_at ~= b.created_at then
+                        return a.created_at > b.created_at
+                    end
+                    return a._id > b._id
+                end)
+                local limit = qopts and qopts.limit or #rows
+                while #rows > limit do
+                    rows[#rows] = nil
                 end
                 return base_error.succ, rows
             end,
         }
 
         local seq = 0
+        local cur_now = 1710000000
+        local clock_called = false
         local scope = Scope.new({
             ["mail"] = false,
+            ["game.clock"] = {
+                attach = function() clock_called = true end,
+                detach = function() clock_called = true end,
+            },
             ["skynet"] = { error = function() end },
             log = { info = function() end, warn = function() end, failure = function() end },
         })
         finally(function()
             scope:restore()
         end)
+
+        -- S-14：Mail.validate_spec 保留输入合法性与 BSON 校验
+        local bad_m1 = Mail.validate_spec({ title = "", content = "x" })
+        assert.is_nil(bad_m1)
+        local bad_m2 = Mail.validate_spec({ title = "t", content = "\xff\xfe" })
+        assert.is_nil(bad_m2)
+        local bad_m3 = Mail.validate_spec({ title = "t", content = "c", ttl_sec = 0 })
+        assert.is_nil(bad_m3)
+        local ok_spec, err_spec = Mail.validate_spec({
+            biz_id = "biz-1",
+            title = "正常邮件",
+            content = "正文",
+            attachments = { { id = 1001, count = 2 }, { id = 1001, count = 3 } },
+            ttl_sec = 3600,
+        })
+        assert.is_nil(err_spec)
+        assert.are.same({ { id = 1001, count = 5 } }, ok_spec.attachments)
+        assert.are.equal("biz-1", ok_spec.biz_id)
 
         local MailService = require("mail")
         local svc = MailService:new()
@@ -782,29 +997,22 @@ return {
                     seq = seq + 1
                     return "M00000000000" .. seq
                 end,
-                now_fn = function() return 1710000000 end,
+                now_fn = function() return cur_now end,
             },
         })
+        -- S-15：.mail 服务使用物理时间，不再挂载未使用的逻辑时钟
+        assert.is_false(clock_called)
 
-        local d1, created1 = svc:send({}, "100001", {
-            biz_key = "comp:1",
+        local d1 = svc:send({}, "100001", {
+            biz_id = "comp:1",
             title = "补偿邮件",
             content = "请查收",
             attachments = { { id = 1001, count = 50 }, { id = 1001, count = 50 } },
         })
-        assert.is_true(created1)
+        assert.are.equal(1, insert_calls)
         assert.are.same({ { id = 1001, count = 100 } }, d1.attachments)
+        assert.are.equal("comp:1", d1.biz_id)
         assert.is_nil(d1.expire_at)
-
-        -- 同 biz_key 重发幂等返回原邮件，不重插
-        local d2, created2 = svc:send({}, "100001", {
-            biz_key = "comp:1",
-            title = "补偿邮件",
-            content = "请查收",
-            attachments = { { id = 1001, count = 100 } },
-        })
-        assert.is_false(created2)
-        assert.are.equal(d1._id, d2._id)
 
         local listed = svc:list({}, "100001")
         assert.are.equal(1, #listed)
@@ -820,7 +1028,57 @@ return {
         assert.are.equal("already_claimed_or_expired", cerr2)
         assert.are.equal(1, svc.sent_total)
         assert.are.equal(1, svc.claimed_total)
+
+        -- 明显过期的邮件在列表与领取侧均不可见/不可领
+        local d_short = svc:send({}, "100001", {
+            biz_id = "comp:short",
+            title = "短效邮件",
+            content = "short",
+            attachments = { { id = 1001, count = 5 } },
+            ttl_sec = 60,
+        }, { now = cur_now })
+        local claim_exp, claim_exp_err = svc:claim({}, "100001", d_short._id, { now = cur_now + 120 })
+        assert.is_nil(claim_exp)
+        assert.are.equal("already_claimed_or_expired", claim_exp_err)
+        local list_after_exp = svc:list({}, "100001", { now = cur_now + 120, unclaimed_only = true })
+        assert.are.equal(0, #list_after_exp)
+
+        -- 游标分页与 unclaimed_only 保障同秒多封与旧未领取邮件可达
+        svc:send({}, "100001", {
+            biz_id = "comp:old",
+            title = "旧未领邮件",
+            content = "old",
+            attachments = { { id = 1001, count = 10 } },
+        }, { now = cur_now + 1 })
+        svc:send({}, "100001", {
+            biz_id = "comp:new1",
+            title = "新邮件1",
+            content = "n1",
+            attachments = { { id = 1001, count = 10 } },
+        }, { now = cur_now + 2 })
+        svc:send({}, "100001", {
+            biz_id = "comp:new2",
+            title = "新邮件2",
+            content = "n2",
+            attachments = { { id = 1001, count = 10 } },
+        }, { now = cur_now + 2 })
+
+        local page1 = svc:list({}, "100001", { now = cur_now + 120, limit = 2, unclaimed_only = true })
+        assert.are.equal(2, #page1)
+        assert.are.equal("comp:new2", page1[1].biz_id)
+        assert.are.equal("comp:new1", page1[2].biz_id)
+        local page2 = svc:list({}, "100001", {
+            now = cur_now + 120,
+            limit = 2,
+            unclaimed_only = true,
+            before_created_at = page1[2].created_at,
+            before_id = page1[2]._id,
+        })
+        assert.are.equal(1, #page2)
+        assert.are.equal("comp:old", page2[1].biz_id)
+
         svc:close()
+        assert.is_false(clock_called)
     end)
 
     it("game.alert 与 .alert 服务：60s 指纹去重、抑制计数与 sink 异常零递归死循环", function()

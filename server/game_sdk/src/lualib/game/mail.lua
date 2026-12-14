@@ -9,10 +9,9 @@ local DEFAULT_COLLECTION = "mails"
 local DEFAULT_TTL_SEC = 30 * 86400
 local DEFAULT_LIST_LIMIT = 50
 local MAX_LIST_LIMIT = 200
-local MAX_BSON_DATE_TS = 0xFFFFFFFF
 
 ---@class game.MailSpec
----@field biz_key string? 业务幂等唯一键（推荐提供，防止重试重复发邮件）
+---@field biz_id string? 可选上游业务单号（用于审计串联与人工核账，不作发信去重账本）
 ---@field title string 邮件标题
 ---@field content string 邮件正文
 ---@field attachments game.ItemEntry[]? 附件道具列表（正整数校验与去重汇总）
@@ -27,69 +26,43 @@ local MAX_BSON_DATE_TS = 0xFFFFFFFF
 ---@field uuid_gen (fun(): string)?
 ---@field now integer? 物理墙钟时间戳（默认 `os.time()`，与 MongoDB TTL 清理时钟一致）
 ---@field limit integer?
+---@field before_created_at integer? 游标分页：仅返回早于该时间戳（或同秒更小 `_id`）的邮件
+---@field before_id string? 游标分页：配合 `before_created_at` 精确翻页
+---@field unclaimed_only boolean? 仅返回未领取附件的邮件
 ---@field push_msg_name string? 发送成功后可选向在线玩家推送红点消息名
 ---@field push_body_fn (fun(doc: table): table)?
 ---@field push_mod table?
+---@field audit_mod table?
 
 ---@class game.Mail
-local Mail = {}
+local Mail = {
+    DEFAULT_TTL_SEC = DEFAULT_TTL_SEC,
+}
 
----@param val any
----@param label string
----@param allow_empty boolean?
----@return boolean ok
----@return string? err
-local function check_safe_string(val, label, allow_empty)
-    if type(val) ~= "string" then
-        return false, label .. " 必须是字符串"
-    end
-    if not allow_empty and val == "" then
-        return false, label .. " 不能为空"
-    end
-    if val:find("%z") or utf8.len(val) == nil then
-        return false, label .. " 不能包含 NUL 或非法 UTF-8"
-    end
-    return true, nil
-end
-
----@param val any
----@param label string
----@param allow_empty boolean?
-local function assert_safe_string(val, label, allow_empty)
-    local ok, err = check_safe_string(val, label, allow_empty)
-    assert(ok, err)
-end
-
----校验并归一化一封个人邮件投递参数（供 `Mail.send`、`Economy` 与 `Player:queue_outbox_mail` 共用，前置拦截非法参数）。
+---校验并归一化一封个人邮件投递参数（供 `Mail.send`、`Economy` 与 `Player:queue_pending_mail` 共用）。
 ---@param spec any
----@param opts { require_biz_key: boolean? }?
 ---@return game.MailSpec? normalized
 ---@return string? err
-function Mail.validate_spec(spec, opts)
+function Mail.validate_spec(spec)
     if type(spec) ~= "table" then
         return nil, "mail spec 必须是 table"
     end
-    local ok_t, err_t = check_safe_string(spec.title, "mail title", false)
+    local ok_t, err_t = bson_util.check_safe_string(spec.title, "mail title", false)
     if not ok_t then
         return nil, err_t
     end
-    local ok_c, err_c = check_safe_string(spec.content, "mail content", true)
+    local ok_c, err_c = bson_util.check_safe_string(spec.content, "mail content", true)
     if not ok_c then
         return nil, err_c
     end
-    if opts and opts.require_biz_key == true then
-        local ok_b, err_b = check_safe_string(spec.biz_key, "mail biz_key", false)
-        if not ok_b then
-            return nil, err_b
-        end
-    elseif spec.biz_key ~= nil then
-        local ok_b, err_b = check_safe_string(spec.biz_key, "mail biz_key", false)
-        if not ok_b then
-            return nil, err_b
+    if spec.biz_id ~= nil then
+        local ok_bi, err_bi = bson_util.check_safe_string(spec.biz_id, "mail biz_id", false)
+        if not ok_bi then
+            return nil, err_bi
         end
     end
     local source = spec.source == nil and "system" or spec.source
-    local ok_s, err_s = check_safe_string(source, "mail source", false)
+    local ok_s, err_s = bson_util.check_safe_string(source, "mail source", false)
     if not ok_s then
         return nil, err_s
     end
@@ -106,7 +79,7 @@ function Mail.validate_spec(spec, opts)
 
     ---@type game.MailSpec
     local normalized = {
-        biz_key = spec.biz_key,
+        biz_id = spec.biz_id,
         title = spec.title,
         content = spec.content,
         attachments = attachments,
@@ -120,28 +93,13 @@ function Mail.validate_spec(spec, opts)
     return normalized, nil
 end
 
----@param opts game.MailOptions?
----@return table?
-local function resolve_bson(opts)
-    if opts and opts.bson ~= nil then
-        return opts.bson
-    end
-    local ok, mod = pcall(require, "bson")
-    if ok and type(mod) == "table" and type(mod.date) == "function" then
-        return mod
-    end
-    return nil
-end
-
----幂等发送一封个人邮件（常规离线发奖与背包溢出均走此接口）。
----提供 `spec.biz_key` 时通过 MongoDB `biz_key` 部分唯一索引 + `$setOnInsert` 保证全链路幂等不重发。
+---单次插入一封个人邮件（不做发信去重账本或重投；重复触发由业务源头凭证拦截，附件由 `Mail.claim` 原子防重）。
 ---@param player_id string
 ---@param spec game.MailSpec
 ---@param opts game.MailOptions?
 ---@return table doc
----@return boolean created
 function Mail.send(player_id, spec, opts)
-    assert_safe_string(player_id, "player_id")
+    bson_util.assert_safe_string(player_id, "player_id")
     local normalized, spec_err = Mail.validate_spec(spec)
     assert(normalized ~= nil, tostring(spec_err))
 
@@ -150,26 +108,21 @@ function Mail.send(player_id, spec, opts)
     local ttl_sec = normalized.ttl_sec or DEFAULT_TTL_SEC
 
     local now = (opts and opts.now) or os.time()
-    assert(type(now) == "number" and math.type(now) == "integer", "now 必须是整数时间戳")
-    local expire_ts = now + ttl_sec
-    assert(
-        expire_ts >= now and expire_ts >= 0 and expire_ts <= MAX_BSON_DATE_TS,
-        "mail expire_ts 超出 bson.date 范围"
-    )
-
+    local audit_mod = (opts and opts.audit_mod) or audit
     local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
     local collection = (opts and opts.collection) or DEFAULT_COLLECTION
     local rpc = (opts and opts.rpc) or require("network.rpc")
     local bson_mod = (opts and opts.bson) or require("bson")
+    local expire_date = bson_util.make_expire_date(now, ttl_sec, bson_mod, "mail expire_ts")
     local gen_id = (opts and opts.uuid_gen) or uuid.gen
 
     local mail_id = gen_id()
-    assert_safe_string(mail_id, "mail_id")
+    bson_util.assert_safe_string(mail_id, "mail_id")
 
     local doc_to_insert = {
         _id = mail_id,
         player_id = player_id,
-        biz_key = normalized.biz_key,
+        biz_id = normalized.biz_id,
         title = normalized.title,
         content = normalized.content,
         attachments = attachments,
@@ -177,75 +130,40 @@ function Mail.send(player_id, spec, opts)
         read = false,
         claimed = #attachments == 0,
         created_at = now,
-        expire_at = bson_mod.date(expire_ts),
+        expire_at = expire_date,
     }
 
-    local doc
-    local created = false
-    if normalized.biz_key ~= nil then
-        local req = {
-            query = { biz_key = normalized.biz_key },
-            update = { ["$setOnInsert"] = doc_to_insert },
-            fields = { expire_at = 0 },
-            upsert = true,
-            new = true,
-        }
-        local code, res_doc, last_err = rpc.call_no_timeout(db_addr, "find_and_modify", collection, req)
-        if code == base_error.call_fail then
-            -- 多协程同 biz_key 并发撞唯一索引时回读既有文档。
-            local r_code, existing =
-                rpc.call(db_addr, "find_one", collection, { biz_key = normalized.biz_key }, { expire_at = 0 })
-            if r_code == base_error.succ and type(existing) == "table" then
-                code, res_doc, last_err = base_error.succ, existing, { updatedExisting = true }
-            end
-        end
-        assert(code == base_error.succ and type(res_doc) == "table", "发送个人邮件失败 code=" .. tostring(code))
-        if res_doc.player_id ~= nil and res_doc.player_id ~= player_id then
-            error(
-                string.format(
-                    "mail biz_key 归属冲突 biz_key=%s existing=%s target=%s",
-                    normalized.biz_key,
-                    tostring(res_doc.player_id),
-                    player_id
-                )
-            )
-        end
-        doc = res_doc
-        doc.expire_at = nil
-        created = type(last_err) == "table" and (last_err.updatedExisting == false or last_err.upserted ~= nil)
-    else
-        local code, count = rpc.call_no_timeout(db_addr, "insert", collection, doc_to_insert)
-        assert(code == base_error.succ and count == 1, "插入个人邮件失败 code=" .. tostring(code))
-        doc = table.deep_copy(doc_to_insert)
-        doc.expire_at = nil
-        created = true
+    local code, count = rpc.call_no_timeout(db_addr, "insert", collection, doc_to_insert)
+    assert(code == base_error.succ and count == 1, "插入个人邮件失败 code=" .. tostring(code))
+
+    local doc = table.deep_copy(doc_to_insert)
+    doc.expire_at = nil
+
+    audit_mod.emit("mail_sent", {
+        player_id = player_id,
+        mail_id = doc._id,
+        biz_id = normalized.biz_id,
+        source = source,
+        attachments = attachments,
+        ttl_sec = ttl_sec,
+    })
+    if opts and type(opts.push_msg_name) == "string" and opts.push_msg_name ~= "" then
+        local pusher = opts.push_mod or require("game.push")
+        local body = type(opts.push_body_fn) == "function" and opts.push_body_fn(doc)
+            or { mail_id = doc._id, title = doc.title }
+        pcall(pusher.to_player, player_id, opts.push_msg_name, body)
     end
 
-    if created then
-        audit.emit("mail_sent", {
-            player_id = player_id,
-            mail_id = doc._id,
-            biz_key = normalized.biz_key,
-            source = source,
-            attachments = attachments,
-        })
-        if opts and type(opts.push_msg_name) == "string" and opts.push_msg_name ~= "" then
-            local pusher = opts.push_mod or require("game.push")
-            local body = type(opts.push_body_fn) == "function" and opts.push_body_fn(doc)
-                or { mail_id = doc._id, title = doc.title }
-            pcall(pusher.to_player, player_id, opts.push_msg_name, body)
-        end
-    end
-
-    return doc, created
+    return doc
 end
 
 ---按 `(created_at DESC, _id DESC)` 查询玩家未过期的个人邮件列表（走 `player_created` 复合索引）。
+---支持可选游标分页（`before_created_at` / `before_id`）与 `unclaimed_only` 过滤，确保旧未领取邮件始终可达。
 ---@param player_id string
 ---@param opts game.MailOptions?
 ---@return table[]
 function Mail.list(player_id, opts)
-    assert_safe_string(player_id, "player_id")
+    bson_util.assert_safe_string(player_id, "player_id")
     local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
     local collection = (opts and opts.collection) or DEFAULT_COLLECTION
     local rpc = (opts and opts.rpc) or require("network.rpc")
@@ -257,8 +175,29 @@ function Mail.list(player_id, opts)
     )
 
     local filter = { player_id = player_id }
-    local bson_mod = resolve_bson(opts)
-    if bson_mod ~= nil and now >= 0 and now <= MAX_BSON_DATE_TS then
+    if opts and opts.unclaimed_only == true then
+        filter.claimed = false
+    end
+    if opts and opts.before_created_at ~= nil then
+        assert(
+            type(opts.before_created_at) == "number" and math.type(opts.before_created_at) == "integer",
+            "before_created_at 必须是整数时间戳"
+        )
+        if opts.before_id ~= nil then
+            bson_util.assert_safe_string(opts.before_id, "before_id")
+            filter["$or"] = {
+                { created_at = { ["$lt"] = opts.before_created_at } },
+                { created_at = opts.before_created_at,              _id = { ["$lt"] = opts.before_id } },
+            }
+        else
+            filter.created_at = { ["$lt"] = opts.before_created_at }
+        end
+    elseif opts and opts.before_id ~= nil then
+        error("before_id 必须配合 before_created_at 使用")
+    end
+
+    local bson_mod = bson_util.resolve_bson(opts)
+    if bson_mod ~= nil and now >= 0 and now <= bson_util.MAX_BSON_DATE_TS then
         filter.expire_at = { ["$gt"] = bson_mod.date(now) }
     end
 
@@ -278,20 +217,21 @@ end
 ---@return table? mail_doc
 ---@return string? err
 function Mail.claim(player_id, mail_id, opts)
-    assert_safe_string(player_id, "player_id")
-    assert_safe_string(mail_id, "mail_id")
+    bson_util.assert_safe_string(player_id, "player_id")
+    bson_util.assert_safe_string(mail_id, "mail_id")
     local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
     local collection = (opts and opts.collection) or DEFAULT_COLLECTION
     local rpc = (opts and opts.rpc) or require("network.rpc")
     local now = (opts and opts.now) or os.time()
+    local audit_mod = (opts and opts.audit_mod) or audit
 
     local query = {
         _id = mail_id,
         player_id = player_id,
         claimed = false,
     }
-    local bson_mod = resolve_bson(opts)
-    if bson_mod ~= nil and now >= 0 and now <= MAX_BSON_DATE_TS then
+    local bson_mod = bson_util.resolve_bson(opts)
+    if bson_mod ~= nil and now >= 0 and now <= bson_util.MAX_BSON_DATE_TS then
         query.expire_at = { ["$gt"] = bson_mod.date(now) }
     end
 
@@ -315,10 +255,10 @@ function Mail.claim(player_id, mail_id, opts)
     end
     doc.expire_at = nil
 
-    audit.emit("mail_claimed", {
+    audit_mod.emit("mail_claimed", {
         player_id = player_id,
         mail_id = doc._id,
-        biz_key = doc.biz_key,
+        biz_id = doc.biz_id,
         source = doc.source,
         attachments = doc.attachments or {},
     })
@@ -331,8 +271,8 @@ end
 ---@param opts game.MailOptions?
 ---@return boolean
 function Mail.mark_read(player_id, mail_id, opts)
-    assert_safe_string(player_id, "player_id")
-    assert_safe_string(mail_id, "mail_id")
+    bson_util.assert_safe_string(player_id, "player_id")
+    bson_util.assert_safe_string(mail_id, "mail_id")
     local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
     local collection = (opts and opts.collection) or DEFAULT_COLLECTION
     local rpc = (opts and opts.rpc) or require("network.rpc")

@@ -285,11 +285,12 @@ local function setup_agent(opts)
             call_no_timeout = function(target, cmd, col, arg1, arg2)
                 if target == ".mail" and cmd == "send" then
                     local pid, mail_spec = col, arg1
-                    if fail_mail_sends[mail_spec.biz_key] then
+                    local key = mail_spec.biz_id or mail_spec.title
+                    if fail_mail_sends[key] then
                         return base_error.call_fail
                     end
                     mail_sends[#mail_sends + 1] = { player_id = pid, spec = table.deep_copy(mail_spec) }
-                    return base_error.succ, { _id = "mail-" .. #mail_sends, biz_key = mail_spec.biz_key }
+                    return base_error.succ, { _id = "mail-" .. #mail_sends, biz_id = mail_spec.biz_id }
                 end
                 if target == ".database" and cmd == "insert" and col == "players" then
                     db_players[arg1.player_id] = table.deep_copy(arg1)
@@ -1006,12 +1007,40 @@ describe("agent service", function()
         assert.is_true(family_names["agent_requests_total"])
         assert.is_true(family_names["agent_saves_total"])
 
-        -- 停机存盘：100001 失败、100002 仍成功落盘，close() 返回 false 且不卡死
+        -- 停机存盘：100001 失败、100002 成功落盘；100001 不销毁内存对象、保留脏状态与失败审计告警，恢复后可幂等重试落盘
+        local logout_calls = 0
+        local orig_logout = env.service.players["100001"].modules.demo.on_logout
+        env.service.players["100001"].modules.demo.on_logout = function(self_mod)
+            logout_calls = logout_calls + 1
+            return orig_logout(self_mod)
+        end
+
         env.fail_save_pids["100001"] = true
         local close_ok = env.service:close()
         assert.is_false(close_ok)
         assert.are.equal(22, env.db_players["100002"].modules.demo.echo_count)
+        assert.is_nil(env.service.players["100002"])
+        assert.are.equal(1, env.service:online({}).loaded)
+        assert.are.equal(0, env.service:online({}).online)
+        assert.is_not_nil(env.service.players["100001"])
+        assert.is_true(env.service.players["100001"]:has_dirty())
+        assert.are.equal(1, logout_calls)
+
+        local saw_shutdown_audit = false
+        for _, a in ipairs(env.audits) do
+            if a.event == "shutdown_save_failed" and a.fields.player_id == "100001" then
+                saw_shutdown_audit = true
+            end
+        end
+        assert.is_true(saw_shutdown_audit)
+
+        -- DB 恢复后重试 Agent:close()：不再重复触发 on_logout，仅完成脏数据落盘并释放玩家对象
+        env.fail_save_pids["100001"] = nil
+        local close_retry_ok = env.service:close()
+        assert.is_true(close_retry_ok)
+        assert.are.equal(11, env.db_players["100001"].modules.demo.echo_count)
         assert.are.equal(0, env.service:online({}).loaded)
+        assert.are.equal(1, logout_calls)
     end)
 
     it("客户端 GmReq 权限门控（默认 403、is_gm/client_enabled 放行、严禁服级 GM 转发）与审计", function()
@@ -2116,7 +2145,7 @@ describe("agent service", function()
         assert.is_truthy(env.get_pending_op("100090", "op-poison-throw").error:find("handler explode", 1, true))
         assert.are.equal(9, shared_db_players["100090"].modules.demo.echo_count)
 
-        -- 3. 宽限期卸载时 mark_done 失败：玩家档已落盘，不驱逐等待重试；恢复后卸载成功且绝不重发
+        -- 3. mark_done 失败时与玩家存盘/卸载解耦：玩家档已落盘，op-done-fail 停在 claimed 留痕交人工核实且绝不重发，正常宽限期卸载不被阻断
         shared_pending_ops["100090"][#shared_pending_ops["100090"] + 1] = {
             _id = "op-done-fail",
             player_id = "100090",
@@ -2131,18 +2160,21 @@ describe("agent service", function()
         assert.are.equal(10, p.modules.demo.echo_count)
         assert.are.equal(10, shared_db_players["100090"].modules.demo.echo_count)
         assert.are.equal("claimed", env.get_pending_op("100090", "op-done-fail").status)
+        assert.is_false(p:has_dirty())
+        local saw_done_fail_audit = false
+        for _, a in ipairs(env.audits) do
+            if a.event == "inbox_done_failed" and a.fields.op_ids[1] == "op-done-fail" then
+                saw_done_fail_audit = true
+            end
+        end
+        assert.is_true(saw_done_fail_audit)
 
         env.service:disconnect({}, "100090", "gate", "gate", "boot-1", 1)
         env.service.timer:advance(5)
         env.flush_forks()
-        assert.are.equal(p, env.service.players["100090"])
-        assert.is_true(p:has_dirty())
-
-        env.fail_done_ids["op-done-fail"] = nil
-        env.service.timer:advance(5)
-        env.flush_forks()
         assert.is_nil(env.service.players["100090"])
-        assert.are.equal("done", env.get_pending_op("100090", "op-done-fail").status)
+        assert.are.equal("claimed", env.get_pending_op("100090", "op-done-fail").status)
+        env.fail_done_ids["op-done-fail"] = nil
 
         -- 4. 模拟“认领后、玩家存档前”崩溃：重启新 Agent 复用同一 DB，op-crash-before-save 停在 claimed 绝不重发
         shared_pending_ops["100090"][#shared_pending_ops["100090"] + 1] = {
@@ -2344,7 +2376,7 @@ describe("agent service", function()
         env.fail_save_pids["100201"] = nil
     end)
 
-    it("持久化玩家发件箱（players.outbox）：落盘前崩溃零刷物、落盘后发信前崩溃重登自动补发、单封失败不卡存档与跨天计数", function()
+    it("一次发信（内存暂存 + 存档成功后单次投递）与正常增量改名全链路验证", function()
         local Economy = require("game.economy")
         local Condition = require("game.condition")
         local Events = require("player.events")
@@ -2374,18 +2406,18 @@ describe("agent service", function()
         end
         p.modules.demo:once_event(Events.ECONOMY_CHANGED, "on_once_hit")
 
-        -- 故障测试 A：非法发件箱邮件（空标题）入队时直接拒绝，绝不污染玩家存档
+        -- A：非法待发邮件（空标题）入队时直接拒绝，不污染玩家状态
         assert.has_error(function()
-            p:queue_outbox_mail({
-                biz_key = "bad:1",
+            p:queue_pending_mail({
+                biz_id = "bad:1",
                 title = "",
                 content = "bad",
                 attachments = { { id = 2, count = 1 } },
             })
         end)
-        assert.are.equal(0, #p.outbox)
+        assert.are.equal(0, #p.pending_mails)
 
-        -- 故障测试 B：真实 Player:check_rollover() 跨天触发 7 日登录 counter 条件，仅 +1 绝不刷满
+        -- B：真实 Player:check_rollover() 跨天触发 7 日登录 counter 条件，仅 +1 绝不刷满
         local tracker = Condition.new({ player = p, target = p.modules.demo })
         tracker:add("login_7d", { type = "counter", event = Events.NEW_DAY, target = 7 })
         clock.set_offset(86400, "dev")
@@ -2402,10 +2434,12 @@ describe("agent service", function()
             apply_cost = function(id, count)
                 bal[id] = (bal[id] or 0) - count
                 p.modules.demo:mark_dirty()
+                return true
             end,
             apply_grant = function(id, count)
                 bal[id] = (bal[id] or 0) + count
                 p.modules.demo:mark_dirty()
+                return true
             end,
         }
 
@@ -2414,40 +2448,64 @@ describe("agent service", function()
             grants = { { id = 2, count = 3 } },
             reason = "paid_box",
             biz_id = "box-1",
-        }, { adapter = adapter })
+        }, { adapter = adapter, audit_mod = require("game.audit") })
         assert.is_true(ok_ex)
-        assert.are.equal("overflow:100301:box-1", res_ex.overflow_mail_biz_key)
+        assert.are.same({ { id = 2, count = 3 } }, res_ex.overflow)
         assert.is_true(p.need_immediate_save)
         assert.are.equal(0, #env.mail_sends) -- 未落盘前绝不发邮件
-        assert.are.equal(1, #p.outbox)
+        assert.are.equal(1, #p.pending_mails)
 
         -- once_event 仅在首次事件触发，再次触发不再响应
         p:emit(Events.ECONOMY_CHANGED, {})
         assert.are.equal(1, once_hits)
 
-        -- 故障 1：players 存盘失败（模拟落盘前崩溃）-> 绝不调 .mail:send，杜绝刷物
+        -- 故障 1：players 存盘失败 -> 绝不调 .mail:send，待发邮件随脏数据保留等待重存
         env.fail_save_pids["100301"] = true
-        local ok_save1 = p:flush_save()
-        assert.is_false(ok_save1)
+        assert.is_false(p:flush_save())
         assert.are.equal(0, #env.mail_sends)
-        assert.are.equal(1, #p.outbox)
+        assert.are.equal(1, #p.pending_mails)
 
-        -- 故障 2：players 落盘成功（含 players.outbox），但 .mail:send 失败（模拟落盘后发信前崩溃/邮件服务抖动）
-        -- -> 玩家档落盘成功不阻塞卸载，players.outbox 已安全持久化在 MongoDB
+        -- 正常落盘：仅写 1 次 players 文档（无 outbox 字段、无清队列二次写库），并调用 .mail:send 1 次
         env.fail_save_pids["100301"] = nil
-        env.fail_mail_sends["overflow:100301:box-1"] = true
-        local ok_save2 = p:flush_save()
-        assert.is_true(ok_save2)
-        assert.are.equal(0, #env.mail_sends)
-        assert.are.equal(1, #p.outbox)
-        assert.are.equal(1, #env.db_players["100301"].outbox)
-        assert.are.equal("overflow:100301:box-1", env.db_players["100301"].outbox[1].biz_key)
+        local updates_before = env.get_update_calls()
+        assert.is_true(p:flush_save())
+        assert.are.equal(updates_before + 1, env.get_update_calls())
+        assert.is_nil(env.db_players["100301"].outbox)
+        assert.are.equal(1, #env.mail_sends)
+        assert.are.equal("100301", env.mail_sends[1].player_id)
+        assert.are.equal("box-1", env.mail_sends[1].spec.biz_id)
+        assert.are.same({ { id = 2, count = 3 } }, env.mail_sends[1].spec.attachments)
+        assert.are.equal(0, #p.pending_mails)
 
-        -- 故障 3：模拟进程崩溃重启后玩家重新登录加载存档 -> 自动从 players.outbox 恢复并触发补发，下一次存盘清掉 players.outbox
+        -- 故障 2：落盘成功但 .mail:send 失败 -> 留痕告警供按 biz_id 核查，后续存盘与重登均绝不再补投
+        local ok_ex2 = Economy.exchange(p, {
+            costs = { { id = 1, count = 20 } },
+            grants = { { id = 2, count = 4 } },
+            reason = "paid_box",
+            biz_id = "box-2-fail",
+        }, { adapter = adapter, audit_mod = require("game.audit") })
+        assert.is_true(ok_ex2)
+        env.fail_mail_sends["box-2-fail"] = true
+        assert.is_true(p:flush_save())
+        assert.are.equal(1, #env.mail_sends) -- box-2-fail 失败
+        assert.are.equal(0, #p.pending_mails)
+
+        local saw_econ_audit, saw_dispatch_fail = false, false
+        for _, a in ipairs(env.audits) do
+            if a.event == "economy_change" and a.fields.biz_id == "box-2-fail" then
+                saw_econ_audit = true
+                assert.are.same({ { id = 2, count = 4 } }, a.fields.overflow)
+            elseif a.event == "mail_dispatch_failed" and a.fields.biz_id == "box-2-fail" then
+                saw_dispatch_fail = true
+            end
+        end
+        assert.is_true(saw_econ_audit)
+        assert.is_true(saw_dispatch_fail)
+
+        -- 模拟进程崩溃重启后重登：允许漏发，按 biz_id 可查应发附件，重登绝不重发
+        env.fail_mail_sends["box-2-fail"] = nil
         env.service:_unregister_player(p)
         p:destroy()
-        env.fail_mail_sends["overflow:100301:box-1"] = nil
-
         assert.is_true(env.service:login({}, {
             player_id = "100301",
             account = "ov_user",
@@ -2459,47 +2517,17 @@ describe("agent service", function()
             seq = 1,
         }).ok)
         local p2 = assert(env.service.players["100301"])
-        assert.are.equal(1, #p2.outbox)
-        -- 冲刷登录触发的异步存盘与发信补发任务
         env.flush_forks()
         assert.are.equal(1, #env.mail_sends)
-        assert.are.equal("100301", env.mail_sends[1].player_id)
-        assert.are.equal("overflow:100301:box-1", env.mail_sends[1].spec.biz_key)
-        assert.are.same({ { id = 2, count = 3 } }, env.mail_sends[1].spec.attachments)
-        assert.are.equal(0, #p2.outbox)
+        assert.are.equal(0, #p2.pending_mails)
 
-        -- 下一次存盘将已发出的条目从 players.outbox 清理干净
-        assert.is_true(p2:flush_save())
-        assert.are.equal(0, #env.db_players["100301"].outbox)
-
-        local found_dispatch_audit = false
-        for _, a in ipairs(env.audits) do
-            if a.event == "outbox_mail_dispatched" and a.fields.biz_key == "overflow:100301:box-1" then
-                found_dispatch_audit = true
-            end
-        end
-        assert.is_true(found_dispatch_audit)
-
-        -- 故障 4：卸载/关服单次 flush_save 必须循环把已发出邮件从 MongoDB players.outbox 清空（防 30 天过期复活）
-        p2:queue_outbox_mail({
-            biz_key = "unload:100301:1",
-            title = "关服前发信",
-            content = "test",
-            attachments = { { id = 2, count = 1 } },
-            source = "system",
-        })
-        assert.is_true(p2:flush_save())
-        assert.are.equal(0, #p2.outbox)
-        assert.are.equal(0, #env.db_players["100301"].outbox)
-        assert.are.equal("unload:100301:1", env.mail_sends[#env.mail_sends].spec.biz_key)
-
-        -- 故障 5：创角 on_create 中发出的欢迎邮件必须随初始玩家档一起落库 players.outbox 并在登录后自动补发
+        -- 场景 3：创角 on_create 中调用 send_mail_after_save 随登录后触发一次发信，且不写 players.outbox
         local DemoMod = require("player.modules.demo")
         local orig_on_create = DemoMod.on_create
         DemoMod.on_create = function(self_mod)
             orig_on_create(self_mod)
-            self_mod:send_outbox_mail({
-                biz_key = "welcome:" .. self_mod.player.player_id,
+            self_mod:send_mail_after_save({
+                biz_id = "welcome:" .. self_mod.player.player_id,
                 title = "创角欢迎礼",
                 content = "欢迎来到游戏",
                 attachments = { { id = 1, count = 100 } },
@@ -2518,81 +2546,29 @@ describe("agent service", function()
         }).ok
         DemoMod.on_create = orig_on_create
         assert.is_true(ok_create_login)
-        assert.are.equal(1, #env.db_players["100302"].outbox)
-        assert.are.equal("welcome:100302", env.db_players["100302"].outbox[1].biz_key)
+        assert.is_nil(env.db_players["100302"].outbox)
         env.flush_forks()
-        assert.are.equal("welcome:100302", env.mail_sends[#env.mail_sends].spec.biz_key)
+        assert.are.equal(2, #env.mail_sends)
+        assert.are.equal("welcome:100302", env.mail_sends[2].spec.biz_id)
 
-        -- 故障 6：加载历史存档遇到非法 outbox 条目（含 NaN/稀疏数组等不可 JSON 编码的坏数据）时，
-        -- 丢弃前必须写审计并额外用纯文本序列化写入 log.failure 兜底留底
-        local failure_logs = {}
-        local orig_log_failure = require("log").failure
-        require("log").failure = function(tag, action, msg)
-            failure_logs[#failure_logs + 1] = { tag = tag, action = action, msg = msg }
-            if orig_log_failure then
-                orig_log_failure(tag, action, msg)
-            end
-        end
-        env.db_players["100303"] = {
-            player_id = "100303",
-            account = "legacy_user",
-            created_at = 1700000000,
-            last_login_at = 1700000000,
-            last_day_index = 19675,
-            last_week_index = 2810,
-            flags = {},
-            applied_migrations = {},
-            outbox = {
-                {
-                    biz_key = "legacy:bad:1",
-                    title = "", -- 非法空标题
-                    content = "old content",
-                    attachments = { { id = 2, count = 9 } },
-                    source = "overflow",
-                },
-                {
-                    biz_key = "legacy:nan:2",
-                    title = "含NaN坏条目",
-                    content = "nan fallback",
-                    attachments = { [1] = { id = 3, count = 0 / 0 }, [5] = { id = 4, count = 7 } },
-                    source = "overflow",
-                },
-            },
-            modules = {},
-        }
-        local ok_legacy_login = env.service:login({}, {
-            player_id = "100303",
-            account = "legacy_user",
-            gate_node = "gate",
-            gate_service = "gate",
-            gate_boot = "boot-4",
-            budget_ticks = 1000,
-            session_id = 4,
-            seq = 1,
-        }).ok
-        require("log").failure = orig_log_failure
-        assert.is_true(ok_legacy_login)
-        local found_invalid_audit = nil
-        for _, a in ipairs(env.audits) do
-            if a.event == "outbox_mail_invalid" and a.fields.biz_key == "legacy:bad:1" then
-                found_invalid_audit = a.fields
-            end
-        end
-        assert.is_not_nil(found_invalid_audit)
-        assert.are.same({ { id = 2, count = 9 } }, found_invalid_audit.attachments)
-        assert.are.equal("old content", found_invalid_audit.content)
+        -- 场景 4：通过正常增量存档改名，遇冲突失败后仍可正常存盘与卸载重登
+        env.fail_save_pids["100301"] = true
+        local ok_ren_fail = p2:rename("ConflictName", function()
+            p2.modules.demo.echo_count = 42
+            p2.modules.demo:mark_dirty()
+            return true
+        end)
+        assert.is_false(ok_ren_fail)
+        assert.is_nil(p2.name)
+        env.fail_save_pids["100301"] = nil
+        assert.is_true(p2:flush_save())
+        assert.is_nil(env.db_players["100301"].name)
+        assert.are.equal(42, env.db_players["100301"].modules.demo.echo_count)
 
-        local found_nan_raw_log = false
-        for _, entry in ipairs(failure_logs) do
-            if
-                entry.action == "outbox_load"
-                and entry.msg:find("legacy:nan:2", 1, true)
-                and entry.msg:find("nan fallback", 1, true)
-            then
-                found_nan_raw_log = true
-            end
-        end
-        assert.is_true(found_nan_raw_log)
+        local ok_ren_ok = p2:rename("HeroAlice")
+        assert.is_true(ok_ren_ok)
+        assert.are.equal("HeroAlice", p2.name)
+        assert.are.equal("HeroAlice", env.db_players["100301"].name)
     end)
 
     it("在线 PingRes 携带 head_sid、登录/重连预算耗尽不产生副作用、RPC 返回帧超限按 FIFO 溢流 deliver", function()

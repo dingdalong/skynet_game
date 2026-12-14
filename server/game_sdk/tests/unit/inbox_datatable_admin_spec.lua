@@ -101,6 +101,10 @@ describe("game.inbox, game.datatable & service.admin", function()
             end,
             call = function(addr, cmd, col, filter, opts)
                 calls[#calls + 1] = { kind = "call", addr = addr, cmd = cmd, col = col, filter = filter, opts = opts }
+                if cmd == "find_one" then
+                    local existing = docs[filter._id]
+                    return base_error.succ, existing and table.deep_copy(existing) or nil
+                end
                 assert.are.equal("find", cmd)
                 local rows = {}
                 for _, d in pairs(docs) do
@@ -352,6 +356,29 @@ describe("game.inbox, game.datatable & service.admin", function()
                 wake = false,
             })
         end, "归属冲突")
+
+        -- 9. 并发 upsert 触发 E11000 (call_fail) 时自动回读既有记录返回 (doc, false) 不报错，且 mark_done 返回 (updated, expected)
+        local race_rpc = {
+            call_no_timeout = function(_addr, cmd)
+                assert.are.equal("find_and_modify", cmd)
+                return base_error.call_fail
+            end,
+            call = fake_rpc.call,
+            send = fake_rpc.send,
+        }
+        local race_doc, race_created = inbox.enqueue("100001", { id = "op-1", kind = "mail", payload = {} }, {
+            rpc = race_rpc,
+            bson = fake_bson,
+            now = 1700000000,
+            wake = false,
+        })
+        assert.is_false(race_created)
+        assert.are.equal("done", assert(race_doc).status)
+
+        local partial_updated, partial_expected =
+            inbox.mark_done({ "op-p1", "op-1" }, ".database", { rpc = fake_rpc, now = 1700000220 })
+        assert.are.equal(1, partial_updated)
+        assert.are.equal(2, partial_expected)
 
         -- 9. bson.date 32 位上限边界：0xFFFFFFFF 允许，超界与溢出拒绝
         local boundary_doc = inbox.enqueue("100001", {

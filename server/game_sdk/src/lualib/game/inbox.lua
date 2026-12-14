@@ -8,7 +8,6 @@ local DEFAULT_TTL_SEC = 30 * 86400
 local DEFAULT_CLAIM_LIMIT = 50
 local DEFAULT_STALE_SEC = 60
 local DEFAULT_STUCK_LIMIT = 50
-local MAX_BSON_DATE_TS = 0xFFFFFFFF
 local MARK_DONE_BATCH_SIZE = 256
 local MAX_ERROR_BYTES = 512
 
@@ -42,12 +41,8 @@ local MAX_ERROR_BYTES = 512
 ---@class game.Inbox
 local Inbox = {}
 
----@param value any
----@param label string
-local function assert_safe_string(value, label)
-    assert(type(value) == "string" and value ~= "", label .. " 必须是非空字符串")
-    assert(not value:find("%z") and utf8.len(value) ~= nil, label .. " 不能包含 NUL 或非法 UTF-8")
-end
+local assert_safe_string = bson_util.assert_safe_string
+local resolve_bson_mod = bson_util.resolve_bson
 
 ---@param err_msg any
 ---@return string
@@ -67,20 +62,6 @@ local function sanitize_error_msg(err_msg)
         end
     end
     return raw
-end
-
----@param opts game.InboxOptions?
----@return table?
-local function resolve_bson_mod(opts)
-    local bson_mod = (opts and opts.bson) or nil
-    if bson_mod ~= nil then
-        return bson_mod
-    end
-    local ok_bson, loaded_bson = pcall(require, "bson")
-    if ok_bson and type(loaded_bson) == "table" and type(loaded_bson.date) == "function" then
-        return loaded_bson
-    end
-    return nil
 end
 
 ---@param opts game.InboxOptions?
@@ -156,29 +137,18 @@ function Inbox.enqueue(player_id, op, opts)
     local rpc = (opts and opts.rpc) or require("network.rpc")
     local bson_mod = (opts and opts.bson) or require("bson")
     local now = (opts and opts.now) or os.time()
-    assert(type(now) == "number" and math.type(now) == "integer", "now 必须是整数时间戳")
-    local expire_ts = now + ttl
-    assert(
-        expire_ts >= now and expire_ts >= 0 and expire_ts <= MAX_BSON_DATE_TS,
-        "inbox expire_ts 超出 bson.date 32 位范围 [0, 0xFFFFFFFF]: " .. tostring(expire_ts)
-    )
+    local expire_date = bson_util.make_expire_date(now, ttl, bson_mod, "inbox expire_ts")
 
-    local code, doc, last_err = rpc.call_no_timeout(db_addr, "find_and_modify", collection, {
-        query = { _id = op.id },
-        update = {
-            ["$setOnInsert"] = {
-                _id = op.id,
-                player_id = player_id,
-                kind = op.kind,
-                payload = op.payload or {},
-                status = "pending",
-                created_at = now,
-                expire_at = bson_mod.date(expire_ts),
-            },
-        },
-        upsert = true,
-        new = true,
-    })
+    local doc_to_insert = {
+        _id = op.id,
+        player_id = player_id,
+        kind = op.kind,
+        payload = op.payload or {},
+        status = "pending",
+        created_at = now,
+        expire_at = expire_date,
+    }
+    local code, doc, created = bson_util.upsert_once(rpc, db_addr, collection, { _id = op.id }, doc_to_insert)
     assert(code == base_error.succ, "inbox enqueue 写入失败 id=" .. op.id .. " code=" .. tostring(code))
     if type(doc) == "table" and doc.player_id ~= nil and doc.player_id ~= player_id then
         error(
@@ -191,7 +161,6 @@ function Inbox.enqueue(player_id, op, opts)
         )
     end
 
-    local created = type(last_err) == "table" and (last_err.updatedExisting == false or last_err.upserted ~= nil)
     local should_wake = (not opts or opts.wake ~= false)
         and (created or (type(doc) == "table" and doc.status == "pending"))
     if should_wake then
@@ -225,7 +194,7 @@ function Inbox.claim_next(player_id, db_addr, opts)
         status = "pending",
     }
     if not resolved_opts or resolved_opts.filter_expired ~= false then
-        if now >= 0 and now <= MAX_BSON_DATE_TS then
+        if now >= 0 and now <= bson_util.MAX_BSON_DATE_TS then
             local bson_mod = resolve_bson_mod(resolved_opts)
             if bson_mod ~= nil then
                 query.expire_at = { ["$gt"] = bson_mod.date(now) }
@@ -289,10 +258,11 @@ end
 ---@param db_addr (network.RpcAddress|game.InboxOptions)?
 ---@param opts game.InboxOptions?
 ---@return integer updated
+---@return integer expected
 function Inbox.mark_done(op_ids, db_addr, opts)
     assert(type(op_ids) == "table", "op_ids 必须是数组")
     if #op_ids == 0 then
-        return 0
+        return 0, 0
     end
     local resolved_db, collection, rpc, resolved_opts = resolve_db_context(db_addr, opts)
     local now = (resolved_opts and resolved_opts.now) or os.time()
@@ -318,7 +288,7 @@ function Inbox.mark_done(op_ids, db_addr, opts)
         updated = updated + (matched or 0)
         idx = last + 1
     end
-    return updated
+    return updated, #op_ids
 end
 
 ---将无模块处理或执行抛错的毒消息从 `claimed` 翻为 `failed` 并记录截断后的错误详情，供运维排查与人工处理。

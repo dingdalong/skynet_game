@@ -1124,8 +1124,7 @@ function Login:_register_gm_commands()
         { name = "player_cmd",    method = "_gm_player_cmd",    desc = "Invoke a registered module.gm command on a player" },
         { name = "inbox_enqueue", method = "_gm_inbox_enqueue", desc = "Enqueue an idempotent pending_ops item" },
         { name = "inbox_stuck",   method = "_gm_inbox_stuck",   desc = "List stuck claimed or failed pending_ops items" },
-        { name = "orders_stuck",  method = "_gm_orders_stuck",  desc = "List stuck claimed payment orders" },
-        { name = "order_reissue", method = "_gm_order_reissue", desc = "Reissue a stuck claimed payment order via mail" },
+        { name = "orders_stuck",  method = "_gm_orders_stuck",  desc = "List stuck claimed payment orders (read-only)" },
     }
     for i = 1, #specs do
         local spec = specs[i]
@@ -1914,68 +1913,6 @@ function Login:_gm_orders_stuck(args)
             count = #rows,
             items = rows,
         },
-    }
-end
-
----@param args table
----@param ctx table?
----@return table
-function Login:_gm_order_reissue(args, ctx)
-    local order_id = args.order_id
-    if type(order_id) ~= "string" or order_id == "" then
-        return { ok = false, code = game_error.BAD_REQUEST, error = "order_id required" }
-    end
-    if args.allow_reissuing ~= nil and type(args.allow_reissuing) ~= "boolean" then
-        return { ok = false, code = game_error.BAD_REQUEST, error = "allow_reissuing must be a boolean" }
-    end
-    local stale_sec
-    if args.stale_sec ~= nil then
-        stale_sec = to_exact_integer(args.stale_sec)
-        if stale_sec == nil or stale_sec < 1 then
-            return { ok = false, code = game_error.BAD_REQUEST, error = "stale_sec must be a positive integer" }
-        end
-    end
-
-    local ok_reissue, res_or_err = payment.reissue_stuck(order_id, function(order_doc)
-        if type(order_doc.rewards) ~= "table" or #order_doc.rewards == 0 then
-            return false, "empty_order_rewards"
-        end
-        local code = network_rpc.call_no_timeout(".mail", "send", order_doc.player_id, {
-            biz_key = "order:" .. order_doc.order_id,
-            title = "充值补发邮件",
-            content = "您的充值商品已补发，请查收附件。",
-            attachments = order_doc.rewards,
-            source = "payment",
-        })
-        if code ~= base_error.succ then
-            return false, "mail_send_failed:" .. tostring(code)
-        end
-        return true
-    end, {
-        actor = (type(ctx) == "table" and ctx.actor) or "gm",
-        now = self:_wall_time_sec(),
-        stale_sec = stale_sec,
-        allow_reissuing = args.allow_reissuing == true,
-    })
-
-    if not ok_reissue then
-        local err_str = tostring(res_or_err)
-        if err_str == "order_not_found" then
-            return { ok = false, code = game_error.NOT_FOUND, error = err_str }
-        end
-        if
-            err_str == "order_not_stale"
-            or err_str == "empty_order_rewards"
-            or err_str:find("^order_not_claimed:")
-        then
-            return { ok = false, code = game_error.BAD_REQUEST, error = err_str }
-        end
-        return { ok = false, code = game_error.INTERNAL_ERROR, error = err_str }
-    end
-
-    return {
-        ok = true,
-        result = res_or_err,
     }
 end
 

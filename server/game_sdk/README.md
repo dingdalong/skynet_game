@@ -4,8 +4,11 @@
 
 ## 专题手册导航
 
+设计评审先读[防御分级与人工处置](docs/reliability-and-defense-levels.md)。客户端接入参考 [Ready 就绪设计](docs/protocol-and-push.md#ready-flow)，充值接入参考[外部 GM 后台职责](docs/external-and-commerce.md#gm-payment)。两项设计均已标明当前实现范围。
+
 | 主题 | 涵盖内容 | 手册 |
 | --- | --- | --- |
+| 防御分级与务实容错规范 | L1/L2/L3、经济异常不自动回滚、客服核账与补偿、登录和人数控制、数据库使用 | [reliability-and-defense-levels.md](docs/reliability-and-defense-levels.md) |
 | 客户端协议契约 | 16B 固定帧头、FNV-1a ID、`ErrorCode` 真源、重连与上行幂等、Skynet WS 子协议约束 | [proto/README.md](../../proto/README.md) |
 | 协议、路由推送与网关接入 | `game.protocol` / `game.error` / `game.route` / `game.push` / `game.player_call` 与 `ws_gate` | [protocol-and-push.md](docs/protocol-and-push.md) |
 | 玩家体系、模块与增量存盘 | `game.config` / `auth` / `id` / `clock` / `calendar` / `bson_util`、`database.game`、`login` + `agent×N`、`player` 模块与 `<close>` 忙守卫 | [player-and-modules.md](docs/player-and-modules.md) |
@@ -34,12 +37,12 @@
 | 声明式条件进度引擎（原生挂接 `Player.events`） | `require("game.condition")` | [condition.lua](src/lualib/game/condition.lua) |
 | 道具列表去重合并、正整数校验与 64 位防溢出 | `require("game.item_util")` | [item_util.lua](src/lualib/game/item_util.lua) |
 | 纯整数掉落（万分比独立概率 + 预计算整数前缀和二分） | `require("game.drop")` | [drop.lua](src/lualib/game/drop.lua) |
-| 个人邮件逻辑库（`biz_key` 幂等发送与原子防重领奖） | `require("game.mail")` | [mail.lua](src/lualib/game/mail.lua) |
-| 三段式事务经济门面（合并 → 校验 → 执行 + 审计 + 溢出邮发） | `require("game.economy")` | [economy.lua](src/lualib/game/economy.lua) |
+| 个人邮件（[一次发送与原子领奖设计](docs/gameplay-core.md)） | `require("game.mail")` | [mail.lua](src/lualib/game/mail.lua) |
+| 经济操作（合并 → 校验 → 执行 + 审计 + 溢出邮发） | `require("game.economy")` | [economy.lua](src/lualib/game/economy.lua) |
 | 节点级去重告警钩子安装与主动上报 | `require("game.alert")` | [alert.lua](src/lualib/game/alert.lua) |
 | 支付验签（HMAC/RSA/ECDSA）、AES-GCM 解密与防重订单账本 | `require("game.payment")` | [payment.lua](src/lualib/game/payment.lua) |
 | `lua-utf8` 文本宽度/控制符校验与外部 HTTP 敏感词审核 | `require("game.text")` | [text.lua](src/lualib/game/text.lua) |
-| Redis 缓存占坑 + `players.name` 部分唯一索引四步改名 | `require("game.name_registry")` | [name_registry.lua](src/lualib/game/name_registry.lua) |
+| [唯一改名与玩家存档](docs/external-and-commerce.md) | `require("game.name_registry")` | [name_registry.lua](src/lualib/game/name_registry.lua) |
 | Redis `MGET`/`MSETEX` 离线玩家名片缓存与索引回源 | `require("game.profile_cache")` | [profile_cache.lua](src/lualib/game/profile_cache.lua) |
 | 服级与玩家级 GM 命令注册表（自带审计） | `require("game.gm")` | [gm.lua](src/lualib/game/gm.lua) |
 | 逻辑时钟与 `datacenter + multicast` 全服务偏移同步 | `require("game.clock")` | [clock.lua](src/lualib/game/clock.lua) |
