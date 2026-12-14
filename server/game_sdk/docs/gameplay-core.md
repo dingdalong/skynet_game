@@ -79,7 +79,7 @@
 
 ## 四、声明式条件进度引擎（`game.condition`）与节点级去重告警（`.alert`）
 
-- **`game.condition`**：原生挂载 `Player.events`（配合 [player/events.lua](../../game/src/lualib/player/events.lua) 统一事件常量），支持 `counter`、`threshold`、`flag` 与自定义条件类型；在 `add()` 与 `load()` 时强制执行 `evaluate()` 同步已有玩家状态（避免已达标条件卡死），达成后自动退订事件并通过方法名回调（兼容热更新）。
+- **`game.condition`**：原生挂载 `Player.events`（配合 [player/events.lua](../../game/src/lualib/player/events.lua) 统一事件常量），支持 `counter`、`threshold`、`flag` 与自定义条件类型（跨连续热修保留已注册类型与追踪器类表）；在 `add()` 与 `load()` 时强制执行 `evaluate()` 同步已有玩家状态（避免已达标条件卡死），达成后自动退订事件并通过方法名回调；回调内删除或替换条目时复核条目实例一致性，避免继续触发旧条目完成回调。
 - **节点级告警（`game.alert` + `.alert`）**：
   - 节点启动即拉起唯一 `.alert` 服务，各服务调用 `alert.install()` 将 `log.set_alert_hook` 设为**严格非让出**的 `skynet.send(".alert", "lua", "report", event)`；
   - `.alert` 按 `FNV-1a(tag, action, first_line)` 在 60 秒窗口内去重并累计抑制数，配合令牌桶全局限流；sink 异常时只写 `skynet.error` 绝不回写 `log.failure`，彻底杜绝告警递归死循环。

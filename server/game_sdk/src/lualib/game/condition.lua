@@ -1,5 +1,8 @@
 local class = require("class")
 
+local modname = ...
+local existing = (type(modname) == "string" and package.loaded[modname]) or package.loaded["game.condition"]
+
 ---@class game.ConditionTypeSpec
 ---@field event string? 监听的玩家事件名（可选；纯状态条件可仅提供 `read_state`）
 ---@field mode "counter"|"threshold"|"flag" 进度累加方式
@@ -29,17 +32,18 @@ local class = require("class")
 ---@field types table<string, game.ConditionTypeSpec>? 可选局部扩展条件类型表
 
 ---@type table<string, game.ConditionTypeSpec>
-local BUILTIN_TYPES = {
-    counter = {
-        mode = "counter",
-    },
-    threshold = {
-        mode = "threshold",
-    },
-    flag = {
-        mode = "flag",
-    },
-}
+local BUILTIN_TYPES = (type(existing) == "table" and type(existing._types) == "table") and existing._types
+    or {
+        counter = {
+            mode = "counter",
+        },
+        threshold = {
+            mode = "threshold",
+        },
+        flag = {
+            mode = "flag",
+        },
+    }
 
 ---@param payload any
 ---@param filter table?
@@ -207,6 +211,9 @@ end
 ---@param new_progress integer
 ---@param silent boolean?
 function Tracker:_apply_progress(entry, new_progress, silent)
+    if self.entries[entry.id] ~= entry then
+        return
+    end
     if new_progress < 0 then
         new_progress = 0
     end
@@ -233,7 +240,8 @@ function Tracker:_apply_progress(entry, new_progress, silent)
             self.target[self.on_change](self.target, entry.id, snapshot_entry(entry))
         end
     end
-    if not was_completed and entry.completed then
+    -- on_change 回调可能删除、替换当前条目或销毁追踪器，触发 on_complete 前必须复核仍是同一条目实例。
+    if not was_completed and entry.completed and self.entries[entry.id] == entry then
         if self.on_complete and type(self.target[self.on_complete]) == "function" then
             self.target[self.on_complete](self.target, entry.id, snapshot_entry(entry))
         end
@@ -254,9 +262,14 @@ function Tracker:_handle_event_for(event_name, payload)
     end
     table.sort(ids)
 
+    local snapshot = {}
     for i = 1, #ids do
-        local entry = self.entries[ids[i]]
-        if entry and (not entry.completed or entry.cfg.keep_tracking) then
+        snapshot[i] = self.entries[ids[i]]
+    end
+
+    for i = 1, #snapshot do
+        local entry = snapshot[i]
+        if entry and self.entries[entry.id] == entry and (not entry.completed or entry.cfg.keep_tracking) then
             local spec = entry.spec
             local cfg = entry.cfg
             local matched
@@ -265,14 +278,14 @@ function Tracker:_handle_event_for(event_name, payload)
             else
                 matched = match_filter(payload, cfg.filter)
             end
-            if matched then
+            if matched and self.entries[entry.id] == entry then
                 local val
                 if type(spec.extract_delta) == "function" then
                     val = spec.extract_delta(payload, cfg)
                 else
                     val = default_extract(payload, cfg, spec.mode)
                 end
-                if type(val) == "number" and math.type(val) == "integer" then
+                if type(val) == "number" and math.type(val) == "integer" and self.entries[entry.id] == entry then
                     if spec.mode == "counter" then
                         if val > 0 then
                             self:_apply_progress(entry, entry.progress + val, false)
@@ -377,24 +390,22 @@ function Tracker:evaluate(id, silent)
 
     for i = 1, #list do
         local entry = list[i]
-        local reader = entry.cfg.read_state or entry.spec.read_state
-        local candidate = entry.progress
-        if type(reader) == "function" then
-            local raw = reader(self.player, entry.cfg)
-            if type(raw) == "boolean" then
-                raw = raw and 1 or 0
-            end
-            if type(raw) == "number" and math.type(raw) == "integer" then
-                if entry.spec.mode == "threshold" or entry.spec.mode == "flag" then
-                    if raw > candidate then
-                        candidate = raw
-                    end
-                elseif raw > candidate then
+        if self.entries[entry.id] == entry then
+            local reader = entry.cfg.read_state or entry.spec.read_state
+            local candidate = entry.progress
+            if type(reader) == "function" then
+                local raw = reader(self.player, entry.cfg)
+                if type(raw) == "boolean" then
+                    raw = raw and 1 or 0
+                end
+                if type(raw) == "number" and math.type(raw) == "integer" and raw > candidate then
                     candidate = raw
                 end
             end
+            if self.entries[entry.id] == entry then
+                self:_apply_progress(entry, candidate, silent)
+            end
         end
-        self:_apply_progress(entry, candidate, silent)
     end
 end
 
@@ -473,7 +484,12 @@ function Tracker:destroy()
 end
 
 ---@class game.Condition
-local Condition = {}
+---@field _types table<string, game.ConditionTypeSpec>
+---@field Tracker game.ConditionTracker
+local Condition = {
+    _types = BUILTIN_TYPES,
+    Tracker = Tracker,
+}
 
 ---注册全局共享的声明式条件类型（例如 `"reach_level"`、`"consume_item"`）。
 ---@param type_name string

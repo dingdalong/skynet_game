@@ -760,6 +760,128 @@ return {
         assert.is_true(tracker2:is_completed("q_kill"))
         tracker:destroy()
         tracker2:destroy()
+
+        -- 4. S-07：回调重入防护（on_change 删除/替换条目后不触发旧 on_complete；同事件批处理中删除/替换后续条目不误触发）
+        local re_completes = {}
+        local re_changes = {}
+        local re_tracker
+        local re_mod = {
+            on_change = function(_, id, st)
+                re_changes[#re_changes + 1] = { id = id, progress = st.progress, completed = st.completed }
+                if id == "q_remove_self" and st.completed then
+                    re_tracker:remove("q_remove_self")
+                elseif id == "q_replace_self" and st.completed then
+                    re_tracker:add("q_replace_self", { type = "counter", event = "monster_kill", target = 10 }, nil,
+                        { silent = true })
+                elseif id == "q_a_kills_b" and st.completed then
+                    re_tracker:remove("q_b_victim")
+                    re_tracker:add("q_c_replaced", { type = "counter", event = "monster_kill", target = 5 }, nil,
+                        { silent = true })
+                end
+            end,
+            on_complete = function(_, id, st)
+                re_completes[#re_completes + 1] = { id = id, progress = st.progress }
+            end,
+        }
+        re_tracker = Condition.new({
+            player = fake_player,
+            target = re_mod,
+            on_change = "on_change",
+            on_complete = "on_complete",
+        })
+        re_tracker:add("q_remove_self", { type = "counter", event = "kill_rm", target = 1 })
+        bus:emit("kill_rm", { delta = 1 })
+        assert.is_nil(re_tracker:get("q_remove_self"))
+        assert.are.same({}, re_completes)
+
+        re_tracker:add("q_replace_self", { type = "counter", event = "kill_rep", target = 1 })
+        bus:emit("kill_rep", { delta = 1 })
+        assert.are.equal(0, re_tracker:get("q_replace_self").progress)
+        assert.are.equal(10, re_tracker:get("q_replace_self").target)
+        assert.are.same({}, re_completes)
+
+        re_tracker:add("q_a_kills_b", { type = "counter", event = "batch_ev", target = 1 })
+        re_tracker:add("q_b_victim", { type = "counter", event = "batch_ev", target = 1 })
+        re_tracker:add("q_c_replaced", { type = "counter", event = "batch_ev", target = 1 })
+        bus:emit("batch_ev", { delta = 1 })
+        assert.are.same({ { id = "q_a_kills_b", progress = 1 } }, re_completes)
+        assert.is_nil(re_tracker:get("q_b_victim"))
+        assert.are.equal(0, re_tracker:get("q_c_replaced").progress)
+        assert.are.equal(5, re_tracker:get("q_c_replaced").target)
+
+        -- evaluate 全量扫描中回调删除后续条目后不再对其求值
+        local eval_victim_reads = 0
+        re_completes = {}
+        local eval_tracker
+        local eval_mod = {
+            on_complete = function(_, id)
+                re_completes[#re_completes + 1] = id
+                if id == "e_1" then
+                    eval_tracker:remove("e_2")
+                end
+            end,
+        }
+        eval_tracker = Condition.new({
+            player = fake_player,
+            target = eval_mod,
+            on_complete = "on_complete",
+        })
+        eval_tracker:add("e_1", { type = "threshold", target = 5, read_state = function(p) return p.level end }, nil,
+            { silent = true })
+        eval_tracker:add("e_2", {
+            type = "threshold",
+            target = 5,
+            read_state = function(p)
+                eval_victim_reads = eval_victim_reads + 1
+                return p.level
+            end,
+        }, nil, { silent = true })
+        eval_tracker.entries["e_1"].completed = false
+        eval_tracker.entries["e_1"].progress = 0
+        eval_tracker.entries["e_2"].completed = false
+        eval_tracker.entries["e_2"].progress = 0
+        eval_victim_reads = 0
+        eval_tracker:evaluate(nil, false)
+        assert.are.same({ "e_1" }, re_completes)
+        assert.are.equal(0, eval_victim_reads)
+        eval_tracker:destroy()
+        re_tracker:destroy()
+
+        -- 5. S-07：连续两轮真实热修 game.condition 不丢失已注册全局类型，且新旧实例共享热修后的 Tracker 类表
+        local hf_scope = Scope.new({
+            ["base.hotfix"] = false,
+            skynet = { error = function() end },
+            ["skynet.debug"] = { reg_debugcmd = function() end },
+        })
+        local hotfix = require("base.hotfix")
+        local orig_custom_type = Condition._types["s07_hotfix_type"]
+        finally(function()
+            Condition._types["s07_hotfix_type"] = orig_custom_type
+            hf_scope:restore()
+        end)
+        Condition.register_type("s07_hotfix_type", {
+            mode = "threshold",
+            event = "s07_ev",
+        })
+        local t_before = Condition.new({ player = fake_player, target = mod })
+        local ok_hf1, err_hf1, report1 = hotfix.reload({ "game.condition" }, { skip_cache_clear = true })
+        assert.is_true(ok_hf1, tostring(err_hf1))
+        assert.are.same({ "game.condition" }, report1.updated)
+        assert.is_table(Condition._types["s07_hotfix_type"])
+        local t_mid = Condition.new({ player = fake_player, target = mod })
+        local ok_hf2, err_hf2, report2 = hotfix.reload({ "game.condition" }, { skip_cache_clear = true })
+        assert.is_true(ok_hf2, tostring(err_hf2))
+        assert.are.same({ "game.condition" }, report2.updated)
+        assert.is_table(Condition._types["s07_hotfix_type"])
+        local t_after = Condition.new({ player = fake_player, target = mod })
+        assert.are.equal(getmetatable(t_before), getmetatable(t_mid))
+        assert.are.equal(getmetatable(t_before), getmetatable(t_after))
+        t_after:add("q_custom_hf", { type = "s07_hotfix_type", target = 3 })
+        bus:emit("s07_ev", { value = 3 })
+        assert.is_true(t_after:is_completed("q_custom_hf"))
+        t_before:destroy()
+        t_mid:destroy()
+        t_after:destroy()
     end)
 
     it("game.item_util / game.drop / game.economy：防重复 ID 扣费绕过、逐项数量守恒、异常停止留痕不回滚与纯整数掉落", function()
