@@ -53,6 +53,21 @@ function ItemUtil.safe_mul(a, b)
     return a * b, nil
 end
 
+---@param list table
+---@return boolean ok
+---@return integer count
+local function is_dense_array(list)
+    local count = #list
+    local total_keys = 0
+    for k in pairs(list) do
+        total_keys = total_keys + 1
+        if type(k) ~= "number" or math.type(k) ~= "integer" or k < 1 or k > count then
+            return false, count
+        end
+    end
+    return total_keys == count, count
+end
+
 ---校验并合并道具列表：强拦截浮点、非正数、稀疏数组与 64 位溢出，按 `id` 升序合并重复条目。
 ---@param items game.ItemEntry[]?
 ---@return game.ItemEntry[]? normalized
@@ -64,15 +79,8 @@ function ItemUtil.normalize(items)
     if type(items) ~= "table" then
         return nil, "items must be array or nil"
     end
-    local count = #items
-    local total_keys = 0
-    for k in pairs(items) do
-        total_keys = total_keys + 1
-        if type(k) ~= "number" or math.type(k) ~= "integer" or k < 1 or k > count then
-            return nil, "items must be dense array"
-        end
-    end
-    if total_keys ~= count then
+    local ok_dense, count = is_dense_array(items)
+    if not ok_dense then
         return nil, "items must be dense array"
     end
 
@@ -151,7 +159,11 @@ function ItemUtil.merge(...)
             if type(list) ~= "table" then
                 return nil, "merge argument must be array or nil"
             end
-            for j = 1, #list do
+            local ok_dense, count = is_dense_array(list)
+            if not ok_dense then
+                return nil, "merge argument must be dense array"
+            end
+            for j = 1, count do
                 flat[#flat + 1] = list[j]
             end
         end

@@ -176,10 +176,21 @@ end
 ---@param rng fun(min: integer, max: integer): integer
 ---@return integer
 local function pick_count(entry, rng)
-    if entry.min_count == entry.max_count then
-        return entry.min_count
+    local min_count = entry.min_count
+    local max_count = entry.max_count == nil and min_count or entry.max_count
+    assert(
+        type(min_count) == "number"
+        and math.type(min_count) == "integer"
+        and min_count >= 1
+        and type(max_count) == "number"
+        and math.type(max_count) == "integer"
+        and max_count >= min_count,
+        "掉落条目 min_count/max_count 必须是有效正整数且 max_count >= min_count"
+    )
+    if min_count == max_count then
+        return min_count
     end
-    return rng(entry.min_count, entry.max_count)
+    return rng(min_count, max_count)
 end
 
 ---按掉落组配置执行一次纯整数掉落（不缓存配置表，请每次即时传入 `datatable.get("drop")[id]`）。
@@ -207,21 +218,23 @@ function Drop.roll(group, opts)
             end
         end
     elseif group.mode == "weighted" then
-        local rolls = group.rolls or 1
+        local rolls = group.rolls == nil and 1 or assert_int(group.rolls, "drop group.rolls", 1)
         local repeat_allowed = group.repeat_allowed ~= false
 
         if repeat_allowed or rolls == 1 then
             local prefix_sums = group.prefix_sums
             local total_weight = group.total_weight
+            local roll_entries = entries
             if type(prefix_sums) ~= "table" or type(total_weight) ~= "number" then
                 local compiled = Drop.compile_group(group)
                 prefix_sums = assert(compiled.prefix_sums)
                 total_weight = assert(compiled.total_weight)
+                roll_entries = compiled.entries
             end
             for _ = 1, rolls do
                 local hit = rng(1, total_weight)
                 local idx = lower_bound(prefix_sums, hit)
-                local e = entries[idx]
+                local e = roll_entries[idx]
                 raw_rewards[#raw_rewards + 1] = {
                     id = e.item_id,
                     count = pick_count(e, rng),

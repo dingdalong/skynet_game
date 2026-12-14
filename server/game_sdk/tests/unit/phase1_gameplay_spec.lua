@@ -909,6 +909,18 @@ return {
         assert.is_nil(ov_ok)
         assert.matches("overflow", ov_err)
 
+        -- S-12②：ItemUtil.merge 必须拒绝稀疏数组与混合键表，绝不静默丢元素
+        local m_ok, m_by_id = ItemUtil.merge({ { id = 1, count = 2 } }, nil,
+            { { id = 1, count = 3 }, { id = 2, count = 4 } })
+        assert.are.same({ { id = 1, count = 5 }, { id = 2, count = 4 } }, m_ok)
+        assert.are.equal(5, m_by_id[1])
+        local sp_ok, sp_err = ItemUtil.merge({ [1] = { id = 1, count = 2 }, [3] = { id = 2, count = 5 } })
+        assert.is_nil(sp_ok)
+        assert.matches("dense array", sp_err)
+        local mix_ok, mix_err = ItemUtil.merge({ { id = 1, count = 2 }, extra = { id = 2, count = 5 } })
+        assert.is_nil(mix_ok)
+        assert.matches("dense array", mix_err)
+
         -- 2. weighted 不放回 + 二分前缀和确定性验证
         local compiled_w = Drop.compile_group({
             mode = "weighted",
@@ -946,6 +958,35 @@ return {
             hit_ids[h] = res[1].id
         end
         assert.are.same({ 902, 902, 902, 904, 904 }, hit_ids)
+
+        -- S-12①：未编译掉落组缺省 max_count（独立/权重/不放回）均回退 min_count 正常掉落，非法数量明确报错
+        local raw_indep = Drop.roll({
+            mode = "independent",
+            entries = { { item_id = 1001, min_count = 3, prob = 10000 } },
+        })
+        assert.are.same({ { id = 1001, count = 3 } }, raw_indep)
+        local raw_weighted = Drop.roll({
+            mode = "weighted",
+            rolls = 1,
+            entries = { { item_id = 1002, min_count = 4, weight = 10 } },
+        }, { rng = function() return 1 end })
+        assert.are.same({ { id = 1002, count = 4 } }, raw_weighted)
+        local raw_no_rep = Drop.roll({
+            mode = "weighted",
+            rolls = 2,
+            repeat_allowed = false,
+            entries = {
+                { item_id = 1001, min_count = 2, weight = 10 },
+                { item_id = 1002, min_count = 5, weight = 10 },
+            },
+        }, { rng = function() return 1 end })
+        assert.are.same({ { id = 1001, count = 2 }, { id = 1002, count = 5 } }, raw_no_rep)
+        assert.error_matches(function()
+            Drop.roll({
+                mode = "independent",
+                entries = { { item_id = 1001, min_count = 5, max_count = 2, prob = 10000 } },
+            })
+        end, "max_count")
 
         -- 3. Economy：重复 ID 余额拦截、逐项守恒校验、回调明确返回 true、异常停止不自动回滚并留统一对账审计、背包满 reject vs mail
         local balances = { [1] = 100, [2] = 0 }
