@@ -31,7 +31,7 @@ flowchart LR
 | `proto/` | 客户端与服务端共享的 Protobuf 协议唯一真源（[proto/README.md](proto/README.md) · 入口 [proto/schema.proto](proto/schema.proto)） |
 | `data/` | 客户端与服务端共享的纯 Lua 数据配表（示例 [data/demo.lua](data/demo.lua)），由 `game.datatable` 沙箱加载并共享 |
 | `server/skynet_base` | 第 1 层：跨项目通用 Skynet + Lua 5.5 底座（Git Submodule，钉在稳定 tag） |
-| `server/game_sdk` | 第 2 层：游戏领域公共层（18 个模块：协议、错误码、路由、推送、跨玩家调用、鉴权、发号、时钟/日历、GM、签名、配表、收件箱、审计、BSON、游戏库与 `admin` HTTP），详见 [server/game_sdk/README.md](server/game_sdk/README.md) |
+| `server/game_sdk` | 第 2 层：游戏领域公共层（协议、错误码、路由、推送、跨玩家调用、鉴权、发号、时钟/日历、GM、签名、配表、收件箱、审计、BSON、游戏库与 `admin` HTTP），详见 [server/game_sdk/README.md](server/game_sdk/README.md) |
 | `server/gate` | 第 3 层：WebSocket 接入节点（`ws_gate` + `gate.session` + `admin`），承载连接防护、限流、保活与 `gate_boot` 隔离 |
 | `server/game` | 第 3 层：游戏逻辑节点（`login` + `agent×N` + `player` 模块体系 + `datacheck` + `database.game` + `admin`），按 `player_id` 串行队列执行业务与增量存盘 |
 | `server/tests` | 隔离 `mongo:8.0` 容器 + 真实 `game` / `gate` 双节点集成冒烟与故障演练测试套件 |

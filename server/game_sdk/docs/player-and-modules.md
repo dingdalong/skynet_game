@@ -67,7 +67,7 @@ flowchart LR
   - 在本节点 `in_flight_accounts` `<close>` 守卫之外，配置 `config.redis` 后自动叠加 `helper.redis_lock` 跨节点全局登录锁（`lock:login:<account>`），多节点并发冲突立即返回 `ErrorCode.BUSY`；Redis 短时不可用时自动降级本节点守卫与 MongoDB 唯一索引兜底。
   - 首次登录通过 `game.id` 申请 `player_id` 并以 `$setOnInsert` + `upsert = true` 幂等写入 `accounts`（多节点并发首登撞唯一索引时自动回读），避免同账号并发首次登录产生双档。
   - 执行封禁（基于真实墙钟 `ban_until > os.time()`，并在 `agent:login` 成功后二次复检）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
-  - 同时承载 `gate` 重启/断网恢复集群通道刷新（SB-002）与 12 条服级 GM 命令（维护、配表热更、日志级别、时钟偏移自动同步至多 `game` 节点，以及收件箱投递与滞留查询）。
+  - 同时承载 `gate` 重启/断网恢复集群通道刷新（SB-002）与服级 GM 命令（维护、配表热更、日志级别、时钟偏移自动同步至多 `game` 节点，以及收件箱投递与滞留查询）。
 - **`agent×N` 分片服务（`.agent_1..N` / `@agent_1..N`）**：
   - 由 `game/src/main.lua` 按 `topology.agents_per_game`（默认 `2`）通过 `instance:launch_indexed("agent", N)` 启动并注册集群名 `agent_<index>`。
   - 每个 `agent` 持有一份 `helper.keyed_queue`（按 `player_id` 分键串行）：**所有修改玩家状态的入口**（`login`、`reconnect`、`client`（含在线 `PingReq`）、`disconnect`、`push`/`push_many`/`broadcast`、`kick`/`kick_all`、`player_cmd`、`player_gm`、`wake_inbox`、玩家定时器、租约超时卸载、关服落盘）一律在对应 `player_id` 的串行队列内执行；`client` 在入队前零让出，严格保证单玩家消息 FIFO。
@@ -146,7 +146,7 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
 | `on_logout()` | 内存常驻 | 租约到期或关服卸载、最终 `flush_save()` 之前（保证只触发一次） | 结算离线态、清理外部房间/组队登记 |
 | `on_new_day(prev, cur)` | 逻辑跨天 | 逻辑日推进时按模块顺序触发一次 | 重置每日计数与每日任务 |
 | `on_new_week(prev, cur)` | 逻辑跨周 | 逻辑周推进（周一对齐）时触发一次 | 重置每周限购/周常进度 |
-| `on_inbox(op)` | 延迟投递 | 登录/重连排空或在线 `wake_inbox` 唤醒时；认领须返回 `true` | 消费发奖、邮件等可靠离线操作 |
+| `on_inbox(op)` | 延迟投递 | 登录/重连排空或在线 `wake_inbox` 唤醒时；认领须返回 `true` | 处理静默离线变更，离线发奖见[普通邮件](gameplay-core.md) |
 
 - **玩家内定时器与事件**：
   - 模块通过 `self:timer_after(delay, "method_name", ...)` / `self:timer_every(interval, "method_name", ...)` 注册的定时器统一托管在 `agent.timer` 上；回调触发时自动进入该玩家 `keyed_queue` 并复查对象身份（防卸载重登 ABA）与 `timer_handles[id]`（防排队期间已被取消），玩家登出（`logged_out = true`）与卸载时自动取消全部定时器，周期回调默认非重入防叠协程。

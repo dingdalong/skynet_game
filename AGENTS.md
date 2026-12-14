@@ -34,7 +34,7 @@ Talk to me ELI5 by default and go deeper if I ask.
     - **严格程度按数据价值分级**：资产与增益严格防重防丢；名字、展示类等低价值缓存从简实现，偶发不一致可接受，不为其堆叠复杂补偿。
   - **ID 分工**：对外展示短 ID（如 `player_id`）走号段发号；内部高频实体（道具/邮件/订单/战报等）走运行期零 DB 的物理时钟 UUID（严禁用可调表的逻辑时间生成 UUID）。
 - **跨玩家通信、离线投递与增益发放防刷红线**：
-  - **增益类发放总原则（宁可少发，不能多发；少发必须能被发现、能补发）**：任何发奖、发道具、发货币、充值发货、邮件领奖、活动结算等增益操作，绝不允许因超时、重连或崩溃重试导致重复发放（多发会被玩家刷成 P0 级运营事故）。凡跨文档或异步发放，必须在业务源头与落库侧建立持久化去重凭证（如唯一订单表、结算进度表、随同一次玩家存档原子落库的已处理凭证），**严禁**仅依赖内存态去重或可被删除后重插的投递记录；同时必须保留审计流水与对账/GM 补发能力。
+  - **增益类发放总原则（宁可少发，不能多发；少发必须能被发现、能补发）**：任何发奖、发道具、发货币、充值发货、邮件领奖、活动结算等增益操作，必须保证超时、重连或崩溃重试不会重复发放。凡跨文档或异步发放，必须在业务源头与落库侧建立持久化去重凭证（如唯一订单表、结算进度表、随同一次玩家存档原子落库的已处理凭证），**严禁**仅依赖内存态去重或可被删除后重插的投递记录；同时必须保留审计流水与对账/GM 补发能力。
   - **离线奖励与背包溢出统一走普通邮件**：不依赖玩家是否在线的离线发奖（运营补偿、活动结算、离线支付发货等）直接同步写独立邮件集合（按唯一业务来源幂等写入，在线顺手推红点）；凡与玩家存档强绑定的玩家侧发信（含背包溢出）统一走持久化玩家发件箱 `players.outbox`（随玩家档同一次 `$set` 落盘，落盘后幂等投递 `mails`，下次存盘清理，崩溃后登录自动补发），**不另建第二套溢出邮箱**；`game.inbox`（`pending_ops`）采用**至多一次原子认领（`pending → claimed → done | failed`）**的静默离线投递通道，绝不删单（仅靠 TTL 过期），仅用于确需静默生效的离线变更，滞留 `claimed` / `failed` 条目通过 `POST /gm/inbox_stuck` 与审计日志对账补发。
   - 严禁在玩家协程内对自身调用同步 `game.player_call.call`（防同玩家队列死锁）；跨玩家通知优先使用非阻塞 `game.player_call.send`。
 - **配表、业务时间、文本合规与 BSON 安全**：
@@ -44,6 +44,6 @@ Talk to me ELI5 by default and go deeper if I ask.
   - 玩家存档须满足 BSON 规则：整数键映射须经 `game.bson_util.to_string_keys` / `to_int_keys` 转换，严禁稀疏数组与混合键表。
 - **文档与门禁同步（面向 Agent 协作）**：`AGENTS.md` 只沉淀跨任务必守的精炼铁律（保持简短不膨胀）；具体模块 API、开发配方与踩坑细节按主题写入 `server/game_sdk/docs/*.md`（或 `server/skynet_base/docs/`）并挂载到 `SKILL.md` 导航表；能静态扫描的红线优先固化进 `.agents/skills/game-sdk/scripts/check_game_sdk.py` 随 `make -C server check` 强制拦阻。
 - **类与并发**：有状态对象使用 `require("class")()` 并在 `ctor` 显式声明全部字段，补齐具体 Sumneko 类型注释；按实体主键并发防重入须用 `skynet.queue` + `<close>` 守卫；严禁在 Skynet 服务内对子进程管道调用 `skynet.socket.bind`（见底座 [SB-004](server/skynet_base/LESSONS.md#sb-004)）。
-- **验证门禁**：改动代码后运行 `make -C server check`（格式、双层 SDK 自检、全部单元测试与双节点真实集成/故障测试）；改动 Dockerfile 或镜像打包时同步运行 `make -C server build`。
+- **验证门禁**：仅改规则、文档或技能导航时检查引用、契约一致性和相关 SDK 自检。代码改动交付前运行 `make -C server check`（格式、双层 SDK 自检、全部单元测试与双节点真实集成/故障测试）；改动 Dockerfile 或镜像打包时同步运行 `make -C server build`。
 - **预制环境与零联网构建**：同版本 `skynet_base` 预制镜像按干净 tag 在本机跨项目自动复用；`game_sdk` 与全部游戏节点 Dockerfile 严禁外网下载（构建期强制 `BUILD_NETWORK=none`），未来若新增游戏专属系统包或外部 C 库须统一沉入 `server/env/Dockerfile` 继承底座。无网内网开发统一通过 `make -C server export-env` / `import-env` 与 `OFFLINE=1`、`make -C server dev-shell` 完成。
 - 当前项目尚未上线，无需兼容旧版本或保留过渡代码；文档只记录最新状态，变更历史由 Git 提交记录承载。

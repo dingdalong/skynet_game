@@ -69,7 +69,7 @@ local chunk = load(source, "@" .. path, "t", {})
 
 ## 二、离线/延迟操作收件箱（`game.inbox` + `pending_ops`）
 
-当业务操作**需要静默离线送达（无论目标玩家在线、宽限期还是离线）**时，严禁只用 `game.push` 或 `player_call.send`（离线会丢），统一通过 `game.inbox` 写入 MongoDB `pending_ops` 集合（注意：不依赖在线状态的离线发奖仍优先走独立邮件集合，由玩家主动领奖做原子防重）。`game.inbox` 严格遵循 **“宁可少发，不能多发；少发必须能被发现、能补发”** 原则，采用**至多一次原子认领（`pending → claimed → done | failed`）**模型，**绝不主动删除账本记录**，仅靠 TTL 自然过期。
+需要静默生效的离线变更通过 `game.inbox` 写入 MongoDB `pending_ops`，仅用 `game.push` 或 `player_call.send` 会在离线时丢失。采用至多一次原子认领（`pending → claimed → done | failed`），记录只由 TTL 清理。离线奖励按唯一业务来源幂等写入普通邮件，绑定玩家存档的发信及背包溢出走 `players.outbox`。增益必须持久化防重、可审计、可对账补发。
 
 ### 2.1 数据模型与索引
 
@@ -103,7 +103,7 @@ sequenceDiagram
 
 1. **幂等投递（`Inbox.enqueue`）**：
    - 调用方为每条业务操作指定全局唯一的字符串幂等键 `op.id`（如 `"mail:20260101:100001"` 或 `"order:<order_id>"`），写入时映射为文档 `_id` 并以 `$setOnInsert` 初始化 `status = "pending"`。
-   - 由于已处理的文档**永不主动删除**（保留在 `pending_ops` 中直至 30 天 TTL 过期），上游用相同 `op.id` 重试 `enqueue` 时 `$setOnInsert` 恒为空操作，**绝不重插、绝不重复发放**；且仅在 `created == true` 或既有文档仍为 `status == "pending"` 时才发送 `wake_inbox` 唤醒。
+   - 同一 `op.id` 在原记录仍存在时由 `$setOnInsert` 防重。仅新建或仍为 `pending` 时发送 `wake_inbox`。TTL 清理后原记录不能防重，跨文档或异步增益需要业务源头与落库侧的持久化凭证。
 2. **原子认领（`Inbox.claim_next` / `Inbox.claim_batch`）**：
    - 消费前先经 MongoDB `find_and_modify` 原子地将 `{ player_id, status = "pending", expire_at > now }` 按 `(created_at, _id)` 升序翻为 `status = "claimed", claimed_at = now`（每次最多认领 50 条，满批时自动异步续排下一批）。
    - `agent:login` 与 `agent:reconnect` 在发送 `LoginRes`/`ReconnectRes` 之前完成认领；若认领期间发生关服或前置失效而中止登录/重连，会自动同步应用已认领条目并 `flush_save()` + `mark_done`/`mark_failed`，避免遗留孤儿 `"claimed"`。
@@ -116,5 +116,5 @@ sequenceDiagram
    - `commit_save_snapshot()` 仅在 `players` 集合 `$set` 落盘成功后调用 `Inbox.mark_done(snapshot.done_ids)`（经 `database.game:update_many_fields` 批量将 `claimed → done`），并写 `inbox_done` 审计日志。
    - 崩溃与对账语义：
      - **`claim_next` 前崩溃**：仍为 `"pending"`，下次上线正常认领；
-     - **`claim_next` 后、玩家存档前崩溃**：停留在 `"claimed"`，重启绝不重复认领；运维可通过签名接口 `POST /gm/inbox_stuck`（底层 `Inbox.list_stuck`）检索滞留 `"claimed"`（默认超过 60s）与 `"failed"` 条目并对照 `inbox_applied` 审计日志精准 GM 补发；
-     - **玩家存档后、`mark_done` 前崩溃或网络失败**：玩家档已落盘、文档为 `"claimed"`，绝不重发（在线则下次存盘跳过 `players` 写入仅重试 `mark_done`），核对 `inbox_applied` 审计日志可知已到账。
+     - **认领后、玩家存档前崩溃**时条目停留在 `claimed`，不再自动认领。通过签名接口 `POST /gm/inbox_stuck`（`Inbox.list_stuck`）排查滞留 `claimed`（默认超过 60 秒）及 `failed` 条目。结合业务凭证、玩家存档和审计确认缺失后再按授权补发。仅凭 `inbox_applied` 只能确认内存处理，不能判定落盘。
+     - **玩家存档后、标记完成前崩溃或网络失败**时，存档已生效，条目可能仍为 `claimed`。不要重复应用。在线时后续存盘可重试 `mark_done`。缺少 `inbox_done` 也不能推断存档失败。

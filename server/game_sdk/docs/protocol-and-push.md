@@ -77,7 +77,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 - **同玩家同步自调用死锁守卫**：
   - `agent` 在进入玩家串行队列处理请求、定时器、`player_cmd`、`player_gm` 与登录/重连钩子时，通过 `<close>` 守卫登记 `player_call.set_current_player(pid)`（存储在弱键表 `active_players[coroutine.running()]` 中）。
   - 若玩家协程内对**自身**发起同步 `player_call.call(pid, ...)`，因当前协程正持有该 `pid` 的 `keyed_queue` 锁，等待必定死锁；`player_call.call` 会立即 `error()` 阻断。
-  - 若需要跨玩家且离线也必须送达的可靠操作（如发奖、邮件、结算），改用 [game.inbox](datatable-and-inbox.md#inbox)。
+  - 离线奖励和结算发奖走[普通邮件](gameplay-core.md)，绑定玩家存档的发信走 `players.outbox`。只有静默离线变更才使用 [game.inbox](datatable-and-inbox.md#inbox)。
 
 ---
 

@@ -1,6 +1,6 @@
 # GM 控制台、管理 HTTP 服务、审计日志与监控指标
 
-本手册说明 `admin` 内部运维 HTTP 服务、`game.signed_request` 规范 HMAC 签名、12 条服级 GM 命令、客户端 `GmReq` 权限隔离、`game.audit` 结构化审计日志，以及全节点 O(1) 有界基数监控指标。底座 HTTP 与 Prometheus 渲染细节参见 [http-and-metrics.md](../../skynet_base/docs/http-and-metrics.md)。
+本手册说明 `admin` 内部运维 HTTP 服务、`game.signed_request` 规范 HMAC 签名、服级 GM 命令、客户端 `GmReq` 权限隔离、`game.audit` 结构化审计日志，以及全节点 O(1) 有界基数监控指标。底座 HTTP 与 Prometheus 渲染细节参见 [http-and-metrics.md](../../skynet_base/docs/http-and-metrics.md)。
 
 ## 能力与源码入口
 
@@ -11,7 +11,7 @@
 | 服级与玩家级 GM 命令注册表（全路径自带审计） | `require("game.gm")` | [gm.lua](../src/lualib/game/gm.lua) |
 | 结构化 JSON 审计日志门面 | `require("game.audit")` | [audit.lua](../src/lualib/game/audit.lua) |
 | 网关 5 项 O(1) `gate_*` 指标采集 | `ws_gate:metrics` | [ws_gate/init.lua](../../gate/src/service/ws_gate/init.lua) |
-| 登录 2 项 `login_*` 指标与 12 条服级 GM 实现 | `login` 服务 | [login/init.lua](../../game/src/service/login/init.lua) |
+| 登录 2 项 `login_*` 指标与服级 GM 实现 | `login` 服务 | [login/init.lua](../../game/src/service/login/init.lua) |
 | 代理 7 项 `agent_*` 指标与客户端 `GmReq` 处理 | `agent` 服务 | [agent/init.lua](../../game/src/service/agent/init.lua) |
 
 ---

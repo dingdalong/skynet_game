@@ -9,7 +9,7 @@
 | 客户端协议契约 | 16B 固定帧头、FNV-1a ID、`ErrorCode` 真源、重连与上行幂等、Skynet WS 子协议约束 | [proto/README.md](../../proto/README.md) |
 | 协议、路由推送与网关接入 | `game.protocol` / `game.error` / `game.route` / `game.push` / `game.player_call` 与 `ws_gate` | [protocol-and-push.md](docs/protocol-and-push.md) |
 | 玩家体系、模块与增量存盘 | `game.config` / `auth` / `id` / `clock` / `calendar` / `bson_util`、`database.game`、`login` + `agent×N`、`player` 模块与 `<close>` 忙守卫 | [player-and-modules.md](docs/player-and-modules.md) |
-| GM、管理 HTTP、审计与指标 | `admin` HTTP、`game.signed_request`、13 条服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](docs/gm-admin-and-metrics.md) |
+| GM、管理 HTTP、审计与指标 | `admin` HTTP、`game.signed_request`、服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](docs/gm-admin-and-metrics.md) |
 | 配表热载与离线收件箱 | `game.datatable`（两段式跨表 `datacheck` + `sharetable` + `multicast`）与 `game.inbox`（`pending_ops` 至多一次原子认领与滞留对账） | [datatable-and-inbox.md](docs/datatable-and-inbox.md) |
 | 玩法核心基础包 | `game.uuid` / `quota` / `cooldown` / `server_meta` / `condition` / `item_util` / `drop` / `mail` / `economy` / `alert` 与 `.mail` / `.alert` 服务 | [gameplay-core.md](docs/gameplay-core.md) |
 | 出站 HTTP、商业化与风控 | `.http_client`（SB-005 Sidecar 代理）、`game.payment`（验签与防重订单账本）、`game.text`（`lua-utf8` + 外部敏感词）、`game.name_registry` 与 `game.profile_cache` | [external-and-commerce.md](docs/external-and-commerce.md) |
