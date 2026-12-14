@@ -100,7 +100,7 @@ describe("player.registry", function()
         end)
 
         -- 禁止覆盖系统请求
-        for _, sys_req in ipairs({ "PingReq", "LoginReq", "ReconnectReq", "GmReq" }) do
+        for _, sys_req in ipairs({ "PingReq", "LoginReq", "ReadyReq", "ReconnectReq", "GmReq" }) do
             local bad_sys = make_mod("sys_" .. sys_req, {
                 requests = { [sys_req] = "handle" },
                 methods = { handle = function() end },

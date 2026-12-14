@@ -110,10 +110,13 @@ end
 ---首次创角时调用（在写入初始存档之前）。
 function PlayerModule:on_create() end
 
----每次完整登录成功后调用（在 `LoginRes`、`check_rollover`、`apply_claimed_inbox_ops` 之后）。
+---首次 `ReadyReq` 时在 `authed` 态触发一次，用于一次性上线初始化（定时器、监听、上线状态等；期间业务推送会被丢弃，防止增量抢在全量前；不随重复 `ReadyReq` 重跑）。
 function PlayerModule:on_login() end
 
----断线重连成功后调用（在 `ReconnectRes`、回放补帧、`check_rollover`、`apply_claimed_inbox_ops` 之后）。
+---每次 `ReadyReq` 处于 `online` 态时调用（首次紧跟 `on_login` 与切上线之后，重复 `ReadyReq` 可重入）；仅负责无副作用的全量状态同步推送。
+function PlayerModule:on_ready() end
+
+---已就绪会话断线重连成功后调用（在 `ReconnectRes`、回放补帧、`check_rollover` 之后）。
 function PlayerModule:on_reconnect() end
 
 ---网络连接断开进入宽限期时调用。

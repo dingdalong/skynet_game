@@ -2048,4 +2048,102 @@ describe("gate node", function()
         assert.are.equal("game2", h.state.rpc_sends[#h.state.rpc_sends].target.node)
         assert.are.equal(old_sid_b, h.state.rpc_sends[#h.state.rpc_sends].args[5])
     end)
+
+    it("未登录拒绝 ReadyReq(401)，已鉴权转发 ReadyReq 至 agent，且 ReconnectReq 保持重连帧先于并发推送顺序", function()
+        local h
+        local reconn_res
+        local replay_frame
+        local concurrent_push
+        h = setup_gate({
+            rpc_call_handler = function(_target, method, req)
+                if method == "login" then
+                    local frame = protocol.encode_response("LoginRes", {
+                        player_id = "100321",
+                        resume_token = "rt-ready",
+                        server_version = "0.1.0",
+                        server_time = 1000,
+                        maintain_at = 0,
+                    }, req.seq, 0)
+                    return base_error.succ, {
+                        ok = true,
+                        player_id = "100321",
+                        game_node = "game",
+                        agent_service = "agent_1",
+                        game_boot = "boot-game",
+                        frames = { frame },
+                    }
+                end
+                assert.are.equal("reconnect", method)
+                reconn_res = protocol.encode_response("ReconnectRes", {
+                    player_id = req.player_id,
+                    resume_token = "rt-reconn",
+                    server_time = 2000,
+                    head_sid = 2,
+                }, req.seq, 0)
+                replay_frame = protocol.encode_push("NoticePush", {
+                    from_player_id = "replay",
+                    message = "missed-2",
+                }, 2)
+                concurrent_push = protocol.encode_push("NoticePush", {
+                    from_player_id = "live",
+                    message = "concurrent-3",
+                }, 3)
+                -- 重连 RPC 尚未返回网关时，agent 并发发来实时推送 sid=3 -> 必须暂存并在 ReconnectRes + 重放帧之后写出
+                assert.is_true(h.service:deliver({}, h.service.boot_id, {
+                    { session_id = req.session_id, frame = concurrent_push },
+                }))
+                return base_error.succ, {
+                    ok = true,
+                    player_id = req.player_id,
+                    game_node = "game",
+                    agent_service = "agent_1",
+                    game_boot = "boot-game",
+                    frames = { reconn_res, replay_frame },
+                }
+            end,
+        })
+        finally(function()
+            h.scope:restore()
+        end)
+
+        -- 1. 未登录发 ReadyReq -> 401 UNAUTHORIZED
+        local s1 = h.connect_client(601)
+        h.service:_on_message(s1.fd, protocol.encode_request("ReadyReq", {}, 1), "binary")
+        local unauth = protocol.decode_frame(h.state.sent_frames[#h.state.sent_frames].frame)
+        assert.are.equal(game_error.UNAUTHORIZED, unauth.code)
+        assert.are.equal(1, unauth.seq)
+
+        -- 2. LoginReq 成功后发送 ReadyReq -> 透传至 @agent_1:client
+        h.service:_on_message(s1.fd, protocol.encode_request("LoginReq", { token = "alice:999999:sig" }, 2), "binary")
+        local sends_before = #h.state.rpc_sends
+        h.service:_on_message(s1.fd, protocol.encode_request("ReadyReq", {}, 3), "binary")
+        assert.are.equal(sends_before + 1, #h.state.rpc_sends)
+        local ready_send = h.state.rpc_sends[#h.state.rpc_sends]
+        assert.are.equal("client", ready_send.method)
+        assert.are.equal(protocol.id_of("ReadyReq"), ready_send.args[6])
+        assert.are.equal(3, ready_send.args[7])
+
+        -- 3. ReconnectReq 严格按序写出：ReconnectRes(sid=0) -> 回放帧(sid=2) -> 并发推送(sid=3)
+        local s2 = h.connect_client(602)
+        local sent_before = #h.state.sent_frames
+        h.service:_on_message(
+            s2.fd,
+            protocol.encode_request("ReconnectReq", {
+                player_id = "100321",
+                resume_token = "rt-ready",
+                last_sid = 1,
+            }, 1),
+            "binary"
+        )
+        assert.are.equal(sent_before + 3, #h.state.sent_frames)
+        local f1 = protocol.decode_frame(h.state.sent_frames[sent_before + 1].frame)
+        local f2 = protocol.decode_frame(h.state.sent_frames[sent_before + 2].frame)
+        local f3 = protocol.decode_frame(h.state.sent_frames[sent_before + 3].frame)
+        assert.are.equal("ReconnectRes", protocol.name_of(f1.id))
+        assert.are.equal(0, f1.sid)
+        assert.are.equal("NoticePush", protocol.name_of(f2.id))
+        assert.are.equal(2, f2.sid)
+        assert.are.equal("NoticePush", protocol.name_of(f3.id))
+        assert.are.equal(3, f3.sid)
+    end)
 end)

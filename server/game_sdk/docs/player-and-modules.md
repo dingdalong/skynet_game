@@ -54,11 +54,11 @@
 
 ### 登录设计与实现边界
 
-- **业务上线以 Ready 为准**。新模块将一次性动作和可重复的全量同步分开，遵守[登录就绪流程](protocol-and-push.md#ready-flow)。当前协议尚未实现 Ready，下文列出的登录时序和钩子描述当前代码。
-- **账号与角色分开写**。封号先更新 `accounts.ban_until`，落库成功后通知踢人。完整登录只需随账号读取检查该字段，角色下线保存 `players`，其他写入只改自己管理的字段。验收时交错执行封号、登录和角色存档，检查封禁值保留且下次登录被拒。允许在途登录短暂交错，计划移除尾部复查，不额外抢锁、补踢。
-- **人数是软上限**。入口令牌桶控制增长速度，后台低频更新人数近似值。冷启动无样本时沿用令牌桶，无需等待查询全体 Agent。容忍短时超员和样本缺失，避免过期满服数据长期拒登。无需为几个或几十个人的差异精确计数。
+- **业务上线以 Ready 为准**。完整 `LoginReq` 仅进入已鉴权态（`authed`），收到 `ReadyReq` 才切换上线（`online`），并将一次性上线动作（`on_login`）与可重复的全量同步（`on_ready`）分开，遵守[登录就绪流程](protocol-and-push.md#ready-flow)。
+- **账号与角色分开写**。封号先更新 `accounts.ban_until`，落库成功后通知踢人。完整登录仅随首次读账号表检查该字段，已移除尾部复查与补踢；角色下线保存 `players`，其他写入只改自己管理的字段，保证角色存档绝不覆盖账号封禁。
+- **人数是软上限**。入口令牌桶控制增长速度，后台每 5 秒低频刷新人数近似值。登录只读最近有效估值，冷启动或过期无有效样本时直接沿用令牌桶放行（零首登同步扇出与等待队列），过期满服样本自动剔除不长期拒登。
 
-### 当前实现
+### 服务与模块分工
 
 ```mermaid
 flowchart LR
@@ -72,19 +72,19 @@ flowchart LR
 ```
 
 - **`login` 单例服务（`.login` / `@login`）**：
-  - 负责登录入口保护：先执行 `game.auth.verify` 与 `game.config.version_at_least` 校验，再经独立令牌桶（`login_bucket` 与 `reconnect_bucket` 各自 `login_rate_capacity = 200`、`login_rate_per_sec = 100`，刷重连不影响真实登录）限流，并基于 1 秒定时器单飞刷新的分 agent 有效样本缓存校验 `max_online = 10000`（单次/部分查询超时沿用最近有效值不归零，首次查询缺失或样本长期过期时触发告警并对普通登录保守限流，GM 与白名单豁免）。
+  - 负责登录入口保护：先执行 `game.auth.verify` 与 `game.config.version_at_least` 校验，再经独立令牌桶（`login_bucket` 与 `reconnect_bucket` 各自 `login_rate_capacity = 200`、`login_rate_per_sec = 100`，刷重连不影响真实登录）限流，并只读 5 秒低频定时器刷新的分 agent 有效样本缓存校验 `max_online = 10000`（冷启动无样本或样本超 `15s` 过期时交由令牌桶放行且自动剔除过期满服样本，短暂抖动内保留最近有效样本，GM 与白名单豁免）。
   - 在本节点 `in_flight_accounts` `<close>` 守卫之外，配置 `config.redis` 后自动叠加 `helper.redis_lock` 跨节点全局登录锁（`lock:login:<account>`），多节点并发冲突立即返回 `ErrorCode.BUSY`；Redis 短时不可用时自动降级本节点守卫与 MongoDB 唯一索引兜底。
   - 首次登录通过 `game.id` 申请 `player_id` 并以 `$setOnInsert` + `upsert = true` 幂等写入 `accounts`（多节点并发首登撞唯一索引时自动回读），避免同账号并发首次登录产生双档。
-  - 执行封禁（基于真实墙钟 `ban_until > os.time()`，并在 `agent:login` 成功后二次复检）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
+  - 执行封禁（仅在首次读取账号表时基于真实墙钟 `ban_until > os.time()` 检查，无尾部复查）与维护模式（含白名单与 GM 放行，并在 DB 让出后二次检查）校验，最后经 `game.route.locate` 转发至唯一归属的 `agent_N`。
   - 同时承载 `gate` 重启/断网恢复集群通道刷新（SB-002）与服级 GM 命令（维护、配表热更、日志级别、时钟偏移自动同步至多 `game` 节点，以及收件箱投递与滞留查询）。
 - **`agent×N` 分片服务（`.agent_1..N` / `@agent_1..N`）**：
   - 由 `game/src/main.lua` 按 `topology.agents_per_game`（默认 `2`）通过 `instance:launch_indexed("agent", N)` 启动并注册集群名 `agent_<index>`。
   - 每个 `agent` 持有一份 `helper.keyed_queue`（按 `player_id` 分键串行）：**所有修改玩家状态的入口**（`login`、`reconnect`、`client`（含在线 `PingReq`）、`disconnect`、`push`/`push_many`/`broadcast`、`kick`/`kick_all`、`player_cmd`、`player_gm`、`wake_inbox`、玩家定时器、租约超时卸载、关服落盘）一律在对应 `player_id` 的串行队列内执行；`client` 在入队前零让出，严格保证单玩家消息 FIFO。
-  - **基于活动租约的单一超时生命周期**：`Player` 记录最近一次收到客户端上行消息（含 `PingReq`）或完成登录/重连的单调时间戳 `last_active_at`；`agent` 每 1 秒纯内存巡检一次并按 `player_id` 去重派发至有限并发异步卸载协程（绝不在扫描协程内同步等待存盘 IO），超出 `game.session_timeout_sec`（默认 `300s`，环境变量 `GAME_SESSION_TIMEOUT_SEC`）无活动即自动踢出、触发 `on_disconnect` / `on_logout`、存盘并卸载；`Agent:reconnect` 亦会在认领收件箱前后核对单调时钟，过期立即返回 `SESSION_EXPIRED (410)`。无论断线通知丢失、网关重启还是网络分区，既不会产生永久幽灵在线，玩家也可在租约期内通过任意网关无缝重连/顶号接管内存对象。
+  - **基于活动租约的单一超时生命周期**：`Player` 记录最近一次收到客户端上行消息（含 `PingReq`/`ReadyReq`）或完成登录/重连的单调时间戳 `last_active_at`；`agent` 每 1 秒纯内存巡检一次并按 `player_id` 去重派发至有限并发异步卸载协程（绝不在扫描协程内同步等待存盘 IO），超出 `game.session_timeout_sec`（默认 `300s`，环境变量 `GAME_SESSION_TIMEOUT_SEC`）无活动即自动踢出、触发 `on_disconnect`（若已上线）/ `on_logout`、存盘并卸载；`Agent:reconnect` 仅接受已就绪会话（`online`/`grace`）并在重连入口核对单调时钟，未就绪或过期立即返回 `SESSION_EXPIRED (410)`，不再同步查收件箱。无论断线通知丢失、网关重启还是网络分区，既不会产生永久幽灵在线，已就绪玩家也可在租约期内通过任意网关无缝重连/顶号接管内存对象。
 - **玩家模块化结构**：
   - `player/module.lua`（`game.PlayerModule`）：模块基类，声明静态元数据 `name`、`requests`、`commands`、`gm`，提供 `mark_dirty()`、`send()`、`send_mail_after_save()`、`emit()`/`on_event()`/`off_event()`、`timer_after()`/`timer_every()`/`cancel_timer()` 与生命周期钩子。
   - `player/modules.lua`：有序模块注册数组；决定创角、加载、钩子调用、跨天、收件箱消费的确定性顺序。
-  - `player/registry.lua`（`Registry.build`）：在 `agent:init()` 期间校验模块名合法（不含 `.` 和 `$`）、无重名、`requests` 不得覆盖系统请求（`PingReq`/`LoginReq`/`ReconnectReq`/`GmReq`）、请求消息有效且配对 `*Res`、全部声明的方法确实存在、无重复请求或玩家 GM 命令，启动即暴露配置错误。
+  - `player/registry.lua`（`Registry.build`）：在 `agent:init()` 期间校验模块名合法（不含 `.` 和 `$`）、无重名、`requests` 不得覆盖系统请求（`PingReq`/`LoginReq`/`ReadyReq`/`ReconnectReq`/`GmReq`）、请求消息有效且配对 `*Res`、全部声明的方法确实存在、无重复请求或玩家 GM 命令，启动即暴露配置错误。
   - `player/migrations.lua`：有序一次性存档迁移列表；新建角色创角时直接将当前 `Migrations.list` 标为已应用，仅对旧存档在 `login` 期间按序执行未应用迁移，单条成功才落标，失败即中止便于修复后下次登录重试。
 
 ---
@@ -140,28 +140,29 @@ Skynet MongoDB BSON 驱动无法安全无损表达稀疏数组、整数键 map �
 
 ---
 
-## 六、当前实现的内存常驻生命周期与网络会话钩子
+## 六、内存常驻生命周期与网络会话钩子
 
-请严格区分**内存对象存活周期**与**单次连接会话周期**：一次内存常驻期间（登录 → 断线进入宽限期 → 重连恢复 → 再次断线 → 宽限期到期卸载）可能经历多次会话钩子，但仅执行一次 `load` 与一次 `on_logout`：
+请严格区分**内存对象存活周期**与**单次连接会话周期**：一次内存常驻期间（登录 → 就绪上线 → 断线进入宽限期 → 重连恢复 → 再次断线 → 宽限期到期卸载）可能经历多次会话钩子，但仅执行一次 `load` 与一次 `on_logout`：
 
 | 钩子 | 所属阶段 | 触发时机与前置条件 | 典型用途 |
 | --- | --- | --- | --- |
 | `on_create()` | 内存常驻 | 玩家首次创角，写入初始 MongoDB 文档前 | 初始化新手道具、默认配置 |
 | `load(data)` | 内存常驻 | 从数据库加载玩家入内存；新模块上线旧档 `data` 可能为 `nil`，须容忍缺省 | 反序列化模块内存状态（fail-closed） |
 | `dump()` | 内存常驻 | 创角与增量存盘时调用；无持久化状态可返回 `nil` | 返回可安全写 BSON 的纯表快照 |
-| `on_login()` | 连接会话 | 每次完整 `LoginReq` 成功后；严格晚于 `LoginRes(sid=0)`、`check_rollover()`、`apply_claimed_inbox_ops()` | 下发登录全量同步推送（`sid = 1..N`） |
-| `on_reconnect()` | 连接会话 | 每次 `ReconnectReq` 成功后；严格晚于 `ReconnectRes(sid=0)`、回放环补帧、`check_rollover()`、`apply_claimed_inbox_ops()` | 仅做必要的重连后增量提示（勿重复发全量） |
-| `on_disconnect()` | 连接会话 | 连接断开或租约到期卸载（若尚未断开）时 | 暂停强实时交互状态（保留玩家内存直至租约到期） |
+| `on_login()` | 连接会话 | 每次完整登录首次 `ReadyReq` 期间在 `authed` 态触发一次，完成后才切换 `online`（重复 `ReadyReq` 不重跑） | 一次性上线初始化（建在线定时器、订阅监听、上线状态准备等；不得依赖此处发增量推送，以免抢在全量之前） |
+| `on_ready()` | 连接会话 | 每次 `ReadyReq` 处于 `online` 态时调用（首次紧跟 `on_login()` 切上线之后，重复 `ReadyReq` 可重入） | 无副作用的可重入全量状态同步推送（`sid` 连续分配，紧随发出 `ReadyRes`） |
+| `on_reconnect()` | 连接会话 | 已就绪会话每次 `ReconnectReq` 成功后；严格晚于 `ReconnectRes(sid=0)`、回放环补帧、`check_rollover()` | 仅做必要的重连后增量提示（勿重复发全量） |
+| `on_disconnect()` | 连接会话 | 已上线（`online`）连接断开、被顶号或租约到期卸载时（未就绪 `authed` 断线不触发） | 暂停强实时交互状态、清理上线定时器（保留玩家内存直至租约到期） |
 | `on_logout()` | 内存常驻 | 租约到期或关服卸载、最终 `flush_save()` 之前（保证只触发一次） | 结算离线态、清理外部房间/组队登记 |
 | `on_new_day(prev, cur)` | 逻辑跨天 | 逻辑日推进时按模块顺序触发一次 | 重置每日计数与每日任务 |
 | `on_new_week(prev, cur)` | 逻辑跨周 | 逻辑周推进（周一对齐）时触发一次 | 重置每周限购/周常进度 |
-| `on_inbox(op)` | 延迟投递 | 登录/重连排空或在线 `wake_inbox` 唤醒时；认领须返回 `true` | 处理静默离线变更，离线发奖见[普通邮件](gameplay-core.md) |
+| `on_inbox(op)` | 延迟投递 | 完整登录排空或 `wake_inbox` 唤醒（含 `authed`/`online`/`grace`）时；认领须返回 `true` | 处理静默离线变更，离线发奖见[普通邮件](gameplay-core.md) |
 
 - **玩家内定时器与事件**：
   - 模块通过 `self:timer_after(delay, "method_name", ...)` / `self:timer_every(interval, "method_name", ...)` 注册的定时器统一托管在 `agent.timer` 上；回调触发时自动进入该玩家 `keyed_queue` 并复查对象身份（防卸载重登 ABA）与 `timer_handles[id]`（防排队期间已被取消），玩家登出（`logged_out = true`）与卸载时自动取消全部定时器，周期回调默认非重入防叠协程。
   - [改名](external-and-commerce.md)的名字与扣卡使用同一玩家存档。与该批存档绑定的[溢出邮件](gameplay-core.md)只在成功后尝试一次，不能在重登时补投。榜单、名片等由事件通知，允许滞后。
   - 模块间解耦使用 `self:on_event(event, "method_name")`、`self:once_event(event, "method_name")` 与 `self:emit(event, ...)`，事件名统一定义在 [player/events.lua](../../game/src/lualib/player/events.lua)，存方法名以兼容热更新，卸载时自动清空。
-  - 当前实现（批次 3 计划移除）在配置 `config.redis` 时由 `agent` 异步维护 `online:player:<pid>` 在线路由缓存（登录/重连写入、巡检批量续期、登出删除），Redis 仅作缓存层不阻塞玩家主流程。
+  - 跨节点与节点内玩家寻址统一依赖确定性虚拟槽位路由 `game.route`，不再维护 `online:player:<pid>` Redis 路由缓存。
 
 ---
 

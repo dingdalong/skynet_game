@@ -3,7 +3,7 @@
 本手册说明 `game_sdk` 的协议与路由推送能力（`game.protocol`、`game.error`、`game.route`、`game.push`、`game.player_call`），以及 `gate` 节点（`ws_gate` + `gate.session`）的连接管理、限流防护与跨节点保活机制。客户端视角的二进制线协议契约详见 [proto/README.md](../../../proto/README.md)。
 
 <a id="ready-flow"></a>
-## 完整登录的就绪流程（已定设计，尚未实现）
+## 完整登录的就绪流程
 
 客户端需要先用 `LoginRes` 初始化模块。提前到达的业务推送会访问尚未建立的客户端状态，因此服务器以 `ReadyReq` 作为允许同步业务数据的信号。客户端无需缓存初始化期间的业务消息。
 
@@ -19,7 +19,7 @@
 - **重连单独处理**。已就绪会话保留 `ReconnectRes` 先于回放、回放先于新增量的顺序。未就绪即断线时建议重新完整登录。完整登录不再需要缓存初始化期业务推送。移除共用的 `AuthFrameCollector` 或 `pending_deliver` 前，需验证重连期间并发推送仍然有序。
 - **验收**覆盖初始化期间收到广播和邮件、重复 Ready、未就绪断线、全量与增量交错以及已上线重连补帧。无需为客户端跳过必经步骤设计自动修复流程。
 
-## 能力与源码入口（当前实现）
+## 能力与源码入口
 
 | 场景 | 用什么 | 源码（以源码为准） |
 | --- | --- | --- |
@@ -106,7 +106,7 @@ local game_node, agent_service, agent_idx = route.locate(player_id, topology)
 
 - 每个连接建连时分配进程内单调递增的 `session_id`（`Session._state.next_session_id` 热修保活），**绝不直接拿操作系统会复用的 `fd` 当会话标识**，彻底消除 fd ABA 串流风险。
 - 状态转换：`connected` → `authing`（`begin_auth`）→ `online`（`bind_online`）→ `closed`（幂等 `mark_closed`）；任何认证失败回退到 `connected` 时均轮换 `session_id`（`cancel_auth` 保留原 `connected_at`），防止迟到帧串号或同连接重试自踢。
-- **`authing` 暂存与唯一结果返回路径**：`agent` 在登录/重连 RPC 返回值内直接携带控制帧（`LoginRes` / `ReconnectRes`）及有上限的初始/回放帧（默认 512 KiB，超限溢流走 `deliver`）；网关在 `authing` 态收到 `deliver` 仅入有上限的 `pending_deliver` 暂存队列（默认 256 KiB，超限锁存溢出位维持严格 FIFO 前缀）而不直接写套接字，待鉴权 RPC 确认成功后先切换 `online` 并按“控制帧/初始帧 → 暂存推送”顺序写出，失败或超时则丢弃暂存队列并轮换 `session_id`，确保同一登录请求绝不产生成功帧与错误帧矛盾。**当前实现的容量限制**：`on_login` 同步首推总量应控制在 RPC 采集上限（512 KiB）以内，海量列表数据（如大背包、邮件列表、排行榜）应改为客户端登录后按需分页拉取，避免超过网关暂存与回放环容量导致反复丢帧重登。
+- **`authing` 暂存与重连保序**：完整 `LoginReq` 仅返回单帧 `LoginRes(sid=0)`（玩家处于 `authed` 态，不计在线且不推业务）；已就绪会话的 `ReconnectReq` 在 RPC 返回值内直接携带 `ReconnectRes(sid=0)` 及有上限的回放帧/`on_reconnect` 推送（默认 512 KiB，超限溢流走 `deliver`）。网关在 `authing` 态收到并发 `deliver` 仅入有上限的 `pending_deliver` 暂存队列（默认 256 KiB，超限锁存溢出位维持严格 FIFO 前缀）而不直接写套接字，待鉴权 RPC 确认成功后按“控制帧/回放帧 → 暂存并发推送”顺序写出，失败或超时则丢弃暂存队列并轮换 `session_id`，确保重连补帧与并发推送严格有序且不产生成功帧与错误帧矛盾。海量列表数据（如大背包、邮件列表、排行榜）由客户端在 `ReadyReq` 后按需分页拉取。
 - **写出失败主动断连**：`ws_gate` 在 `deliver` 或鉴权成功写出帧时若 `websocket.write` 返回失败，立即清理会话、通知 `agent` 解绑并异步关闭套接字，避免静默丢帧后继续写出后续帧造成客户端状态失步。
 - **在线心跳透传**：未登录连接的 `PingReq` 由 `ws_gate` 本地回复（`head_sid = 0`）；进入 `online` 态后，`PingReq` 直接转发给目标 `agent`，由 `agent` 刷新玩家活跃租约并返回携带 `head_sid = player.head_sid` 的 `PingRes(sid=0)`，供客户端及时发现尾帧丢失。
 - **断线通知仅为可选优化**：客户端关闭连接或鉴权中段断连时，`ws_gate` 尽力向目标 `agent` 发送 `disconnect` 以便尽快解绑会话；即使通知因网络故障或进程崩溃丢失，`agent` 侧单一活动租约也会在 `session_timeout_sec` 后自动回收，不依赖断线通知必达。

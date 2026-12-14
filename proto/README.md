@@ -2,7 +2,7 @@
 
 本目录是客户端与服务端共享的 Protobuf 协议唯一真源，入口文件为 [schema.proto](schema.proto)。服务端由 `helper.protobuf.load` 加载并由 [protocol.lua](../server/game_sdk/src/lualib/game/protocol.lua) 与 [error.lua](../server/game_sdk/src/lualib/game/error.lua) 在启动期建立路由与错误码索引。
 
-> [完整登录的 Ready 设计](../server/game_sdk/docs/protocol-and-push.md#ready-flow)已确定，尚未加入当前协议。目标流程为客户端根据 `LoginRes` 初始化模块，发送 `ReadyReq` 后全量同步，再处理增量。当前客户端仍按下文已实现的协议接入。
+完整登录统一采用 [Ready 就绪流程](../server/game_sdk/docs/protocol-and-push.md#ready-flow)：客户端先发 `LoginReq` 并依据 `LoginRes` 初始化模块，完成后发送 `ReadyReq` 触发全量同步，再接收并处理后续增量。
 
 ---
 
@@ -60,7 +60,7 @@
   - **`*Res`**：服务端对 `*Req` 的响应消息。
   - **`*Push`**：服务端主动下行推送消息（帧头 `seq = 0`）。
   - **非上述后缀的消息**（如 `ClientInfo`）：仅作嵌套子结构使用，不参与消息路由。
-- **系统保留请求**：`PingReq`、`LoginReq`、`ReconnectReq`、`GmReq` 由框架层统一处理，业务玩家模块禁止注册覆盖。
+- **系统保留请求**：`PingReq`、`LoginReq`、`ReadyReq`、`ReconnectReq`、`GmReq` 由框架层统一处理，业务玩家模块禁止注册覆盖。
 - **FNV-1a 32 位消息 ID 计算规则**：
   - 输入字符串固定为规范名 `"game.<MessageName>"`（**不含前导点 `.`**，例如 `"game.EchoReq"`）。
   - 参数：初始值 `offset_basis = 0x811c9dc5`（`2166136261`），素数 `prime = 0x01000193`（`16777619`），逐字节异或再乘素数并截断至无符号 32 位整数：
@@ -128,7 +128,7 @@ for byte in utf8_bytes("game." + MessageName):
 - **`seq`（上行匹配号）**：由客户端单连接内递增分配（必须为 `uint32` 正整数 `>= 1`），用于将收到的响应/错误帧与在途请求关联；所有服务端 `*Push` 帧均带 `seq = 0`。
 - **`sid`（下行序列号）**：由 `agent` 为每个已登录玩家单调递增分配（`1..0xFFFFFFFF`）。
   - 凡登录/重连之后的业务响应、业务错误帧与所有业务 `*Push` 均携带 `sid > 0` 并写入玩家回放环（默认最多 `128` 帧且总字节 `<= 256 KiB`）。
-  - 控制帧（`PingRes`、`LoginRes`、`ReconnectRes`、`KickPush`）及网关直接返回的错误帧携带 `sid = 0`，不写入回放环。
+  - 控制帧（`PingRes`、`LoginRes`、`ReadyRes`、`ReconnectRes`、`KickPush`）、未就绪拒绝帧及网关直接返回的错误帧携带 `sid = 0`，不写入回放环。
   - 若极长会话触及 `0xFFFFFFFF` 上限，服务端清空回放环并将 `sid` 回绕至 `1`，跨界重连时安全返回 `SESSION_EXPIRED` 退回完整登录。
 - 客户端在单次登录会话中必须将 **`last_sid` 维护为连续处理成功的最大序号**（忽略 `sid == 0` 的控制帧；发起新的 `LoginReq` 前将 `last_sid` 归零），严禁简单取 `max(last_sid, frame.sid)`：
   - 期望的下一条追踪帧序号为 `expected_sid = (last_sid == 0xFFFFFFFF) ? 1 : (last_sid + 1)`。
@@ -136,7 +136,7 @@ for byte in utf8_bytes("game." + MessageName):
   - 收到 `frame.sid <= last_sid`（未发生回绕）：属于重复帧，直接幂等忽略。
   - 收到 `frame.sid ~= expected_sid`（发现中间跳号缺帧）：**立即暂停应用该帧及后续业务帧，切勿推进 `last_sid`**，主动关闭当前 WebSocket 连接并以当前 `last_sid` 发起 `ReconnectReq` 补帧（若超出回放环窗口收到 `410 SESSION_EXPIRED`，退回完整 `LoginReq`）。
   - **尾帧丢失检测（`PingRes.head_sid` vs `ReconnectRes.head_sid`）**：
-    - **`PingRes.head_sid`**：在线态 `PingRes` 由 `agent` 与业务帧在同一 FIFO 通道按序发出，表示**在本条 `PingRes` 之前已经全部发出完毕的追踪帧上限**（未登录时由网关本地回包固定为 `0`）。客户端处于在线态时，若收到 `PingRes.head_sid > 0` 且 `PingRes.head_sid ~= last_sid`，即说明此前有尾帧丢失（或已跨 `0xFFFFFFFF` 回绕），应立即断开连接并以当前 `last_sid` 发起 `ReconnectReq`。
+    - **`PingRes.head_sid` / `ReadyRes.head_sid`**：由 `agent` 与业务帧在同一 FIFO 通道按序发出，表示**在本条响应之前已经全部发出完毕的追踪帧上限**（未登录或未就绪前固定为 `0`）。客户端处于在线态时，若收到 `PingRes.head_sid > 0` 且 `PingRes.head_sid ~= last_sid`，即说明此前有尾帧丢失（或已跨 `0xFFFFFFFF` 回绕），应立即断开连接并以当前 `last_sid` 发起 `ReconnectReq`。
     - **`ReconnectRes.head_sid`**：表示**即将紧随 `ReconnectRes` 之后按序补发完毕的追踪帧上限**（帧在 `ReconnectRes` 之后到达），仅用于告知本次补帧目标水位，勿与 `PingRes.head_sid` 混淆。
 
 ### 5.2 登录与断线重连流程
@@ -149,9 +149,13 @@ sequenceDiagram
     C->>G: WebSocket Connect /ws (省略 Sec-WebSocket-Protocol 或 "chat")
     C->>G: LoginReq(token, client_version, client_info) [seq=1]
     G->>A: login RPC (携带剩余时间预算)
-    A-->>G: login RPC 返回结果 + LoginRes [seq=1, sid=0] + 初始推送 [sid=1..N]
-    G-->>C: 确认鉴权成功后按序写出 LoginRes -> 初始推送 -> 暂存后续推送
-    Note over C,A: 断线 / 连续 3 次无 PingRes / 收到跳号 sid / 在线 PingRes.head_sid ~= last_sid -> 客户端主动断开旧连接；租约期(默认 300s)内推送继续入回放环
+    A-->>G: login RPC 返回结果 + LoginRes [seq=1, sid=0]（仅鉴权态 authed，不计在线、不推业务、不占 sid）
+    G-->>C: 写出 LoginRes（客户端依据必要信息初始化模块；期间心跳与踢人仍可用）
+    C->>G: ReadyReq [seq=2]（可重入）
+    G->>A: client(ReadyReq)
+    A-->>G: 首次在 authed 执行一次性初始化(on_login) -> 切 online -> 全量同步推送(on_ready, sid=1..N) -> ReadyRes(head_sid=N) [seq=2, sid=0]
+    G-->>C: 全量推送 -> ReadyRes -> 客户端拉取其余模块全量并处理后续增量
+    Note over C,A: 已就绪会话断线 / 连续 3 次无 PingRes / 收到跳号 sid / PingRes.head_sid ~= last_sid -> 主动断连；租约期(默认 300s)内推送继续入回放环（未就绪断线退回完整 LoginReq）
     C->>G: 新建 WebSocket（可换任意网关），发送 ReconnectReq(player_id, resume_token, last_sid) [seq=1]
     G->>A: reconnect RPC (携带剩余时间预算)
     alt 租约期内 + token 匹配 + last_sid 未越界且未断档

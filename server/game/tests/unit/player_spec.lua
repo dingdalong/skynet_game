@@ -284,6 +284,7 @@ describe("player.player and migrations", function()
             registry = reg,
             config = make_config({ replay_ring_size = 3, replay_ring_max_bytes = 200 }),
         })
+        player.state = "online"
 
         -- 初始空环
         assert.are.equal(0, player.head_sid)
@@ -1241,6 +1242,7 @@ describe("player.player and migrations", function()
             },
             config = make_config({ replay_ring_size = 8 }),
         })
+        player.state = "online"
 
         -- 未绑定会话时，matches_session 对全 nil 4 元组必须返回 false
         assert.is_false(player:matches_session(nil, nil, nil, nil))
@@ -1806,5 +1808,98 @@ describe("player.player and migrations", function()
         assert.are.equal(1, #fail5)
         assert.matches("bag_boom", fail5[1].error)
         assert.are.equal(2, player.modules.catcher.handled)
+    end)
+
+    it("authed 就绪前丢弃业务推送不占 sid 但保留会话踢出；G-07 生产脏模块 BSON 校验与环境控调试快照", function()
+        local enqueued = {}
+        local kicks = {}
+        local push_metric_count = 0
+        local db_updates = {}
+
+        local MixedMod = setmetatable(class(), { __index = PlayerModule })
+        MixedMod.name = "mixed_mod"
+        function MixedMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.payload = { ok = 1 }
+        end
+
+        function MixedMod:dump()
+            return self.payload
+        end
+
+        local scope = Scope.new({
+            skynet = { time = function() return 1700000000 end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["network.rpc"] = {
+                call_no_timeout = function(_addr, cmd, col, filter, fields)
+                    db_updates[#db_updates + 1] = { cmd = cmd, col = col, filter = filter, fields = fields }
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build({ MixedMod }, protocol)
+        local agent_stub = {
+            enqueue_frame = function(_, _gn, _gs, _gb, _sid, frame)
+                enqueued[#enqueued + 1] = frame
+            end,
+            send_kick = function(_, _gn, _gs, _gb, session_id, frame, reason_name)
+                kicks[#kicks + 1] = { session_id = session_id, frame = frame, reason_name = reason_name }
+            end,
+            _record_push = function()
+                push_metric_count = push_metric_count + 1
+            end,
+        }
+
+        -- 1. authed 态（已绑定会话但未 Ready）：业务推送与原始推送直接丢弃，不占 sid、不入回放环、不发帧；踢人控制帧照常送达
+        local p = Player:new({
+            player_id = "100501",
+            account = "authed_user",
+            registry = reg,
+            agent = agent_stub,
+            config = make_config({ save_data_check = false }),
+        })
+        p:bind_session("gate", "gate", "boot-1", 77, "127.0.0.1")
+        p.state = "authed"
+        assert.is_true(p:has_session())
+        assert.is_false(p:can_push())
+        assert.is_nil(p:send_push("NoticePush", { from_player_id = "sys", message = "before-ready" }))
+        assert.is_nil(p:send_raw_push(protocol.id_of("NoticePush"), protocol.encode_payload("NoticePush", {
+            from_player_id = "sys",
+            message = "raw-before-ready",
+        })))
+        assert.are.equal(0, p.head_sid)
+        assert.are.equal(0, #p:frames_since(0))
+        assert.are.equal(0, #enqueued)
+        assert.are.equal(0, push_metric_count)
+
+        assert.is_true(p:send_kick(game_error.KICK_ADMIN, true, "kick while authed"))
+        assert.are.equal(1, #kicks)
+        assert.are.equal(77, kicks[1].session_id)
+        assert.are.equal("KICK_ADMIN", kicks[1].reason_name)
+        assert.is_false(p:has_session())
+
+        -- 2. G-07：save_data_check=false（生产默认）下不构建全量调试快照，但脏模块仍强制校验 BSON（混合键表必须被拒绝写库）
+        assert.is_true(p:create_initial_doc())
+        assert.is_nil(next(p.last_saved_snapshots))
+        p.modules.mixed_mod.payload = { [1] = "arr", extra = "mixed_key" }
+        p.modules.mixed_mod:mark_dirty()
+        local db_before = #db_updates
+        local ok_save, save_err = p:flush_save()
+        assert.is_false(ok_save)
+        assert.matches("bson unsafe", tostring(save_err))
+        assert.are.equal(db_before, #db_updates)
+
+        -- 恢复合法结构后可正常保存，且仍不填充调试快照
+        p.modules.mixed_mod.payload = { ok = 2 }
+        p.modules.mixed_mod:mark_dirty()
+        assert.is_true(p:flush_save())
+        assert.is_nil(next(p.last_saved_snapshots))
+        assert.are.equal(db_before + 1, #db_updates)
     end)
 end)

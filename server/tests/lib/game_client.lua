@@ -339,7 +339,7 @@ function GameClient:request(req_name, body, timeout_ticks)
     return frame, nil
 end
 
----发送 `LoginReq` 登录；成功时自动记录 `player_id` 与 `resume_token`。
+---发送 `LoginReq` 鉴权登录；成功时自动记录 `player_id` 与 `resume_token`（需随后发送 `ready()` 进入在线态）。
 ---@param token string
 ---@param opts { client_version?: string, client_info?: table, timeout_ticks?: integer }?
 ---@return game.Frame? frame
@@ -357,6 +357,17 @@ function GameClient:login(token, opts)
     if frame ~= nil and (frame.code or 0) == 0 and type(res) == "table" then
         self.player_id = res.player_id
         self.resume_token = res.resume_token
+    end
+    return frame, res
+end
+
+---发送 `ReadyReq` 宣告客户端初始化完成并请求全量同步；成功时切入在线态。
+---@param opts { timeout_ticks?: integer }?
+---@return game.Frame? frame
+---@return table|string|nil res_or_err
+function GameClient:ready(opts)
+    local frame, res = self:request("ReadyReq", {}, opts and opts.timeout_ticks)
+    if frame ~= nil and (frame.code or 0) == 0 and type(res) == "table" then
         self.online = true
     end
     return frame, res

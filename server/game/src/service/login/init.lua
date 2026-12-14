@@ -29,7 +29,7 @@ local inbox = require("game.inbox")
 local payment = require("game.payment")
 
 local GATE_RECONNECT_GAP_SEC = 20
-local ONLINE_CACHE_REFRESH_SEC = 1
+local ONLINE_CACHE_REFRESH_SEC = 5
 local ONLINE_CACHE_STALE_SEC = 15
 local ONLINE_QUERY_TIMEOUT_TICKS = 150
 local AGENT_AUTH_TIMEOUT_TICKS = 800
@@ -90,7 +90,6 @@ local VALID_LOG_LEVELS = {
 ---@field agent_online_samples table<string, game.AgentOnlineSample>
 ---@field online_stats_missing_agents integer
 ---@field online_cache_refreshing boolean
----@field online_cache_waiters thread[]
 ---@field wall_time_fn (fun(): integer)?
 ---@field topology_hash string?
 ---@field gm game.Gm?
@@ -127,15 +126,7 @@ local GATE_RECONNECT_GUARD_MT = {
 
 local ONLINE_CACHE_GUARD_MT = {
     __close = function(guard)
-        local owner = guard.owner
-        owner.online_cache_refreshing = false
-        local waiters = owner.online_cache_waiters
-        if #waiters > 0 then
-            owner.online_cache_waiters = {}
-            for i = 1, #waiters do
-                skynet.wakeup(waiters[i])
-            end
-        end
+        guard.owner.online_cache_refreshing = false
     end,
 }
 
@@ -200,7 +191,6 @@ function Login:ctor()
     self.agent_online_samples = {}
     self.online_stats_missing_agents = 0
     self.online_cache_refreshing = false
-    self.online_cache_waiters = {}
     self.wall_time_fn = nil
     self.topology_hash = nil
     self.gm = nil
@@ -461,14 +451,15 @@ function Login:_query_online_stats(use_retained_samples)
         else
             failed_agents[#failed_agents + 1] = name
             local sample = use_retained_samples and self.agent_online_samples[name] or nil
-            if sample ~= nil then
+            if sample ~= nil and (now - sample.updated_at) <= self.online_cache_stale_sec then
                 total_online = total_online + sample.online
                 total_loaded = total_loaded + sample.loaded
                 per_agent[name] = { online = sample.online, loaded = sample.loaded }
-                if (now - sample.updated_at) > self.online_cache_stale_sec then
-                    stale_agents[#stale_agents + 1] = name
-                end
             else
+                if use_retained_samples and sample ~= nil then
+                    -- 过期样本不再计入总数，避免失联或旧满服样本长期阻断健康节点登录。
+                    self.agent_online_samples[name] = nil
+                end
                 stale_agents[#stale_agents + 1] = name
             end
         end
@@ -525,41 +516,18 @@ function Login:_refresh_online_cache()
     return stats
 end
 
----@return game.OnlineStats
+---@return game.OnlineStats?
 function Login:_get_cached_online_stats()
-    -- 已有缓存时登录路径直接只读，刷新统一由 1 秒定时器单飞完成，防止过期瞬间引发并发惊群扇出。
-    if self.cached_online_stats ~= nil then
-        return self.cached_online_stats
+    -- 登录只读最近有效缓存估值，不做冷启动同步扇出或排队等待；冷启动及整份缓存过期时返回 nil，交由令牌桶控制增速。
+    local stats = self.cached_online_stats
+    if stats == nil then
+        return nil
     end
-    -- 冷启动首次尚无缓存时走单飞合并：并发首登只发出一次全服查询，其余等待唤醒共享结果。
-    if self.online_cache_refreshing then
-        local co = coroutine.running()
-        self.online_cache_waiters[#self.online_cache_waiters + 1] = co
-        skynet.wait(co)
-        return self.cached_online_stats
-            or {
-                online = 0,
-                loaded = 0,
-                agents = {},
-                complete = false,
-                degraded = true,
-                failed_agents = {},
-                stale_agents = {},
-                updated_at = -1,
-            }
+    local now = self:_monotonic_sec()
+    if (now - stats.updated_at) > self.online_cache_stale_sec then
+        return nil
     end
-    local stats = self:_refresh_online_cache()
     return stats
-        or {
-            online = 0,
-            loaded = 0,
-            agents = {},
-            complete = false,
-            degraded = true,
-            failed_agents = {},
-            stale_agents = {},
-            updated_at = -1,
-        }
 end
 
 ---@param account string
@@ -687,9 +655,9 @@ function Login:login(_, req)
     local is_exempt_limit = (type(acc) == "table" and acc.is_gm == true)
         or self.maintenance_state.whitelist[account] == true
     if not is_exempt_limit then
-        -- 在线人数属于容量软上限：失联 agent 已在周期查询中沿用历史样本（无样本计 0）并告警，避免单节点故障放大为全服拒登。
+        -- 在线人数属于容量软上限：仅比对最近有效估值，冷启动或过期无有效样本时由令牌桶控制增速放行，避免故障放大为长期拒登。
         local stats = self:_get_cached_online_stats()
-        if stats.online >= self.config.game.max_online then
+        if stats ~= nil and stats.online >= self.config.game.max_online then
             self.login_fail_total = self.login_fail_total + 1
             return { ok = false, code = game_error.SERVER_BUSY, error = "server online limit reached" }
         end
@@ -811,49 +779,6 @@ function Login:login(_, req)
         self:_cleanup_late_agent_session(target, req, player_id)
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "agent login missing frames" }
-    end
-
-    -- 二次复检封禁状态，封堵“登录在途与封号并发”的竞态窗口；此时 LoginRes 尚未发给客户端。
-    local recheck_code, latest_acc =
-        self:_db_call_bounded(budget_ticks, started_at, "find_one", "accounts", { account = account })
-    if recheck_code == base_error.timeout then
-        self:_cleanup_late_agent_session(target, req, player_id)
-        self.login_fail_total = self.login_fail_total + 1
-        return { ok = false, code = game_error.SERVER_BUSY, error = "login recheck timeout" }
-    end
-    if
-        recheck_code == base_error.succ
-        and type(latest_acc) == "table"
-        and latest_acc.ban_until
-        and latest_acc.ban_until > self:_wall_time_sec()
-    then
-        local kick_timeout = self:_remaining_budget_ticks(budget_ticks, started_at, AUTH_RETURN_RESERVE_TICKS)
-        local kick_code
-        if kick_timeout > 0 then
-            kick_code = network_rpc.call_timeout(
-                target,
-                kick_timeout,
-                "kick",
-                player_id,
-                game_error.KICK_BANNED,
-                true,
-                "account banned"
-            )
-        else
-            kick_code = base_error.timeout
-        end
-        if kick_code ~= base_error.succ then
-            log.warn(
-                "login",
-                "ban_recheck_kick",
-                "封禁复检同步踢出失败，改异步补偿 player_id=%s code=%s",
-                player_id,
-                tostring(kick_code)
-            )
-            network_rpc.send(target, "kick", player_id, game_error.KICK_BANNED, true, "account banned")
-        end
-        self.login_fail_total = self.login_fail_total + 1
-        return { ok = false, code = game_error.BANNED, error = "account banned" }
     end
 
     -- 在最终预算校验前显式按剩余预算释放 Redis 锁，确保解锁等待计入总预算且不在 return 之后阻塞撑爆网关超时。

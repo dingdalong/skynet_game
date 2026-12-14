@@ -34,8 +34,6 @@ local LEASE_CHECK_INTERVAL_SEC = 1
 local LEASE_UNLOAD_CONCURRENCY = 16
 local SAVE_RETRY_SEC = 5
 local INBOX_CLAIM_LIMIT = 50
-local ONLINE_ROUTE_KEY_PREFIX = "online:player:"
-local ONLINE_ROUTE_REFRESH_SEC = 60
 local TIMER_CLOSE_WAIT_SEC = 5
 
 ---@class game.OutboxItem
@@ -79,6 +77,7 @@ local TIMER_CLOSE_WAIT_SEC = 5
 ---@field lease_timer_id integer?
 ---@field registry game.PlayerRegistry?
 ---@field ping_req_id integer?
+---@field ready_req_id integer?
 ---@field gm_req_id integer?
 ---@field outbox table<string, game.OutboxBucket>
 ---@field max_auth_rpc_frames_bytes integer
@@ -231,6 +230,7 @@ function Agent:ctor()
     self.lease_timer_id = nil
     self.registry = nil
     self.ping_req_id = nil
+    self.ready_req_id = nil
     self.gm_req_id = nil
     self.outbox = {}
     self.max_auth_rpc_frames_bytes = MAX_AUTH_RPC_FRAMES_BYTES
@@ -251,7 +251,6 @@ function Agent:ctor()
     self.saves_ok = 0
     self.saves_fail = 0
     self.datatable_reloads = 0
-    self._last_route_refresh_at = 0
 end
 
 ---@param params { index: integer }?
@@ -288,6 +287,7 @@ function Agent:init(params)
     self.timer = Timer:new({ log_tag = self.service_name })
     self.registry = Registry.build(Modules)
     self.ping_req_id = protocol.id_of("PingReq")
+    self.ready_req_id = protocol.id_of("ReadyReq")
     self.gm_req_id = protocol.id_of("GmReq")
     self.lease_timer_id = self.timer:every(LEASE_CHECK_INTERVAL_SEC, self, "_on_lease_scan")
 
@@ -358,7 +358,7 @@ function Agent:_register_player(player)
 end
 
 ---@param player game.Player
----@param new_state "loading"|"online"|"grace"|"unloading"|"unloaded"
+---@param new_state "loading"|"authed"|"online"|"grace"|"unloading"|"unloaded"
 function Agent:_set_player_state(player, new_state)
     local prev = player.state
     if prev == new_state then
@@ -436,63 +436,6 @@ function Agent:_flush_auth_collector(collector, req)
         self:_flush_outbox_key(outbox_key(req.gate_node, req.gate_service, req.gate_boot))
     end
     return collector.frames
-end
-
----@return boolean
-function Agent:_has_redis()
-    return self.config ~= nil and self.config.redis ~= nil
-end
-
----@return integer
-function Agent:_online_route_ttl_sec()
-    local timeout = self.config and self.config.game and self.config.game.session_timeout_sec or 300
-    local ttl = math.tointeger(timeout) or 300
-    ttl = ttl + 60
-    return ttl >= 60 and ttl or 60
-end
-
----@return string
-function Agent:_online_route_value()
-    local node_name = (self.config and self.config.node and self.config.node.name) or "game"
-    return node_name .. ":" .. self.service_name
-end
-
----尽最大努力维护 Redis 在线路由缓存（非阻塞，Redis 抖动不影响玩家主流程）。
----@param pid string
----@param is_online boolean
-function Agent:_sync_online_route(pid, is_online)
-    if not self:_has_redis() then
-        return
-    end
-    local key = ONLINE_ROUTE_KEY_PREFIX .. pid
-    if is_online then
-        network_rpc.send(".redis", "setex", key, self:_online_route_ttl_sec(), self:_online_route_value())
-    else
-        network_rpc.send(".redis", "del", key)
-    end
-end
-
----@param now number
-function Agent:_refresh_online_routes(now)
-    if not self:_has_redis() then
-        return
-    end
-    if self._last_route_refresh_at > 0 and (now - self._last_route_refresh_at) < ONLINE_ROUTE_REFRESH_SEC then
-        return
-    end
-    self._last_route_refresh_at = now
-    local pairs_map = {}
-    local has_any = false
-    local value = self:_online_route_value()
-    for pid, player in pairs(self.players) do
-        if not player.logged_out and (player.state == "online" or player.state == "grace") then
-            pairs_map[ONLINE_ROUTE_KEY_PREFIX .. pid] = value
-            has_any = true
-        end
-    end
-    if has_any then
-        network_rpc.send(".redis", "msetex", pairs_map, self:_online_route_ttl_sec())
-    end
 end
 
 ---@param key string
@@ -977,7 +920,7 @@ function Agent:_pump_unload_workers()
 end
 
 ---单一租约巡检：纯内存扫描已加载玩家，将到期或到达存盘重试时间的玩家按 pid 去重派发给有限并发异步卸载协程，
----绝不在扫描协程内同步执行存盘 IO，防止单玩家慢盘拖停其他玩家卸载与 Redis 在线路由续期。
+---绝不在扫描协程内同步执行存盘 IO，防止单玩家慢盘拖停其他玩家卸载。
 function Agent:_on_lease_scan()
     if self.closing then
         return
@@ -992,7 +935,6 @@ function Agent:_on_lease_scan()
             end
         end
     end
-    self:_refresh_online_routes(now)
     self:_pump_unload_workers()
 end
 
@@ -1031,7 +973,6 @@ function Agent:_unload_expired_player(pid, expected_player)
         expected_player:call_hook("on_logout")
         expected_player.logged_out = true
         expected_player:cancel_all_timers()
-        self:_sync_online_route(pid, false)
     end
 
     local ok_call, res_or_err, flush_err = xpcall(expected_player.flush_save, debug.traceback, expected_player)
@@ -1212,6 +1153,9 @@ function Agent:login(_, req)
             if player:has_session() then
                 player:send_kick(game_error.KICK_DUPLICATE_LOGIN, true, "duplicate login")
             end
+            if player.state == "online" then
+                player:call_hook("on_disconnect")
+            end
             player.logged_out = false
             player.next_save_retry_at = 0
             player.account = req.account or player.account
@@ -1230,24 +1174,11 @@ function Agent:login(_, req)
             req.client_version,
             req.client_info
         )
-        self:_set_player_state(player, "online")
+        -- 完整登录仅进入已鉴权态（authed）：不计在线、不发业务推送、不消耗业务 sid，待客户端初始化后发 ReadyReq 上线。
+        self:_set_player_state(player, "authed")
         player:touch_activity()
         player:clear_replay_ring()
         player.resume_token = crypto.random_hex(32)
-
-        local collector = self:_new_auth_collector()
-        player:set_auth_frame_collector(collector)
-        local _col_guard <close> = setmetatable({ player = player }, AUTH_COLLECTOR_GUARD_MT)
-        local _ = _col_guard
-
-        -- 顺序硬约束：先采集 LoginRes(sid=0)，再同步跨天检查(NewDayPush)、消费已认领收件箱、触发 on_login 推送(sid=1..N)。
-        player:send_response("LoginRes", {
-            player_id = pid,
-            resume_token = player.resume_token,
-            server_version = self.server_version,
-            server_time = clock.now_ms(),
-            maintain_at = req.maintain_at or 0,
-        }, req.seq or 0, { untracked = true })
 
         player:check_rollover()
         if #inbox_ops > 0 then
@@ -1262,13 +1193,17 @@ function Agent:login(_, req)
                 need_more_inbox = true
             end
         end
-        player:call_hook("on_login")
 
         self:_schedule_periodic_save(player)
-        self:_sync_online_route(pid, true)
-        local auth_frames = self:_flush_auth_collector(collector, req)
+        local login_res_frame = protocol.encode_response("LoginRes", {
+            player_id = pid,
+            resume_token = player.resume_token,
+            server_version = self.server_version,
+            server_time = clock.now_ms(),
+            maintain_at = req.maintain_at or 0,
+        }, req.seq or 0, 0)
 
-        return { ok = true, player_id = pid, game_boot = self.game_boot, frames = auth_frames }
+        return { ok = true, player_id = pid, game_boot = self.game_boot, frames = { login_res_frame } }
     end)
 
     self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)
@@ -1306,12 +1241,6 @@ function Agent:reconnect(_, req)
         return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect timeout" }
     end
 
-    local post_player = nil
-    local post_db_addr = nil
-    local post_failed_ops = nil
-    local need_save = false
-    local need_more_inbox = false
-
     local res = self.queue:run(pid, function()
         if self.closing then
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
@@ -1328,6 +1257,7 @@ function Agent:reconnect(_, req)
 
         local player = self.players[pid]
         local last_sid = req.last_sid or 0
+        -- 仅允许已就绪会话（online/grace）重连；未完成 Ready（authed）或租约过期一律返回 SESSION_EXPIRED 退回完整登录。
         if
             player == nil
             or player.logged_out
@@ -1337,34 +1267,6 @@ function Agent:reconnect(_, req)
             or not crypto.equals(player.resume_token, req.resume_token)
             or not player:can_replay(last_sid)
         then
-            return { ok = false, code = game_error.SESSION_EXPIRED, error = "session expired" }
-        end
-
-        -- 先完成收件箱原子认领，再复检前置条件、单调时钟租约、剩余预算并采集 ReconnectRes，避免让出期间产生副作用。
-        local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
-
-        if self.closing or self:_remaining_budget_ticks(budget_ticks, started_at) <= 0 then
-            if self.players[pid] == player and player.state ~= "unloaded" then
-                self:_settle_claimed_ops_on_abort(player, inbox_ops)
-            end
-            return {
-                ok = false,
-                code = game_error.SERVER_BUSY,
-                error = self.closing and "agent closing" or "reconnect timeout",
-            }
-        end
-        if
-            self.players[pid] ~= player
-            or player.logged_out
-            or (player.state ~= "grace" and player.state ~= "online")
-            or self:_is_lease_expired(player, self:_monotonic_sec())
-            or type(player.resume_token) ~= "string"
-            or not crypto.equals(player.resume_token, req.resume_token)
-            or not player:can_replay(last_sid)
-        then
-            if self.players[pid] == player and player.state ~= "unloaded" then
-                self:_settle_claimed_ops_on_abort(player, inbox_ops)
-            end
             return { ok = false, code = game_error.SESSION_EXPIRED, error = "session expired" }
         end
 
@@ -1394,7 +1296,7 @@ function Agent:reconnect(_, req)
         local _col_guard <close> = setmetatable({ player = player }, AUTH_COLLECTOR_GUARD_MT)
         local _ = _col_guard
 
-        -- 顺序硬约束：先采集 ReconnectRes(sid=0)，再按序重放遗漏帧，最后同步跨天/消费已认领收件箱/on_reconnect。
+        -- 顺序硬约束：先采集 ReconnectRes(sid=0)，再按序重放遗漏帧，最后同步跨天与 on_reconnect（已就绪重连不再同步查收件箱）。
         player:send_response("ReconnectRes", {
             player_id = pid,
             resume_token = player.resume_token,
@@ -1411,27 +1313,14 @@ function Agent:reconnect(_, req)
         local _ = _pc_guard
 
         player:check_rollover()
-        if #inbox_ops > 0 then
-            local applied_count, failed_ops = player:apply_claimed_inbox_ops(inbox_ops)
-            post_db_addr = player.db_addr
-            post_failed_ops = failed_ops
-            if applied_count > 0 then
-                post_player = player
-                need_save = true
-            end
-            if claim_err == nil and #inbox_ops >= INBOX_CLAIM_LIMIT then
-                need_more_inbox = true
-            end
-        end
         player:call_hook("on_reconnect")
 
-        self:_sync_online_route(pid, true)
         local auth_frames = self:_flush_auth_collector(collector, req)
 
         return { ok = true, player_id = pid, game_boot = self.game_boot, frames = auth_frames }
     end)
 
-    self:_finalize_inbox_post_actions(pid, post_player, post_db_addr, post_failed_ops, need_save, need_more_inbox)
+    self:_maybe_trigger_immediate_save(pid)
     return res
 end
 
@@ -1565,6 +1454,36 @@ function Agent:_handle_client_gm(player, seq, payload)
     return nil
 end
 
+---@param player game.Player
+---@param seq integer
+---@param payload string
+---@return integer? err_code
+function Agent:_handle_ready(player, seq, payload)
+    local ok_dec, body = pcall(protocol.decode_payload, "ReadyReq", payload)
+    if not ok_dec or type(body) ~= "table" then
+        player:send_error(game_error.BAD_REQUEST, seq, "invalid ReadyReq", "ReadyRes", { untracked = true })
+        return game_error.BAD_REQUEST
+    end
+
+    -- 首次 Ready 前仍在 authed 态同步跨天（只更新持久状态不提前发 NewDayPush）；重复 Ready 在 online 态正常跨天。
+    player:check_rollover()
+
+    if player.state == "authed" then
+        -- 保持 authed 态执行一次性上线初始化，避免 on_login 中直接或间接产生的增量推送抢在 on_ready 全量同步之前。
+        player:call_hook("on_login")
+        self:_set_player_state(player, "online")
+    end
+
+    -- 全量同步可重入：重复 Ready 不重复计在线、不重跑 on_login、不清空 head_sid/回放环。
+    player:call_hook("on_ready")
+
+    player:send_response("ReadyRes", {
+        server_time = clock.now_ms(),
+        head_sid = player.head_sid,
+    }, seq, { untracked = true })
+    return nil
+end
+
 ---@param pid string
 ---@param gate_node string
 ---@param gate_service string
@@ -1577,16 +1496,21 @@ end
 ---@return integer? err_code
 function Agent:_dispatch_client_request(pid, gate_node, gate_service, gate_boot, session_id, msg_id, seq, payload)
     local is_ping_req = self.ping_req_id ~= nil and msg_id == self.ping_req_id
+    local is_ready_req = self.ready_req_id ~= nil and msg_id == self.ready_req_id
     local is_gm_req = self.gm_req_id ~= nil and msg_id == self.gm_req_id
-    local route_entry = (not is_ping_req and not is_gm_req) and self.registry:get_request(msg_id) or nil
+    local route_entry = (not is_ping_req and not is_ready_req and not is_gm_req) and self.registry:get_request(msg_id)
+        or nil
     local msg_label = is_ping_req and "PingReq"
-        or (is_gm_req and "GmReq" or (route_entry and route_entry.req_name or "__unknown__"))
+        or (
+            is_ready_req and "ReadyReq"
+            or (is_gm_req and "GmReq" or (route_entry and route_entry.req_name or "__unknown__"))
+        )
 
     local player = self.players[pid]
     if
         not player
         or player.logged_out
-        or player.state ~= "online"
+        or (player.state ~= "online" and player.state ~= "authed")
         or not player:matches_session(gate_node, gate_service, gate_boot, session_id)
     then
         local frame = protocol.encode_error(game_error.SESSION_EXPIRED, seq, 0, "session expired")
@@ -1600,12 +1524,11 @@ function Agent:_dispatch_client_request(pid, gate_node, gate_service, gate_boot,
     local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
     local _ = _pc_guard
 
-    player:check_rollover()
-
     if is_ping_req then
+        player:check_rollover()
         local ok_ping, ping_body = pcall(protocol.decode_payload, "PingReq", payload)
         if not ok_ping or type(ping_body) ~= "table" then
-            player:send_error(game_error.BAD_REQUEST, seq, "invalid PingReq", "PingRes")
+            player:send_error(game_error.BAD_REQUEST, seq, "invalid PingReq", "PingRes", { untracked = true })
             return msg_label, game_error.BAD_REQUEST
         end
         player:send_response("PingRes", {
@@ -1615,6 +1538,18 @@ function Agent:_dispatch_client_request(pid, gate_node, gate_service, gate_boot,
         }, seq, { untracked = true })
         return msg_label, nil
     end
+
+    if is_ready_req then
+        return msg_label, self:_handle_ready(player, seq, payload)
+    end
+
+    if player.state ~= "online" then
+        local err_res_name = is_gm_req and "GmRes" or (route_entry and route_entry.res_name or nil)
+        player:send_error(game_error.BAD_REQUEST, seq, "not ready", err_res_name, { untracked = true })
+        return msg_label, game_error.BAD_REQUEST
+    end
+
+    player:check_rollover()
 
     if is_gm_req then
         return msg_label, self:_handle_client_gm(player, seq, payload)
@@ -1719,7 +1654,13 @@ function Agent:disconnect(_, pid, gate_node, gate_service, gate_boot, session_id
         if not player or not player:matches_session(gate_node, gate_service, gate_boot, session_id) then
             return
         end
-        self:_enter_grace(player)
+        if player.state == "online" then
+            self:_enter_grace(player)
+        else
+            -- 未完成 Ready 前断线：仅解绑连接并失效重连令牌，不进 grace、不触 on_disconnect，下次须走完整登录。
+            player:detach_session()
+            player.resume_token = nil
+        end
     end)
 end
 
@@ -1787,7 +1728,7 @@ function Agent:push(_, pid, msg_id, payload)
     end
     self.queue:run(pid, function()
         local player = self.players[pid]
-        if player and not player.logged_out and (player.state == "online" or player.state == "grace") then
+        if player and player:can_push() then
             player:send_raw_push(msg_id, payload)
         end
     end)
@@ -1806,7 +1747,7 @@ function Agent:push_many(_, player_ids, msg_id, payload)
         if self.players[pid] or self.busy[pid] then
             self:_dispatch_player_async(pid, function()
                 local player = self.players[pid]
-                if player and not player.logged_out and (player.state == "online" or player.state == "grace") then
+                if player and player:can_push() then
                     player:send_raw_push(msg_id, payload)
                 end
             end)
@@ -1834,7 +1775,7 @@ function Agent:broadcast(_, msg_id, payload)
         local pid = pids[i]
         self:_dispatch_player_async(pid, function()
             local player = self.players[pid]
-            if player and not player.logged_out and (player.state == "online" or player.state == "grace") then
+            if player and player:can_push() then
                 player:send_raw_push(msg_id, payload)
             end
         end)
@@ -1867,6 +1808,8 @@ function Agent:kick(_, pid, reason, fatal, message)
         end
         if player.state == "online" then
             self:_enter_grace(player)
+        elseif player.state == "authed" then
+            player.resume_token = nil
         end
         return true
     end)
@@ -1911,6 +1854,8 @@ function Agent:kick_all(_, reason, fatal, message)
         end
         if player.state == "online" then
             self:_enter_grace(player)
+        elseif player.state == "authed" then
+            player.resume_token = nil
         end
     end)
     return { kicked = kicked }
@@ -1985,7 +1930,11 @@ function Agent:player_cmd(_, pid, module_name, cmd_name, args)
 
     local res = self.queue:run(pid, function()
         local player = self.players[pid]
-        if not player or player.logged_out or (player.state ~= "online" and player.state ~= "grace") then
+        if
+            not player
+            or player.logged_out
+            or (player.state ~= "online" and player.state ~= "grace" and player.state ~= "authed")
+        then
             return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
         end
 
@@ -2034,7 +1983,11 @@ function Agent:player_gm(_, pid, command, args)
 
     local res = self.queue:run(pid, function()
         local player = self.players[pid]
-        if not player or player.logged_out or (player.state ~= "online" and player.state ~= "grace") then
+        if
+            not player
+            or player.logged_out
+            or (player.state ~= "online" and player.state ~= "grace" and player.state ~= "authed")
+        then
             return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
         end
 
@@ -2085,7 +2038,7 @@ function Agent:wake_inbox(_, pid)
             self.closing
             or not player
             or player.logged_out
-            or (player.state ~= "online" and player.state ~= "grace")
+            or (player.state ~= "online" and player.state ~= "grace" and player.state ~= "authed")
         then
             return
         end
@@ -2155,7 +2108,6 @@ function Agent:_shutdown_one_player(pid, max_retries)
             player:call_hook("on_logout")
             player.logged_out = true
             player:cancel_all_timers()
-            self:_sync_online_route(pid, false)
         end
 
         local ok_save, save_err = false, nil

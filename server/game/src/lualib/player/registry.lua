@@ -3,6 +3,7 @@ local class = require("class")
 local SYSTEM_REQUESTS = {
     PingReq = true,
     LoginReq = true,
+    ReadyReq = true,
     ReconnectReq = true,
     GmReq = true,
 }

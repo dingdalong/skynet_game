@@ -507,6 +507,19 @@ local function setup_agent(opts)
         get_update_calls = function()
             return db_update_calls
         end,
+        send_ready = function(pid, session_id, seq, gate_boot)
+            service:client(
+                {},
+                pid,
+                "gate",
+                "gate",
+                gate_boot or "boot-1",
+                session_id,
+                protocol.id_of("ReadyReq"),
+                seq or 999,
+                ""
+            )
+        end,
     }
 end
 
@@ -526,7 +539,9 @@ describe("agent service", function()
         player_call.clear_current_player(nil)
     end)
 
-    it("登录严格按序下发 LoginRes(sid=0) -> NewDayPush -> on_login 推送，并支持 EchoReq 与业务错误", function()
+    it("完整登录仅返回 LoginRes(authed)，Ready 后首次触发 on_login、可重入 on_ready 全量同步，支持 EchoReq 与业务错误", function()
+        local login_hook_calls = 0
+        local ready_hook_calls = 0
         local LoginPushMod = setmetatable(class(), { __index = PlayerModule })
         LoginPushMod.name = "login_push"
         function LoginPushMod:ctor(player, name)
@@ -534,11 +549,19 @@ describe("agent service", function()
         end
 
         function LoginPushMod:on_login()
-            self:send("NoticePush", { from_player_id = "system", message = "welcome" })
+            login_hook_calls = login_hook_calls + 1
+        end
+
+        function LoginPushMod:on_ready()
+            ready_hook_calls = ready_hook_calls + 1
+            self:send("NoticePush", {
+                from_player_id = "system",
+                message = "sync#" .. ready_hook_calls .. ":daily=" .. self.player.modules.demo.daily_echo_count,
+            })
         end
 
         local demo_mod = require("player.modules.demo")
-        -- 存档停留在昨天，以触发登录时的跨天 NewDayPush
+        -- 存档停留在昨天，以验证登录期间跨天仅更新持久状态、就绪前不提前推送 NewDayPush
         local yesterday = 1704600000 - 86400
         local env = setup_agent({
             modules = { demo_mod, LoginPushMod },
@@ -577,8 +600,9 @@ describe("agent service", function()
         assert.is_true(login_res.ok)
         assert.are.equal(0, #env.collect_delivered_frames())
 
+        -- 登录仅返回 LoginRes(sid=0)，不计在线、不发业务推送、不消耗业务 sid，但跨天持久状态已清零
         local frames = env.decode_raw_frames(login_res.frames)
-        assert.are.equal(3, #frames)
+        assert.are.equal(1, #frames)
         assert.are.equal("LoginRes", frames[1].name)
         assert.are.equal(0, frames[1].frame.sid)
         assert.are.equal(7, frames[1].frame.seq)
@@ -587,10 +611,89 @@ describe("agent service", function()
         assert.are.equal("0.1.0-test", login_body.server_version)
         assert.is_true(#login_body.resume_token == 64)
 
-        assert.are.equal("NewDayPush", frames[2].name)
-        assert.are.equal(1, frames[2].frame.sid)
-        assert.are.equal("NoticePush", frames[3].name)
-        assert.are.equal(2, frames[3].frame.sid)
+        local p = assert(env.service.players["100001"])
+        assert.are.equal("authed", p.state)
+        assert.are.equal(0, env.service:online({}).online)
+        assert.are.equal(1, env.service:online({}).loaded)
+        assert.are.equal(0, p.head_sid)
+        assert.are.equal(0, p.modules.demo.daily_echo_count)
+        assert.are.equal(0, login_hook_calls)
+        assert.are.equal(0, ready_hook_calls)
+
+        -- Ready 前发送业务请求被拒绝（sid=0），广播被丢弃（不占 sid），心跳照常返回 head_sid=0
+        env.clear_events()
+        env.service:broadcast(
+            {},
+            protocol.id_of("SystemNoticePush"),
+            protocol.encode_payload("SystemNoticePush", { title = "t", content = "before-ready" })
+        )
+        assert.are.equal(0, #env.collect_delivered_frames())
+        assert.are.equal(0, p.head_sid)
+
+        env.service:client(
+            {},
+            "100001",
+            "gate",
+            "gate",
+            "boot-1",
+            11,
+            protocol.id_of("EchoReq"),
+            8,
+            protocol.encode_payload("EchoReq", { message = "too-early" })
+        )
+        local early_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #early_frames)
+        assert.are.equal(game_error.BAD_REQUEST, early_frames[1].frame.code)
+        assert.are.equal(0, early_frames[1].frame.sid)
+        assert.are.equal(0, p.head_sid)
+
+        env.clear_events()
+        env.service:client(
+            {},
+            "100001",
+            "gate",
+            "gate",
+            "boot-1",
+            11,
+            protocol.id_of("PingReq"),
+            9,
+            protocol.encode_payload("PingReq", { client_time = 42 })
+        )
+        local pre_ping_frames = env.collect_delivered_frames()
+        assert.are.equal(1, #pre_ping_frames)
+        assert.are.equal("PingRes", pre_ping_frames[1].name)
+        assert.are.equal(0, pre_ping_frames[1].frame.sid)
+        assert.are.equal(0, protocol.decode_payload("PingRes", pre_ping_frames[1].frame.payload).head_sid)
+
+        -- 首次 ReadyReq：切 online(+1)、触发一次 on_login、触发 on_ready 全量推送(sid=1) 并回 ReadyRes(sid=0, head_sid=1)
+        env.clear_events()
+        env.send_ready("100001", 11, 10)
+        assert.are.equal("online", p.state)
+        assert.are.equal(1, env.service:online({}).online)
+        assert.are.equal(1, login_hook_calls)
+        assert.are.equal(1, ready_hook_calls)
+        local ready_frames = env.collect_delivered_frames()
+        assert.are.equal(2, #ready_frames)
+        assert.are.equal("NoticePush", ready_frames[1].name)
+        assert.are.equal(1, ready_frames[1].frame.sid)
+        assert.are.equal("sync#1:daily=0", protocol.decode_payload("NoticePush", ready_frames[1].frame.payload).message)
+        assert.are.equal("ReadyRes", ready_frames[2].name)
+        assert.are.equal(0, ready_frames[2].frame.sid)
+        assert.are.equal(10, ready_frames[2].frame.seq)
+        assert.are.equal(1, protocol.decode_payload("ReadyRes", ready_frames[2].frame.payload).head_sid)
+
+        -- 重复 ReadyReq 可重入：不重复计在线、不重跑 on_login、不重置 head_sid，仅重发全量(sid=2) + ReadyRes(head_sid=2)
+        env.clear_events()
+        env.send_ready("100001", 11, 11)
+        assert.are.equal(1, env.service:online({}).online)
+        assert.are.equal(1, login_hook_calls)
+        assert.are.equal(2, ready_hook_calls)
+        local ready2_frames = env.collect_delivered_frames()
+        assert.are.equal(2, #ready2_frames)
+        assert.are.equal("NoticePush", ready2_frames[1].name)
+        assert.are.equal(2, ready2_frames[1].frame.sid)
+        assert.are.equal("ReadyRes", ready2_frames[2].name)
+        assert.are.equal(2, protocol.decode_payload("ReadyRes", ready2_frames[2].frame.payload).head_sid)
 
         -- EchoReq 正常处理 + 读取真实 demo 配表
         env.clear_events()
@@ -602,13 +705,13 @@ describe("agent service", function()
             "boot-1",
             11,
             protocol.id_of("EchoReq"),
-            8,
+            12,
             protocol.encode_payload("EchoReq", { message = "ping!" })
         )
         local echo_frames = env.collect_delivered_frames()
         assert.are.equal(1, #echo_frames)
         assert.are.equal("EchoRes", echo_frames[1].name)
-        assert.are.equal(8, echo_frames[1].frame.seq)
+        assert.are.equal(12, echo_frames[1].frame.seq)
         assert.are.equal(3, echo_frames[1].frame.sid)
         local echo_body = protocol.decode_payload("EchoRes", echo_frames[1].frame.payload)
         assert.are.equal(3, echo_body.count)
@@ -624,13 +727,13 @@ describe("agent service", function()
             "boot-1",
             999,
             protocol.id_of("EchoReq"),
-            9,
+            13,
             protocol.encode_payload("EchoReq", { message = "stale" })
         )
         local stale_frames = env.collect_delivered_frames()
         assert.are.equal(1, #stale_frames)
         assert.are.equal(game_error.SESSION_EXPIRED, stale_frames[1].frame.code)
-        assert.are.equal(9, stale_frames[1].frame.seq)
+        assert.are.equal(13, stale_frames[1].frame.seq)
     end)
 
     it("模块 load 异常时 fail-closed 不登记玩家、不写库；并发登录忙锁立即返回 BUSY", function()
@@ -730,7 +833,7 @@ describe("agent service", function()
             env.scope:restore()
         end)
 
-        -- 首次登录
+        -- 首次登录并完成 Ready 上线
         assert.is_true(env.service:login({}, {
             player_id = "100001",
             account = "alice",
@@ -741,6 +844,8 @@ describe("agent service", function()
             session_id = 10,
             seq = 1,
         }).ok)
+        env.send_ready("100001", 10, 2)
+        env.flush_forks()
         local p = env.service.players["100001"]
         local tok1 = p.resume_token
         env.clear_events()
@@ -757,11 +862,13 @@ describe("agent service", function()
             session_id = 11,
             seq = 2,
         }).ok)
-        -- 验证事件顺序：先 deliver(before_kick) -> 再 kick(session 10, KICK_DUPLICATE_LOGIN) -> 再 deliver(LoginRes)
+        -- 验证事件顺序：先 deliver(before_kick) -> 再 kick(session 10, KICK_DUPLICATE_LOGIN)
         assert.are.equal("deliver", env.gate_events[1].cmd)
         assert.are.equal("kick", env.gate_events[2].cmd)
         assert.are.equal(10, env.gate_events[2].args[2])
         assert.are.equal("KICK_DUPLICATE_LOGIN", env.gate_events[2].args[4])
+        env.send_ready("100001", 11, 3)
+        env.flush_forks()
         local tok2 = p.resume_token
         assert.are_not.equal(tok1, tok2)
 
@@ -1050,7 +1157,7 @@ describe("agent service", function()
             env.scope:restore()
         end)
 
-        -- 两个玩家登录：100001 普通玩家，100002 普通玩家
+        -- 两个玩家登录并完成 Ready：100001 普通玩家，100002 普通玩家
         assert.is_true(env.service:login({}, {
             player_id = "100001",
             account = "alice",
@@ -1062,6 +1169,7 @@ describe("agent service", function()
             seq = 1,
             is_gm = false,
         }).ok)
+        env.send_ready("100001", 1, 2)
         assert.is_true(env.service:login({}, {
             player_id = "100002",
             account = "bob",
@@ -1073,6 +1181,7 @@ describe("agent service", function()
             seq = 1,
             is_gm = false,
         }).ok)
+        env.send_ready("100002", 2, 2)
 
         local function send_gm(pid, session_id, seq, command, args_json)
             env.clear_events()
@@ -1154,7 +1263,7 @@ describe("agent service", function()
             env.scope:restore()
         end)
 
-        -- 登录玩家 100001（在线）与 100002（在线后断线进入 grace）
+        -- 登录并 Ready 玩家 100001（在线）与 100002（在线后断线进入 grace）
         assert.is_true(env.service:login({}, {
             player_id = "100001",
             account = "alice",
@@ -1165,6 +1274,7 @@ describe("agent service", function()
             session_id = 1,
             seq = 1,
         }).ok)
+        env.send_ready("100001", 1, 10)
         assert.is_true(env.service:login({}, {
             player_id = "100002",
             account = "bob",
@@ -1175,6 +1285,7 @@ describe("agent service", function()
             session_id = 2,
             seq = 1,
         }).ok)
+        env.send_ready("100002", 2, 10)
 
         -- 触发配表重载组播回调
         env.publish_datatable_reload({ "demo" })
@@ -1266,12 +1377,12 @@ describe("agent service", function()
         assert.are.equal(2, by_name.agent_players_loaded.samples[1].value)
         assert.is_true(by_name.agent_pushes_total.samples[1].value >= 1)
 
-        -- 校验 agent_requests_total 仅含有限标签：EchoReq(2), GmReq(1), __unknown__(2)
+        -- 校验 agent_requests_total 仅含有限标签：ReadyReq(2), EchoReq(2), GmReq(1), __unknown__(2)
         local req_counts = {}
         for _, s in ipairs(by_name.agent_requests_total.samples) do
             req_counts[s.labels.msg] = s.value
         end
-        assert.are.same({ EchoReq = 2, GmReq = 1, __unknown__ = 2 }, req_counts)
+        assert.are.same({ ReadyReq = 2, EchoReq = 2, GmReq = 1, __unknown__ = 2 }, req_counts)
 
         -- 校验 agent_request_errors_total 标签使用 ErrorCode 枚举名
         local err_counts = {}
@@ -1362,9 +1473,10 @@ describe("agent service", function()
         assert.is_false(ok_login)
         assert.is_nil(env.service.busy["100051"])
 
-        -- 恢复后登录成功
+        -- 恢复后登录并 Ready 成功
         should_throw_find = false
         assert.is_true(env.service:login({}, req).ok)
+        env.send_ready("100051", 1, 2)
         local p = env.service.players["100051"]
         assert.is_not_nil(p)
 
@@ -1459,6 +1571,7 @@ describe("agent service", function()
             session_id = 1,
             seq = 1,
         }).ok)
+        env.send_ready("100060", 1, 2)
         local p = env.service.players["100060"]
         local tok = p.resume_token
         p.modules.demo.echo_count = 55
@@ -1505,7 +1618,7 @@ describe("agent service", function()
         )
         assert.are.equal(head_before, p.head_sid)
 
-        -- 全新登录必须清除 logged_out、复用内存实例且保留未落盘的 echo_count=55
+        -- 全新登录必须清除 logged_out、复用内存实例且保留未落盘的 echo_count=55；Ready 后进入 online
         assert.is_true(env.service:login({}, {
             player_id = "100060",
             account = "retained_user",
@@ -1517,6 +1630,8 @@ describe("agent service", function()
             seq = 3,
         }).ok)
         assert.is_false(p.logged_out)
+        assert.are.equal("authed", p.state)
+        env.send_ready("100060", 3, 4)
         assert.are.equal("online", p.state)
         assert.are.equal(55, p.modules.demo.echo_count)
         assert.is_true(p.module_dirty_rev.demo > p.module_saved_rev.demo)
@@ -1527,8 +1642,9 @@ describe("agent service", function()
         assert.are.equal(55, env.db_players["100060"].modules.demo.echo_count)
     end)
 
-    it("Agent:login 与 Agent:reconnect 在 claim_batch DB 让出前绝不发帧，中止登录/重连时兜底落盘不遗留孤儿 claimed", function()
+    it("G-02 完整登录认领一次收件箱（中止兜底不留孤儿 claimed），Ready 不重复认领，已就绪重连零同步查库并按序补帧", function()
         local pause_inbox = true
+        local claim_calls = 0
         local env = setup_agent({
             defer_fork = true,
             pending_ops = {
@@ -1544,6 +1660,7 @@ describe("agent service", function()
                 },
             },
             inbox_claim_hook = function()
+                claim_calls = claim_calls + 1
                 if pause_inbox then
                     pause_inbox = false
                     coroutine.yield("paused_inbox_claim")
@@ -1579,89 +1696,42 @@ describe("agent service", function()
         assert.is_true(ok2)
         assert.is_true(login_res.ok)
         assert.are.equal(0, #env.collect_delivered_frames())
+        -- Ready 前仅返回 LoginRes(sid=0)，demo_notice 的持久状态(inbox_count)已更新但 NoticePush 被丢弃、不占 sid
         local frames = env.decode_raw_frames(login_res.frames)
-        assert.are.equal(2, #frames)
+        assert.are.equal(1, #frames)
         assert.are.equal("LoginRes", frames[1].name)
         assert.are.equal(0, frames[1].frame.sid)
-        assert.are.equal("NoticePush", frames[2].name)
-        assert.are.equal(1, frames[2].frame.sid)
-        -- 触发的立即异步存盘 fork 执行后，op-login-1 立刻从 claimed 翻为 done
+        local p = assert(env.service.players["100070"])
+        assert.are.equal("authed", p.state)
+        assert.are.equal(1, p.modules.demo.inbox_count)
+        assert.are.equal(0, p.head_sid)
         assert.are.equal("claimed", env.get_pending_op("100070", "op-login-1").status)
         env.flush_forks()
         assert.are.equal("done", env.get_pending_op("100070", "op-login-1").status)
 
-        -- 2. Agent:reconnect 在 claim_batch 让出期间不踢旧会话、不发 ReconnectRes；若前置条件失效则拒绝
-        local p = env.service.players["100070"]
-        local tok = p.resume_token
-        env.clear_events()
-        pause_inbox = true
-        local co_rec_fail = coroutine.create(function()
-            return env.service:reconnect({}, {
-                player_id = "100070",
-                resume_token = tok,
-                last_sid = 1,
-                gate_node = "gate",
-                gate_service = "gate",
-                gate_boot = "boot-1",
-                budget_ticks = 1000,
-                session_id = 2,
-                seq = 2,
-            })
-        end)
-        local ok_rf1, tag_rf1 = coroutine.resume(co_rec_fail)
-        assert.is_true(ok_rf1)
-        assert.are.equal("paused_inbox_claim", tag_rf1)
-        env.flush_forks()
-        assert.are.equal(0, #env.gate_events)
-        assert.are.equal(1, p.session_id)
-
-        -- 让出期间模拟 resume_token 被置空（如并发致命踢人或状态变化）-> 恢复后复检失败返回 SESSION_EXPIRED
-        p.resume_token = nil
-        local ok_rf2, rec_fail_res = coroutine.resume(co_rec_fail)
-        assert.is_true(ok_rf2)
-        assert.is_false(rec_fail_res.ok)
-        assert.are.equal(game_error.SESSION_EXPIRED, rec_fail_res.code)
-        assert.are.equal(0, #env.gate_events)
-
-        -- 3. Agent:reconnect 在已认领到 op 后遇 self.closing=true -> 返回 SERVER_BUSY，但同步落盘翻 done 不留孤儿 claimed
-        p.resume_token = tok
-        env.pending_ops["100070"] = {
-            {
-                _id = "op-rec-abort",
-                player_id = "100070",
-                kind = "demo_grant",
-                payload = { count = 4 },
-                status = "pending",
-                created_at = 2,
-            },
+        -- 2. 等待 Ready 期间收到 wake_inbox：持久状态照常落盘翻 done，但业务通知不推送、不占 sid
+        env.pending_ops["100070"][#env.pending_ops["100070"] + 1] = {
+            _id = "op-while-authed",
+            player_id = "100070",
+            kind = "demo_grant",
+            payload = { count = 6 },
+            status = "pending",
+            created_at = 2,
         }
-        local co_rec_close = coroutine.create(function()
-            return env.service:reconnect({}, {
-                player_id = "100070",
-                resume_token = tok,
-                last_sid = 1,
-                gate_node = "gate",
-                gate_service = "gate",
-                gate_boot = "boot-1",
-                budget_ticks = 1000,
-                session_id = 3,
-                seq = 3,
-            })
-        end)
-        -- 利用 pause_inbox 触发暂停并验证认领到条目后关闭
-        pause_inbox = true
-        local ok_rc1, tag_rc1 = coroutine.resume(co_rec_close)
-        assert.is_true(ok_rc1)
-        assert.are.equal("paused_inbox_claim", tag_rc1)
-        env.service.closing = true
-        local ok_rc2, rec_close_res = coroutine.resume(co_rec_close)
-        assert.is_true(ok_rc2)
-        assert.is_false(rec_close_res.ok)
-        assert.are.equal(game_error.SERVER_BUSY, rec_close_res.code)
-        assert.are.equal(0, #env.gate_events)
-        assert.are.equal(4, env.db_players["100070"].modules.demo.echo_count)
-        assert.are.equal("done", env.get_pending_op("100070", "op-rec-abort").status)
-        env.service.closing = false
+        env.clear_events()
+        env.service:wake_inbox({}, "100070")
+        env.flush_forks()
+        assert.are.equal(6, p.modules.demo.echo_count)
+        assert.are.equal("done", env.get_pending_op("100070", "op-while-authed").status)
+        assert.are.equal(0, p.head_sid)
+        assert.are.equal(0, #env.collect_delivered_frames())
+
+        -- 3. ReadyReq 不重复认领收件箱，正常切 online
+        local claims_before_ready = claim_calls
+        env.send_ready("100070", 1, 2)
+        env.flush_forks()
+        assert.are.equal(claims_before_ready, claim_calls)
+        assert.are.equal("online", p.state)
 
         -- 4. Agent:login 在认领期间遇 self.closing=true -> 中止登录不登记玩家，但同步应用+落盘翻 done/failed 不留孤儿 claimed
         env.pending_ops["100079"] = {
@@ -1709,54 +1779,56 @@ describe("agent service", function()
         assert.are.equal("failed", env.get_pending_op("100079", "op-login-abort-bad").status)
         env.service.closing = false
 
-        -- 5. 正常重连：claim_batch 恢复后按序发 ReconnectRes(sid=0) -> 补帧 -> inbox NoticePush，并异步落盘翻 done
+        -- 5. G-02：宽限期由 wake_inbox 消费并写入回放环；已就绪重连零同步查收件箱，严格按序发 ReconnectRes(sid=0) -> 补帧
+        local tok = p.resume_token
         env.service:disconnect({}, "100070", "gate", "gate", "boot-1", 1)
         p:send_push("NoticePush", { from_player_id = "sys", message = "buffered-while-grace" })
-        env.pending_ops["100070"] = {
-            {
-                _id = "op-rec-1",
-                player_id = "100070",
-                kind = "demo_notice",
-                payload = { from = "gm", message = "inbox-on-reconnect" },
-                status = "pending",
-                created_at = 3,
-            },
+        env.pending_ops["100070"][#env.pending_ops["100070"] + 1] = {
+            _id = "op-grace-wake",
+            player_id = "100070",
+            kind = "demo_notice",
+            payload = { from = "gm", message = "wake-in-grace" },
+            status = "pending",
+            created_at = 3,
+        }
+        env.service:wake_inbox({}, "100070")
+        env.flush_forks()
+        assert.are.equal("done", env.get_pending_op("100070", "op-grace-wake").status)
+
+        -- 额外放一条未唤醒的 pending 条目，验证 reconnect 本身绝不再同步查收件箱
+        env.pending_ops["100070"][#env.pending_ops["100070"] + 1] = {
+            _id = "op-unwoken-during-rec",
+            player_id = "100070",
+            kind = "demo_grant",
+            payload = { count = 3 },
+            status = "pending",
+            created_at = 4,
         }
         env.clear_events()
-        pause_inbox = true
-        local co_rec_ok = coroutine.create(function()
-            return env.service:reconnect({}, {
-                player_id = "100070",
-                resume_token = tok,
-                last_sid = 1,
-                gate_node = "gate",
-                gate_service = "gate",
-                gate_boot = "boot-1",
-                budget_ticks = 1000,
-                session_id = 4,
-                seq = 4,
-            })
-        end)
-        local ok_ro1, tag_ro1 = coroutine.resume(co_rec_ok)
-        assert.is_true(ok_ro1)
-        assert.are.equal("paused_inbox_claim", tag_ro1)
-        env.flush_forks()
-        assert.are.equal(0, #env.gate_events)
-
-        local ok_ro2, rec_ok_res = coroutine.resume(co_rec_ok)
-        assert.is_true(ok_ro2)
+        local claims_before_rec = claim_calls
+        local rec_ok_res = env.service:reconnect({}, {
+            player_id = "100070",
+            resume_token = tok,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 4,
+            seq = 4,
+        })
         assert.is_true(rec_ok_res.ok)
+        assert.are.equal(claims_before_rec, claim_calls)
+        assert.are.equal("pending", env.get_pending_op("100070", "op-unwoken-during-rec").status)
         assert.are.equal(0, #env.collect_delivered_frames())
         local rec_frames = env.decode_raw_frames(rec_ok_res.frames)
         assert.are.equal(3, #rec_frames)
         assert.are.equal("ReconnectRes", rec_frames[1].name)
         assert.are.equal(0, rec_frames[1].frame.sid)
         assert.are.equal("NoticePush", rec_frames[2].name)
-        assert.are.equal(2, rec_frames[2].frame.sid)
+        assert.are.equal(1, rec_frames[2].frame.sid)
         assert.are.equal("NoticePush", rec_frames[3].name)
-        assert.are.equal(3, rec_frames[3].frame.sid)
-        env.flush_forks()
-        assert.are.equal("done", env.get_pending_op("100070", "op-rec-1").status)
+        assert.are.equal(2, rec_frames[3].frame.sid)
     end)
 
     it("Agent:login 在 Migrations.apply 失败时 fail-closed 不登记玩家且不发帧", function()
@@ -1932,7 +2004,7 @@ describe("agent service", function()
             env.scope:restore()
         end)
 
-        -- 1. 创角登录触发 on_create，不运行旧档迁移
+        -- 1. 创角登录并 Ready 触发 on_create，不运行旧档迁移
         assert.is_true(env.service:login({}, {
             player_id = "100080",
             account = "g1",
@@ -1943,6 +2015,7 @@ describe("agent service", function()
             session_id = 1,
             seq = 1,
         }).ok)
+        env.send_ready("100080", 1, 2)
         assert.are.equal("100080", guard_observed.on_create)
         assert.is_true(self_call_blocked.on_create)
         assert.is_nil(guard_observed.migration)
@@ -2062,9 +2135,12 @@ describe("agent service", function()
             session_id = 1,
             seq = 1,
         }).ok)
+        env.send_ready("100090", 1, 2)
+        env.flush_forks()
         local p = env.service.players["100090"]
         assert.are.equal(3, p.modules.demo.echo_count)
         assert.are.equal(0, p.head_sid)
+        assert.are.equal("done", env.get_pending_op("100090", "op-race-1").status)
 
         -- 1. 响应编码失败回退 send_error，应拿到连续 sid = 1（无 sid 断层）
         env.clear_events()
@@ -2080,7 +2156,6 @@ describe("agent service", function()
             protocol.encode_payload("NoticeReq", { target_player_id = "100091", message = "hi" })
         )
         env.flush_forks()
-        assert.are.equal("done", env.get_pending_op("100090", "op-race-1").status)
         local err_frames = env.collect_delivered_frames()
         assert.are.equal(1, #err_frames)
         assert.are.equal(game_error.INTERNAL_ERROR, err_frames[1].frame.code)
@@ -2258,9 +2333,11 @@ describe("agent service", function()
         assert.are.equal("logging_in", env.service.busy["100120"])
         assert.is_nil(env.service.players["100120"])
 
-        -- 登录完成后正常在线并投递 LoginRes
+        -- 登录完成后处于 authed 态，Ready 后进入 online
         assert.is_true(coroutine.resume(login_co))
         local p = assert(env.service.players["100120"])
+        assert.are.equal("authed", p.state)
+        env.send_ready("100120", 11, 2)
         assert.are.equal("online", p.state)
 
         -- 2. 客户端 GmReq 拒绝 JSON 数组 args_json
@@ -2303,7 +2380,7 @@ describe("agent service", function()
         assert.is_true(recover_res.ok)
     end)
 
-    it("排队中被取消的玩家定时器入队复查丢弃、登出立即清理定时器并维护 Redis 在线路由缓存", function()
+    it("排队中被取消的玩家定时器入队复查丢弃、登出立即清理定时器且 G-05 零 online:player: Redis 写入", function()
         local fired = 0
         local env = setup_agent({
             session_timeout_sec = 10,
@@ -2313,6 +2390,12 @@ describe("agent service", function()
             env.service:close()
             env.scope:restore()
         end)
+
+        local function assert_no_redis_route_ops()
+            for _, ev in ipairs(env.gate_events) do
+                assert.is_not_true(ev.target == ".redis", "不应产生 online:player: Redis 路由操作")
+            end
+        end
 
         assert.is_true(env.service:login({}, {
             player_id = "100201",
@@ -2324,16 +2407,8 @@ describe("agent service", function()
             session_id = 1,
             seq = 1,
         }).ok)
-
-        -- 登录写 Redis 在线路由缓存
-        local found_setex = false
-        for _, ev in ipairs(env.gate_events) do
-            if ev.target == ".redis" and ev.cmd == "setex" and ev.args[1] == "online:player:100201" then
-                found_setex = true
-                assert.are.equal("game:agent_1", ev.args[3])
-            end
-        end
-        assert.is_true(found_setex)
+        env.send_ready("100201", 1, 2)
+        assert_no_redis_route_ops()
 
         -- 1. 模拟定时器在进入 keyed_queue 前已被 cancel_timer 取消，入队复查 timer_handles 后直接丢弃
         local p = assert(env.service.players["100201"])
@@ -2345,19 +2420,12 @@ describe("agent service", function()
         env.service:_on_player_timer("100201", p, false, { id = tid }, "demo", "queued_cb", table.pack())
         assert.are.equal(0, fired)
 
-        -- 2. 巡检按周期批量 msetex 刷新在线路由 TTL
+        -- 2. 巡检期间不执行 Redis 在线路由 msetex 续期
         env.clear_events()
         env.service.timer:advance(1)
-        local found_msetex = false
-        for _, ev in ipairs(env.gate_events) do
-            if ev.target == ".redis" and ev.cmd == "msetex" then
-                found_msetex = true
-                assert.are.equal("game:agent_1", ev.args[1]["online:player:100201"])
-            end
-        end
-        assert.is_true(found_msetex)
+        assert_no_redis_route_ops()
 
-        -- 3. 租约到期即使 flush_save 失败，logged_out=true 时立刻清理业务定时器并删除 Redis 在线路由缓存
+        -- 3. 租约到期即使 flush_save 失败，logged_out=true 时立刻清理业务定时器且不执行 Redis del
         p:timer_every(1, "demo", "queued_cb")
         assert.is_not_nil(next(p.timer_handles))
         p.modules.demo:mark_dirty()
@@ -2366,13 +2434,7 @@ describe("agent service", function()
         env.service.timer:advance(10)
         assert.is_true(p.logged_out)
         assert.is_nil(next(p.timer_handles))
-        local found_del = false
-        for _, ev in ipairs(env.gate_events) do
-            if ev.target == ".redis" and ev.cmd == "del" and ev.args[1] == "online:player:100201" then
-                found_del = true
-            end
-        end
-        assert.is_true(found_del)
+        assert_no_redis_route_ops()
         env.fail_save_pids["100201"] = nil
     end)
 
@@ -2571,14 +2633,14 @@ describe("agent service", function()
         assert.are.equal("HeroAlice", env.db_players["100301"].name)
     end)
 
-    it("在线 PingRes 携带 head_sid、登录/重连预算耗尽不产生副作用、RPC 返回帧超限按 FIFO 溢流 deliver", function()
+    it("在线 PingRes 携带 head_sid、登录预算耗尽不产生副作用、重连补帧超限按 FIFO 溢流 deliver", function()
         local BulkPushMod = setmetatable(class(), { __index = PlayerModule })
         BulkPushMod.name = "bulk_push"
         function BulkPushMod:ctor(player, name)
             PlayerModule.ctor(self, player, name)
         end
 
-        function BulkPushMod:on_login()
+        function BulkPushMod:on_ready()
             for i = 1, 3 do
                 self:send("NoticePush", { from_player_id = "sys", message = "msg-" .. i .. "-" .. string.rep("x", 60) })
             end
@@ -2600,9 +2662,8 @@ describe("agent service", function()
             env.scope:restore()
         end)
 
-        -- 1. RPC 帧字节上限溢流：控制帧与预算内首帧随 RPC 返回，后续帧严格按 FIFO 溢流至 deliver
-        env.service.max_auth_rpc_frames_bytes = 220
-        local r_ov = env.service:login({}, {
+        -- 1. 登录仅返 LoginRes(sid=0)，Ready 产生 3 条全量同步帧(sid=1..3)；随后断线重连触发 RPC 帧字节上限按 FIFO 溢流至 deliver
+        local r_login = env.service:login({}, {
             player_id = "100901",
             account = "ov",
             gate_node = "gate",
@@ -2612,10 +2673,30 @@ describe("agent service", function()
             seq = 1,
             budget_ticks = 500,
         })
+        assert.is_true(r_login.ok)
+        assert.are.equal(1, #r_login.frames)
+        env.send_ready("100901", 1, 2)
+        local p = assert(env.service.players["100901"])
+        assert.are.equal(3, p.head_sid)
+
+        env.service:disconnect({}, "100901", "gate", "gate", "boot-1", 1)
+        env.clear_events()
+        env.service.max_auth_rpc_frames_bytes = 220
+        local r_ov = env.service:reconnect({}, {
+            player_id = "100901",
+            resume_token = p.resume_token,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            session_id = 10,
+            seq = 3,
+            budget_ticks = 500,
+        })
         assert.is_true(r_ov.ok)
         local rpc_frames = env.decode_raw_frames(r_ov.frames)
         local delivered_frames = env.collect_delivered_frames()
-        assert.are.equal("LoginRes", rpc_frames[1].name)
+        assert.are.equal("ReconnectRes", rpc_frames[1].name)
         assert.is_true(#rpc_frames >= 2)
         assert.is_true(#delivered_frames >= 1)
         assert.are.equal(4, #rpc_frames + #delivered_frames)
@@ -2637,9 +2718,9 @@ describe("agent service", function()
             "gate",
             "gate",
             "boot-1",
-            1,
+            10,
             protocol.id_of("PingReq"),
-            2,
+            4,
             protocol.encode_payload("PingReq", { client_time = 999 })
         )
         local ping_frames = env.collect_delivered_frames()
@@ -2648,7 +2729,6 @@ describe("agent service", function()
         assert.are.equal(3, ping_body.head_sid)
 
         -- 3. 登录在 claim_inbox 后剩余预算耗尽 -> 提前中止，绝不踢掉已有会话或轮换 resume_token
-        local p = assert(env.service.players["100901"])
         local orig_tok = p.resume_token
         env.clear_events()
         env.set_mono_sec(1000)
@@ -2660,44 +2740,23 @@ describe("agent service", function()
             gate_service = "gate",
             gate_boot = "boot-1",
             session_id = 2,
-            seq = 3,
+            seq = 5,
             budget_ticks = 100,
         })
         advance_on_inbox = false
         assert.is_false(r_exp.ok)
         assert.are.equal(game_error.SERVER_BUSY, r_exp.code)
-        assert.are.equal(1, p.session_id)
+        assert.are.equal(10, p.session_id)
         assert.are.equal(orig_tok, p.resume_token)
         assert.are.equal(0, #env.gate_events)
     end)
 
-    it("单个慢存盘绝不阻塞租约扫描与其他玩家卸载；过期会话在巡检前或认领收件箱跨期均返回 SESSION_EXPIRED", function()
+    it("单个慢存盘绝不阻塞租约扫描与其他玩家卸载；巡检前过期会话重连直接返回 SESSION_EXPIRED", function()
         local worker_cos = {}
-        local pause_inbox_expire = false
-        local env
-        env = setup_agent({
+        local env = setup_agent({
             session_timeout_sec = 300,
             redis = { host = "127.0.0.1", port = 6379 },
             defer_fork = true,
-            pending_ops = {
-                ["200004"] = {
-                    {
-                        _id = "op-rec-exp-1",
-                        player_id = "200004",
-                        kind = "demo_grant",
-                        payload = { count = 6 },
-                        status = "pending",
-                        created_at = 1,
-                    },
-                },
-            },
-            inbox_claim_hook = function(pid)
-                if pid == "200004" and pause_inbox_expire then
-                    pause_inbox_expire = false
-                    -- 模拟认领收件箱让出期间跨过租约到期线
-                    env.set_mono_sec(1305)
-                end
-            end,
         })
         finally(function()
             env.service:close()
@@ -2717,6 +2776,8 @@ describe("agent service", function()
                 seq = 1,
             })
             assert.is_true(r.ok)
+            env.send_ready(pid, sid, 2)
+            env.flush_forks()
             return assert(env.service.players[pid])
         end
 
@@ -2773,18 +2834,14 @@ describe("agent service", function()
         assert.is_true(env.service.unload_pending["200001"])
         assert.are.equal(1, env.service.unload_active)
 
-        -- 玩家 1 挂起期间再次扫描：依然零让出完成，且能正常刷新存活玩家 p_alive 的 Redis 路由
+        -- 玩家 1 挂起期间再次扫描：依然零让出完成、不重复派发 p1 且零 Redis msetex 路由续期
         env.clear_events()
         env.set_mono_sec(1070)
         p_alive.last_active_at = 1070
         env.service:_on_lease_scan()
-        local refreshed_redis = false
         for _, ev in ipairs(env.gate_events) do
-            if ev.target == ".redis" and ev.cmd == "msetex" and ev.args[1]["online:player:200005"] then
-                refreshed_redis = true
-            end
+            assert.is_not_true(ev.target == ".redis")
         end
-        assert.is_true(refreshed_redis)
         assert.are.equal(2, #pending_fns) -- 未对挂起中的 p1 重复派发
 
         -- 恢复玩家 1 慢存盘协程后完成卸载并清零全部状态
@@ -2816,41 +2873,6 @@ describe("agent service", function()
         })
         assert.is_false(rec_exp1.ok)
         assert.are.equal(game_error.SESSION_EXPIRED, rec_exp1.code)
-
-        -- 3. 重连认领收件箱前未过期，但 DB 让出期间跨过到期时间 -> 返回 410 且兜底落盘翻 done，不留孤儿 claimed
-        env.set_mono_sec(1000)
-        local p4 = login_player("200004", 4)
-        -- 首次登录已消费 pending_ops，重新塞一条待认领条目供重连测试
-        env.flush_forks()
-        env.service:disconnect({}, "200004", "gate", "gate", "boot-1", 4)
-        env.pending_ops["200004"] = {
-            {
-                _id = "op-rec-cross-exp",
-                player_id = "200004",
-                kind = "demo_grant",
-                payload = { count = 7 },
-                status = "pending",
-                created_at = 2,
-            },
-        }
-        p4.last_active_at = 1000
-        env.set_mono_sec(1299)    -- 认领前距上次活动 299s < 300s
-        pause_inbox_expire = true -- 认领回调内把时钟拨到 1305s >= 1300s
-        local rec_exp2 = env.service:reconnect({}, {
-            player_id = "200004",
-            resume_token = p4.resume_token,
-            last_sid = p4.head_sid,
-            gate_node = "gate",
-            gate_service = "gate",
-            gate_boot = "boot-1",
-            budget_ticks = 1000,
-            session_id = 40,
-            seq = 3,
-        })
-        assert.is_false(rec_exp2.ok)
-        assert.are.equal(game_error.SESSION_EXPIRED, rec_exp2.code)
-        assert.are.equal("done", env.get_pending_op("200004", "op-rec-cross-exp").status)
-        assert.are.equal(13, env.db_players["200004"].modules.demo.echo_count) -- 6 + 7 均安全落盘
     end)
 
     it("Agent 复用 server_meta 节点级 game_boot 并拦截跨节点 topology_hash 不匹配的登录与重连", function()
@@ -2901,7 +2923,7 @@ describe("agent service", function()
         assert.are.equal(game_error.SERVER_BUSY, bad_login.code)
         assert.is_nil(env.service.players["300001"])
 
-        -- 2. 正确 topology_hash 登录成功并回传节点级 game_boot
+        -- 2. 正确 topology_hash 登录并 Ready 成功并回传节点级 game_boot
         local ok_login = env.service:login({}, {
             player_id = "300001",
             account = "topo_user",
@@ -2915,6 +2937,7 @@ describe("agent service", function()
         })
         assert.is_true(ok_login.ok)
         assert.are.equal("agent-shared-boot-xyz", ok_login.game_boot)
+        env.send_ready("300001", 1, 2)
 
         -- 3. 错误 topology_hash 重连直接被拒，正确 topology_hash 重连返回 game_boot
         local p = assert(env.service.players["300001"])
@@ -2979,5 +3002,195 @@ describe("agent service", function()
         assert.error_matches(function()
             setup_agent({ skip_boot_id = true })
         end, "server_meta")
+    end)
+
+    it("Ready 边界：未就绪断线退回完整登录、未就绪踢人可用、on_login 在 authed 态隔离增量推送、重复 Ready 不重复建定时器且全量先于并发增量", function()
+        local disconnect_calls = 0
+        local timer_created = 0
+        local timer_fired = 0
+        local state_during_on_login = nil
+        local state_during_on_ready = nil
+        local SyncMod = setmetatable(class(), { __index = PlayerModule })
+        SyncMod.name = "sync_mod"
+        function SyncMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.tick_handle = nil
+            self.init_tag = ""
+            self.event_handle = nil
+        end
+
+        function SyncMod:on_login_indirect()
+            -- 间接经事件触发的增量推送：on_login 尚在 authed 态，必须被丢弃，不能抢在 on_ready 全量之前
+            self:send("NoticePush", { from_player_id = "indirect", message = "inc-from-event-in-on-login" })
+        end
+
+        function SyncMod:on_login()
+            state_during_on_login = self.player.state
+            timer_created = timer_created + 1
+            self.init_tag = "inited"
+            self.tick_handle = self:timer_every(5, "on_tick")
+            if self.event_handle == nil then
+                self.event_handle = self:on_event("sync_login_inc", "on_login_indirect")
+            end
+            -- on_login 中直接或间接发出的增量推送均不得抢在 on_ready 全量同步之前发出
+            self:send("NoticePush", { from_player_id = "direct", message = "inc-direct-in-on-login" })
+            self:emit("sync_login_inc")
+        end
+
+        function SyncMod:on_tick()
+            timer_fired = timer_fired + 1
+        end
+
+        function SyncMod:on_ready()
+            state_during_on_ready = self.player.state
+            self:send("NoticePush", {
+                from_player_id = "full_sync",
+                message = "echo=" .. self.player.modules.demo.echo_count .. ";tag=" .. self.init_tag,
+            })
+        end
+
+        function SyncMod:on_disconnect()
+            disconnect_calls = disconnect_calls + 1
+            if self.tick_handle ~= nil then
+                self:cancel_timer(self.tick_handle)
+                self.tick_handle = nil
+            end
+        end
+
+        local demo_mod = require("player.modules.demo")
+        local env = setup_agent({
+            modules = { demo_mod, SyncMod },
+            session_timeout_sec = 60,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. 登录后未发 Ready 即断线：不触发 on_disconnect、不进 grace、ReconnectReq 返回 SESSION_EXPIRED
+        local r1 = env.service:login({}, {
+            player_id = "400001",
+            account = "ready_edge",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 1,
+            seq = 1,
+        })
+        assert.is_true(r1.ok)
+        local p = assert(env.service.players["400001"])
+        local tok_unready = p.resume_token
+        assert.are.equal("authed", p.state)
+
+        -- 即使不断线，authed 态发起 ReconnectReq 同样返回 SESSION_EXPIRED
+        local rec_while_authed = env.service:reconnect({}, {
+            player_id = "400001",
+            resume_token = tok_unready,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 2,
+            seq = 2,
+        })
+        assert.is_false(rec_while_authed.ok)
+        assert.are.equal(game_error.SESSION_EXPIRED, rec_while_authed.code)
+
+        env.service:disconnect({}, "400001", "gate", "gate", "boot-1", 1)
+        assert.are.equal("authed", p.state)
+        assert.is_false(p:has_session())
+        assert.are.equal(0, disconnect_calls)
+        local rec_after_unready_disc = env.service:reconnect({}, {
+            player_id = "400001",
+            resume_token = tok_unready,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 2,
+            seq = 3,
+        })
+        assert.is_false(rec_after_unready_disc.ok)
+        assert.are.equal(game_error.SESSION_EXPIRED, rec_after_unready_disc.code)
+
+        -- 2. 未就绪态同样支持 kick / kick_all 下发 KickPush(sid=0)
+        assert.is_true(env.service:login({}, {
+            player_id = "400001",
+            account = "ready_edge",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 3,
+            seq = 1,
+        }).ok)
+        env.clear_events()
+        local ka = env.service:kick_all({}, game_error.KICK_ADMIN, true, "maint while authed")
+        assert.are.same({ kicked = 1 }, ka)
+        assert.are.equal("authed", p.state)
+        assert.are.equal(0, disconnect_calls)
+        local saw_kick = false
+        for _, ev in ipairs(env.gate_events) do
+            if ev.cmd == "kick" and ev.args[2] == 3 and ev.args[4] == "KICK_ADMIN" then
+                saw_kick = true
+            end
+        end
+        assert.is_true(saw_kick)
+
+        -- 3. 重新完整登录 -> 初始化期收到广播/收件箱 -> 首次 Ready 仅建 1 个定时器，全量先于随后增量；重复 Ready 不重复建定时器
+        assert.is_true(env.service:login({}, {
+            player_id = "400001",
+            account = "ready_edge",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 4,
+            seq = 1,
+        }).ok)
+        env.pending_ops["400001"] = {
+            { _id = "op-before-ready", player_id = "400001", kind = "demo_grant", payload = { count = 5 }, status = "pending", created_at = 1 },
+        }
+        env.clear_events()
+        env.service:broadcast(
+            {},
+            protocol.id_of("SystemNoticePush"),
+            protocol.encode_payload("SystemNoticePush", { title = "pre", content = "drop-me" })
+        )
+        env.service:wake_inbox({}, "400001")
+        assert.are.equal(0, #env.collect_delivered_frames())
+        assert.are.equal(0, p.head_sid)
+
+        env.send_ready("400001", 4, 2)
+        -- 紧跟 Ready 之后的增量广播排在全量同步与 ReadyRes 之后
+        env.service:broadcast(
+            {},
+            protocol.id_of("SystemNoticePush"),
+            protocol.encode_payload("SystemNoticePush", { title = "post", content = "delta-after-ready" })
+        )
+        local seq_frames = env.collect_delivered_frames()
+        assert.are.equal("authed", state_during_on_login)
+        assert.are.equal("online", state_during_on_ready)
+        assert.are.equal(3, #seq_frames)
+        assert.are.equal("NoticePush", seq_frames[1].name)
+        assert.are.equal(1, seq_frames[1].frame.sid)
+        assert.are.equal("echo=5;tag=inited", protocol.decode_payload("NoticePush", seq_frames[1].frame.payload).message)
+        assert.are.equal("ReadyRes", seq_frames[2].name)
+        assert.are.equal(0, seq_frames[2].frame.sid)
+        assert.are.equal(1, protocol.decode_payload("ReadyRes", seq_frames[2].frame.payload).head_sid)
+        assert.are.equal("SystemNoticePush", seq_frames[3].name)
+        assert.are.equal(2, seq_frames[3].frame.sid)
+
+        -- 重复 Ready：不重复建定时器、不双计在线、head_sid 连续递增至 3
+        env.clear_events()
+        env.send_ready("400001", 4, 3)
+        assert.are.equal(1, timer_created)
+        assert.are.equal(1, env.service:online({}).online)
+        assert.are.equal(3, p.head_sid)
+        env.service.timer:advance(5)
+        assert.are.equal(1, timer_fired)
     end)
 end)

@@ -225,6 +225,8 @@ local function run_crash_drills(ws_url, auth_secret, admin_secret, game_admin_ho
             client_info = { platform = "test", device_id = "s1-a", channel = "fault" },
         }))
         support.equal(login_a_frame.code, game_error.OK, "S1 Client A 登录应成功")
+        local ready_a_f = assert(client_a:ready())
+        support.equal(ready_a_f.code, game_error.OK, "S1 Client A Ready 应成功")
         local pid_a = assert(login_a and login_a.player_id, "S1 Client A 应返回 player_id")
 
         local echo_a1_frame, echo_a1 = assert(client_a:request("EchoReq", { message = "s1-before-gate-kill" }))
@@ -252,6 +254,8 @@ local function run_crash_drills(ws_url, auth_secret, admin_secret, game_admin_ho
             client_info = { platform = "test", device_id = "s1-b", channel = "fault" },
         }))
         support.equal(login_b_frame.code, game_error.OK, "S1 新 gate 重连后 Client B 登录应成功")
+        local ready_b_f = assert(client_b:ready())
+        support.equal(ready_b_f.code, game_error.OK, "S1 Client B Ready 应成功")
         local pid_b = assert(login_b and login_b.player_id, "S1 Client B 应返回 player_id")
         assert(pid_b ~= pid_a, "S1 Client B 与 Client A player_id 应不同")
 
@@ -312,6 +316,8 @@ local function run_crash_drills(ws_url, auth_secret, admin_secret, game_admin_ho
             client_info = { platform = "test", device_id = "s2-c", channel = "fault" },
         }))
         support.equal(login_c_frame.code, game_error.OK, "S2 Client C 登录应成功")
+        local ready_c_f = assert(client_c:ready())
+        support.equal(ready_c_f.code, game_error.OK, "S2 Client C Ready 应成功")
         local pid_c = assert(login_c and login_c.player_id, "S2 Client C 应返回 player_id")
 
         local echo_c1_frame, echo_c1 = assert(client_c:request("EchoReq", { message = "s2-before-game-kill" }))
@@ -339,6 +345,8 @@ local function run_crash_drills(ws_url, auth_secret, admin_secret, game_admin_ho
         }, 800)
         support.equal(relogin_frame.code, game_error.OK, "S2 game 重启恢复后重新登录应成功")
         support.equal(relogin_res.player_id, pid_c, "S2 重启后应保持同一 MongoDB player_id")
+        local relogin_ready_c = assert(client_c:ready())
+        support.equal(relogin_ready_c.code, game_error.OK, "S2 Client C 重登 Ready 应成功")
 
         local echo_c2_frame, echo_c2 = assert(client_c:request("EchoReq", { message = "s2-after-game-restart" }))
         support.equal(echo_c2_frame.code, game_error.OK)
@@ -376,6 +384,8 @@ local function run_grace_and_race(ws_url, auth_secret, admin_secret, game_admin_
             client_info = { platform = "test", device_id = "s3-grace", channel = "fault" },
         }))
         support.equal(login_frame.code, game_error.OK, "S3 登录应成功")
+        local ready_s3 = assert(client:ready())
+        support.equal(ready_s3.code, game_error.OK, "S3 Ready 应成功")
         local pid_s3 = assert(login_res and login_res.player_id)
         local tok_s3 = assert(client.resume_token)
 
@@ -408,6 +418,8 @@ local function run_grace_and_race(ws_url, auth_secret, admin_secret, game_admin_
         }))
         support.equal(relogin_frame.code, game_error.OK, "S3 过期后重新登录应成功")
         support.equal(relogin_res.player_id, pid_s3)
+        local relogin_ready_s3 = assert(client:ready())
+        support.equal(relogin_ready_s3.code, game_error.OK, "S3 重登 Ready 应成功")
 
         local echo2_frame, echo2 = assert(client:request("EchoReq", { message = "s3-after-grace-expire" }))
         support.equal(echo2_frame.code, game_error.OK)
@@ -497,6 +509,8 @@ local function run_grace_and_race(ws_url, auth_secret, admin_secret, game_admin_
         }))
         support.equal(follow_frame.code, game_error.OK, "S6 并发竞态后重试登录应干净成功")
         support.equal(follow_res.player_id, race_pid, "S6 后续登录必须复用唯一 MongoDB accounts 映射")
+        local follow_ready = assert(c_follow:ready())
+        support.equal(follow_ready.code, game_error.OK, "S6 后续登录 Ready 应成功")
 
         local echo_s6_frame, echo_s6 = assert(c_follow:request("EchoReq", { message = "s6-after-race" }))
         support.equal(echo_s6_frame.code, game_error.OK)
@@ -535,6 +549,8 @@ local function run_replay_ring(ws_url, auth_secret, admin_secret, game_admin_hos
             client_info = { platform = "test", device_id = "s4-a", channel = "fault" },
         }))
         support.equal(login_a_frame.code, game_error.OK, "S4 Client A 登录应成功")
+        local ready_a_s4 = assert(client_a:ready())
+        support.equal(ready_a_s4.code, game_error.OK, "S4 Client A Ready 应成功")
         local pid_a = assert(login_a and login_a.player_id)
         local tok_1 = assert(client_a.resume_token)
 
@@ -544,6 +560,8 @@ local function run_replay_ring(ws_url, auth_secret, admin_secret, game_admin_hos
             client_info = { platform = "test", device_id = "s4-b", channel = "fault" },
         }))
         support.equal(login_b_frame.code, game_error.OK, "S4 Client B 登录应成功")
+        local ready_b_s4 = assert(client_b:ready())
+        support.equal(ready_b_s4.code, game_error.OK, "S4 Client B Ready 应成功")
         assert(login_b and login_b.player_id ~= pid_a)
 
         -- 先执行一次合法重连以轮换 resume_token（tok_1 -> tok_2），便于后续验证旧轮换令牌被拒绝
@@ -624,6 +642,8 @@ local function run_replay_ring(ws_url, auth_secret, admin_secret, game_admin_hos
         }))
         support.equal(fresh_frame.code, game_error.OK, "S4 全新 LoginReq 应干净恢复")
         support.equal(fresh_res.player_id, pid_a)
+        local fresh_ready = assert(client_a:ready())
+        support.equal(fresh_ready.code, game_error.OK, "S4 全新登录 Ready 应成功")
 
         local echo_frame, echo_res = assert(client_a:request("EchoReq", { message = "s4-recovered" }))
         support.equal(echo_frame.code, game_error.OK)

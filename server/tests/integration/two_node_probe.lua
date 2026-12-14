@@ -240,6 +240,87 @@ local function run_phase1(
         )
         assert(type(login_a.server_time) == "number" and login_a.server_time > 0, "Client A server_time 应大于 0")
 
+        -- 2.1 Ready 流程校验：Ready 前不计在线、拒业务请求、不收广播、不占 sid，保留心跳与收件箱持久状态
+        local pre_online_status, pre_online_body = post_gm(game_admin_host, admin_secret, "online", {})
+        support.equal(pre_online_status, 200, "Ready 前 POST /gm/online 应返回 200")
+        support.equal(pre_online_body.result.online, 0, "Ready 前不应计入在线人数")
+        support.equal(pre_online_body.result.loaded, 1, "Ready 前玩家已加载")
+
+        local pre_echo_f, pre_echo_b = assert(client_a:request("EchoReq", { message = "before-ready" }))
+        support.equal(pre_echo_f.code, game_error.BAD_REQUEST, "Ready 前业务请求应被拒绝")
+        support.equal(pre_echo_f.sid, 0, "Ready 前拒绝帧不得消耗 sid")
+        support.equal(pre_echo_b, nil)
+        support.equal(client_a.last_sid, 0, "Ready 前 last_sid 应保持为 0")
+
+        local pre_ping_f, pre_ping_res = assert(client_a:request("PingReq", { client_time = 98765 }))
+        support.equal(pre_ping_f.code, game_error.OK, "Ready 前 PingReq 应正常回复")
+        support.equal(pre_ping_f.sid, 0)
+        support.equal(pre_ping_res.head_sid, 0)
+
+        local pre_bc_status = post_gm(game_admin_host, admin_secret, "broadcast", {
+            title = "PreReady",
+            content = "must-not-deliver-before-ready",
+        })
+        support.equal(pre_bc_status, 200)
+        local dropped_bc, dropped_err = client_a:wait_push("SystemNoticePush", 30)
+        support.equal(dropped_bc, nil, "Ready 前广播通知应被丢弃")
+        support.equal(dropped_err, "timeout")
+        support.equal(client_a.last_sid, 0)
+
+        -- Ready 前收到收件箱持久状态变更（demo_grant +2）：应正常生效，并在 Ready 后可见
+        local pre_inbox_st, pre_inbox_body = post_gm(game_admin_host, admin_secret, "inbox_enqueue", {
+            player_id = login_a.player_id,
+            id = "smoke-inbox-while-authed",
+            kind = "demo_grant",
+            payload = { count = 2 },
+        })
+        support.equal(pre_inbox_st, 200)
+        support.equal(pre_inbox_body and pre_inbox_body.ok, true)
+        wait_inbox_dedup_status(
+            game_admin_host,
+            admin_secret,
+            login_a.player_id,
+            "smoke-inbox-while-authed",
+            "demo_grant",
+            { count = 2 },
+            "done",
+            300
+        )
+
+        -- 未就绪即断线 -> ReconnectReq 必须返回 SESSION_EXPIRED，退回完整登录 + Ready
+        local unready_token = client_a.resume_token
+        client_a:close()
+        skynet.sleep(15)
+        client_a:connect()
+        local unready_rec_f, unready_rec_b = assert(client_a:reconnect({
+            player_id = login_a.player_id,
+            resume_token = unready_token,
+            last_sid = 0,
+        }))
+        support.equal(unready_rec_f.code, game_error.SESSION_EXPIRED, "未就绪断线后 ReconnectReq 应返回 SESSION_EXPIRED")
+        support.equal(unready_rec_b, nil)
+
+        local relogin_a_frame, relogin_a = assert(client_a:login(token_a, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "dev-a-relogin", channel = "smoke" },
+        }))
+        support.equal(relogin_a_frame.code, game_error.OK, "未就绪断线退回完整登录应成功")
+        support.equal(relogin_a.player_id, login_a.player_id)
+
+        local ready_a_frame, ready_a = assert(client_a:ready())
+        support.equal(ready_a_frame.code, game_error.OK, "Client A ReadyRes code 应为 OK")
+        support.equal(ready_a_frame.sid, 0, "ReadyRes sid 应为 0")
+        assert(type(ready_a) == "table" and ready_a.server_time > 0, "ReadyRes 应包含有效 server_time")
+        support.equal(ready_a.head_sid, 0)
+
+        -- 重复 Ready 可重入：不双计在线人数
+        local ready_a2_frame, ready_a2 = assert(client_a:ready())
+        support.equal(ready_a2_frame.code, game_error.OK, "重复 ReadyReq 应可重入成功")
+        support.equal(ready_a2.head_sid, 0)
+        local after_ready_st, after_ready_body = post_gm(game_admin_host, admin_secret, "online", {})
+        support.equal(after_ready_st, 200)
+        support.equal(after_ready_body.result.online, 1, "重复 Ready 后在线人数仍应精确为 1")
+
         client_b:connect()
         local login_b_frame, login_b = assert(client_b:login(token_b, {
             client_version = "1.0.0",
@@ -251,6 +332,8 @@ local function run_phase1(
         assert(type(login_b.player_id) == "string" and login_b.player_id ~= "", "Client B player_id 应非空")
         assert(type(login_b.resume_token) == "string" and login_b.resume_token ~= "", "Client B resume_token 应非空")
         assert(login_b.player_id ~= login_a.player_id, "不同账号分配的 player_id 应不同")
+        local ready_b_frame = assert(client_b:ready())
+        support.equal(ready_b_frame.code, game_error.OK, "Client B ReadyRes code 应为 OK")
 
         -- 3. PingReq -> PingRes
         local ping_frame, ping_res = assert(client_a:request("PingReq", { client_time = 123456789 }))
@@ -259,12 +342,12 @@ local function run_phase1(
         support.equal(ping_res.client_time, 123456789, "PingRes client_time 应原样回传")
         assert(type(ping_res.server_time) == "number" and ping_res.server_time > 0, "PingRes server_time 应大于 0")
 
-        -- 4. 连续两次 EchoReq -> count 递增 1 -> 2 且返回真实 sharetable 配表名称
+        -- 4. 连续两次 EchoReq -> count 递增 3 -> 4（含 Ready 前收件箱 demo_grant +2）且返回真实 sharetable 配表名称
         local echo1_frame, echo1 = assert(client_a:request("EchoReq", { message = "hello-1" }))
         support.equal(echo1_frame.code, game_error.OK, "首次 EchoRes code 应为 OK")
         assert(echo1_frame.sid > 0, "EchoRes 应分配正整数 sid")
         support.equal(echo1.message, "hello-1")
-        support.equal(echo1.count, 1, "首次 Echo 计数应为 1")
+        support.equal(echo1.count, 3, "Ready 前收件箱 +2 后首次 Echo 计数应为 3")
         support.equal(echo1.player_id, login_a.player_id)
         support.equal(echo1.demo_item_name, expected_demo_name, "demo_item_name 应与 data/demo.lua[1001].name 一致")
 
@@ -272,7 +355,7 @@ local function run_phase1(
         support.equal(echo2_frame.code, game_error.OK, "二次 EchoRes code 应为 OK")
         assert(echo2_frame.sid > echo1_frame.sid, "二次 EchoRes sid 应递增")
         support.equal(echo2.message, "hello-2")
-        support.equal(echo2.count, 2, "二次 Echo 计数应递增至 2")
+        support.equal(echo2.count, 4, "二次 Echo 计数应递增至 4")
         support.equal(echo2.player_id, login_a.player_id)
         support.equal(echo2.demo_item_name, expected_demo_name)
 
@@ -337,6 +420,8 @@ local function run_phase1(
         }))
         support.equal(login_a2_frame.code, game_error.OK, "A2 顶号登录应成功")
         support.equal(login_a2.player_id, login_a.player_id, "A2 应绑定同一 player_id")
+        local ready_a2_dup = assert(client_a2:ready())
+        support.equal(ready_a2_dup.code, game_error.OK, "A2 Ready 应成功")
 
         local kick_push = assert(client_a:wait_push("KickPush", 500), "旧连接 A 应收到 KickPush")
         support.equal(kick_push.body.reason, game_error.KICK_DUPLICATE_LOGIN, "顶号踢出原因应为 KICK_DUPLICATE_LOGIN")
@@ -429,6 +514,8 @@ local function run_phase1(
         }))
         support.equal(unban_login_frame.code, game_error.OK, "解封后 B 登录应成功")
         support.equal(unban_login_res.player_id, login_b.player_id)
+        local unban_ready_b = assert(client_b:ready())
+        support.equal(unban_ready_b.code, game_error.OK, "解封后 B Ready 应成功")
 
         -- 11. 签名 POST /gm/maintenance（启用 + 白名单 A）：B 登录被拒(MAINTENANCE)，A 白名单放行 -> 关闭维护
         client_b:close()
@@ -460,6 +547,8 @@ local function run_phase1(
         }))
         support.equal(maint_a_frame.code, game_error.OK, "维护期间白名单 A 登录应成功")
         support.equal(maint_a_res.player_id, login_a.player_id)
+        local maint_ready_a = assert(client_a2:ready())
+        support.equal(maint_ready_a.code, game_error.OK, "维护期间白名单 A Ready 应成功")
 
         local maint_off_status, maint_off_body = post_gm(game_admin_host, admin_secret, "maintenance", {
             enabled = false,
@@ -490,6 +579,8 @@ local function run_phase1(
         }))
         support.equal(login_b_after_maint.code, game_error.OK, "关闭维护后 B 登录应成功")
         support.equal(login_b_after_res.player_id, login_b.player_id)
+        local ready_b_after = assert(client_b:ready())
+        support.equal(ready_b_after.code, game_error.OK, "关闭维护后 B Ready 应成功")
 
         local echo_b_frame, echo_b = assert(client_b:request("EchoReq", { message = "after-inbox-phase1" }))
         support.equal(echo_b_frame.code, game_error.OK, "B EchoRes code 应为 OK")
@@ -556,7 +647,7 @@ local function run_phase1(
         local echo_rel_ok_frame, echo_rel_ok = assert(client_a2:request("EchoReq", { message = "after-reload-ok" }))
         support.equal(echo_rel_ok_frame.code, game_error.OK)
         support.equal(echo_rel_ok.demo_item_name, "Demo Beta", "热重载后 EchoReq 应立即返回新配表名 Demo Beta")
-        support.equal(echo_rel_ok.count, 3)
+        support.equal(echo_rel_ok.count, 5)
 
         -- 写入重复 code 且缺少 name 的非法配表 -> reload_data 必须返回 400 且线上 sharetable 仍为 Demo Beta
         support.write(
@@ -592,7 +683,7 @@ local function run_phase1(
             "Demo Beta",
             "非法重载失败后现网 sharetable 不得被破坏，应仍返回 Demo Beta"
         )
-        support.equal(echo_rel_bad.count, 4)
+        support.equal(echo_rel_bad.count, 6)
 
         -- 恢复临时目录中的合法 demo.lua 内容
         support.write(demo_path, original_demo_source)
@@ -831,6 +922,8 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         }))
         support.equal(login_a_frame.code, game_error.OK, "重启后 Client A 登录应成功")
         support.equal(login_a_res.player_id, expected_a_pid, "重启后应保持同一 player_id")
+        local ready_a_p2 = assert(client_a:ready())
+        support.equal(ready_a_p2.code, game_error.OK, "重启后 Client A Ready 应成功")
 
         local echo_a_frame, echo_a = assert(client_a:request("EchoReq", { message = "after-restart-a" }))
         support.equal(echo_a_frame.code, game_error.OK, "重启后 A EchoRes code 应为 OK")
@@ -848,6 +941,8 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         }))
         support.equal(login_b_frame.code, game_error.OK, "重启后 Client B 登录应成功")
         support.equal(login_b_res.player_id, expected_b_pid)
+        local ready_b_p2 = assert(client_b:ready())
+        support.equal(ready_b_p2.code, game_error.OK, "重启后 Client B Ready 应成功")
 
         local echo_b_frame, echo_b = assert(client_b:request("EchoReq", { message = "after-restart-b" }))
         support.equal(echo_b_frame.code, game_error.OK, "重启后 B EchoRes code 应为 OK")

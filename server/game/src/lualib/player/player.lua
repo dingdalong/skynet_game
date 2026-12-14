@@ -64,7 +64,7 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field agent table?
 ---@field config table
 ---@field db_addr string
----@field state "loading"|"online"|"grace"|"unloading"|"unloaded"
+---@field state "loading"|"authed"|"online"|"grace"|"unloading"|"unloaded"
 ---@field logged_out boolean
 ---@field created_at integer
 ---@field last_login_at integer
@@ -954,7 +954,7 @@ function Player:check_rollover()
         rolled_day = true
         self:call_hook("on_new_day", prev_day, cur_day)
         self.events:emit("new_day", { prev_day = prev_day, cur_day = cur_day, delta = 1 })
-        if not self.logged_out and (self.state == "online" or self.state == "grace") then
+        if self:can_push() then
             self:send_push("NewDayPush", {
                 server_time = clock.now_ms(),
                 day_index = cur_day,
@@ -1065,8 +1065,13 @@ function Player:apply_claimed_inbox_ops(ops)
 end
 
 ---@return boolean
+function Player:can_push()
+    return not self.logged_out and (self.state == "online" or self.state == "grace")
+end
+
+---@return boolean
 function Player:has_session()
-    return self.state == "online"
+    return (self.state == "online" or self.state == "authed")
         and self.gate_node ~= nil
         and self.gate_service ~= nil
         and self.gate_boot ~= nil
@@ -1293,8 +1298,11 @@ end
 
 ---@param push_name string
 ---@param body table
----@return string frame
+---@return string? frame
 function Player:send_push(push_name, body)
+    if not self:can_push() then
+        return nil
+    end
     local sid, wrapped = self:_peek_next_sid()
     local frame = protocol.encode_push(push_name, body, sid)
     self:_commit_outbound_frame(sid, wrapped, frame)
@@ -1306,8 +1314,11 @@ end
 
 ---@param msg_id integer
 ---@param payload string
----@return string frame
+---@return string? frame
 function Player:send_raw_push(msg_id, payload)
+    if not self:can_push() then
+        return nil
+    end
     local sid, wrapped = self:_peek_next_sid()
     local frame = protocol.encode_frame({
         id = msg_id,

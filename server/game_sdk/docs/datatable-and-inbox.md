@@ -88,7 +88,7 @@ sequenceDiagram
     participant A as 目标 agent (Player)
     S->>DB: inbox.enqueue(pid, { id, kind, payload }) [$setOnInsert status="pending"]
     S--)A: wake_inbox(pid) [仅 created 或 status=="pending" 时唤醒]
-    Note over A: 玩家在线/宽限期立即触发，或下次 login/reconnect 自动触发
+    Note over A: 玩家在 authed/online/grace 时立即触发，或下次完整 login 自动触发
     A->>DB: inbox.claim_batch(pid) [find_and_modify pending -> claimed]
     DB-->>A: ops[] (status="claimed", claimed_at=now)
     A->>A: 按模块顺序调用 mod:on_inbox(op) + 写 inbox_applied / inbox_failed 审计
@@ -106,7 +106,7 @@ sequenceDiagram
    - 同一 `op.id` 在原记录仍存在时由 `$setOnInsert` 防重。仅新建或仍为 `pending` 时发送 `wake_inbox`。TTL 清理后原记录不能防重，跨文档或异步增益需要业务源头与落库侧的持久化凭证。
 2. **原子认领（`Inbox.claim_next` / `Inbox.claim_batch`）**：
    - 消费前先经 MongoDB `find_and_modify` 原子地将 `{ player_id, status = "pending", expire_at > now }` 按 `(created_at, _id)` 升序翻为 `status = "claimed", claimed_at = now`（每次最多认领 50 条，满批时自动异步续排下一批）。
-   - `agent:login` 与 `agent:reconnect` 在发送 `LoginRes`/`ReconnectRes` 之前完成认领；若认领期间发生关服或前置失效而中止登录/重连，会自动同步应用已认领条目并 `flush_save()` + `mark_done`/`mark_failed`，避免遗留孤儿 `"claimed"`。
+   - `agent:login` 在发送 `LoginRes` 之前完成一次认领（`ReadyReq` 与已就绪 `agent:reconnect` 不重复同步查收件箱，`authed`/`online`/`grace` 统一由 `wake_inbox` 唤醒消费）；若 `login` 认领期间发生关服或预算超时而中止，会自动同步应用已认领条目并 `flush_save()` + `mark_done`/`mark_failed`，避免遗留孤儿 `"claimed"`。
    - 若 `claim_batch` 在认领多条的中途遭遇 DB 异常，已认领到的条目仍会随 `partial_err` 一并返回并安全处理。
 3. **毒消息隔离（`Inbox.mark_failed`）**：
    - `Player:apply_claimed_inbox_ops(ops)` 按 `modules.lua` 顺序依次调用 `mod:on_inbox(op)`；首个返回 `true` 的模块即认领该操作（修改内存状态并调 `self:mark_dirty()`，记入 `claimed_inbox_ids` 并写 `inbox_applied` 审计日志）。

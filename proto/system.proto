@@ -63,6 +63,13 @@ message LoginRes {
   uint64 maintain_at = 5;
 }
 
+message ReadyReq {}
+
+message ReadyRes {
+  uint64 server_time = 1;
+  uint32 head_sid = 2;
+}
+
 message ReconnectReq {
   string player_id = 1;
   string resume_token = 2;

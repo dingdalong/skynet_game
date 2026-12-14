@@ -655,6 +655,7 @@ local function setup_login(opts)
             online_total = n
             service.cached_online_stats = nil
             service.cached_online_at = -1
+            service.agent_online_samples = {}
         end,
     }
 end
@@ -783,12 +784,14 @@ describe("login service", function()
         assert.is_true(env.service:login({}, req_for("gm_user", "1.2.0")).ok)
         env.service:maintenance({}, false)
 
-        -- 在线人数满 -> SERVER_BUSY
+        -- 在线人数满（后台刷新后缓存命中） -> SERVER_BUSY
         env.set_online(10)
+        env.service:_refresh_online_cache()
         local r_full = env.service:login({}, req_for("bob", "1.2.0"))
         assert.is_false(r_full.ok)
         assert.are.equal(game_error.SERVER_BUSY, r_full.code)
         env.set_online(0)
+        env.service:_refresh_online_cache()
 
         -- 令牌桶耗尽 -> SERVER_BUSY
         env.service.login_bucket.available = 0
@@ -1313,8 +1316,8 @@ describe("login service", function()
         assert.are.equal(2, #env.invalidated_nodes)
     end)
 
-    it("先验签再扣桶、1s 在线人数缓存避免逐登录扇出、登录并发封禁二次复检与 reconnect 限流补偿", function()
-        local ban_during_agent_login = false
+    it("先验签再扣桶、5s 后台人数缓存无冷启动等待、G-01 单次读账号表与封号隔离、reconnect 独立限流", function()
+        local accounts_find_count = 0
         local env
         env = setup_login({
             max_online = 10,
@@ -1322,11 +1325,12 @@ describe("login service", function()
             rate_per_sec = 0,
             accounts = {
                 gm_vip = { account = "gm_vip", player_id = "100201", ban_until = 0, is_gm = true },
+                existing_u = { account = "existing_u", player_id = "100202", ban_until = 0, is_gm = false },
             },
+            db_find_hook = function()
+                accounts_find_count = accounts_find_count + 1
+            end,
             agent_login_hook = function(_target, req)
-                if ban_during_agent_login and req.account == "race_victim" then
-                    env.accounts["race_victim"].ban_until = 1700009999
-                end
                 local frame = protocol.encode_response("LoginRes", {
                     player_id = req.player_id,
                     resume_token = "rt-" .. req.player_id,
@@ -1334,7 +1338,12 @@ describe("login service", function()
                     server_time = 1700000000000,
                     maintain_at = 0,
                 }, req.seq or 0, 0)
-                return base_error.succ, { ok = true, player_id = req.player_id, frames = { frame } }
+                return base_error.succ, {
+                    ok = true,
+                    player_id = req.player_id,
+                    game_boot = "test-node-boot",
+                    frames = { frame },
+                }
             end,
         })
         finally(function()
@@ -1358,9 +1367,23 @@ describe("login service", function()
         end
         assert.are.equal(2, env.service.login_bucket.available)
 
-        -- 2. 在线人数满时，GM 仍豁免放行，且同一秒内连续登录复用 1s 缓存不重复扇出 select_call
+        -- 2. 冷启动无缓存时首登不触发同步 select_call 等待，直接由令牌桶放行；GM 在满服缓存时豁免放行
         env.set_online(10)
         local sel_before = #env.select_calls
+        assert.is_true(env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b1",
+            session_id = 99,
+            seq = 1,
+            budget_ticks = 1000,
+            token = auth.sign_hmac("cold_first", 1700000300, AUTH_SECRET),
+        }).ok)
+        assert.are.equal(sel_before, #env.select_calls)
+
+        -- 后台刷新后满服生效：GM 仍豁免放行且不触发额外 select_call
+        env.service:_refresh_online_cache()
+        local sel_after_refresh = #env.select_calls
         local gm_ok = env.service:login({}, {
             gate_node = "gate",
             gate_service = "gate",
@@ -1371,54 +1394,47 @@ describe("login service", function()
             token = auth.sign_hmac("gm_vip", 1700000300, AUTH_SECRET),
         })
         assert.is_true(gm_ok.ok)
-        assert.are.equal(sel_before, #env.select_calls)
+        assert.are.equal(sel_after_refresh, #env.select_calls)
 
+        -- 3. G-01：已有账号完整登录仅读一次 accounts（无尾部复查与补踢），交错封号先写 accounts.ban_until 后踢人且下次登录即被拒
         env.service.login_bucket.available = 10
         env.set_online(0)
-        local t1 = auth.sign_hmac("u1", 1700000300, AUTH_SECRET)
-        local t2 = auth.sign_hmac("u2", 1700000300, AUTH_SECRET)
-        assert.is_true(env.service:login({}, {
-            gate_node = "gate",
-            gate_service = "gate",
-            gate_boot = "b1",
-            session_id = 101,
-            seq = 1,
-            budget_ticks = 1000,
-            token = t1,
-        }).ok)
-        local sel_after_u1 = #env.select_calls
-        assert.is_true(env.service:login({}, {
-            gate_node = "gate",
-            gate_service = "gate",
-            gate_boot = "b1",
-            session_id = 102,
-            seq = 1,
-            budget_ticks = 1000,
-            token = t2,
-        }).ok)
-        assert.are.equal(sel_after_u1, #env.select_calls)
-
-        -- 3. 登录在途并发封号：agent:login 返回后复检 ban_until 立即踢出并返回 BANNED
-        ban_during_agent_login = true
-        local kicked_count = 0
-        local orig_calls = #env.agent_calls
-        local r_race = env.service:login({}, {
+        env.service:_refresh_online_cache()
+        accounts_find_count = 0
+        local r_exist = env.service:login({}, {
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "b1",
             session_id = 103,
             seq = 1,
             budget_ticks = 1000,
-            token = auth.sign_hmac("race_victim", 1700000300, AUTH_SECRET),
+            token = auth.sign_hmac("existing_u", 1700000300, AUTH_SECRET),
         })
-        assert.is_false(r_race.ok)
-        assert.are.equal(game_error.BANNED, r_race.code)
-        for i = orig_calls + 1, #env.agent_calls do
-            if env.agent_calls[i].cmd == "kick" then
-                kicked_count = kicked_count + 1
-            end
-        end
-        assert.are.equal(1, kicked_count)
+        assert.is_true(r_exist.ok)
+        assert.are.equal(1, accounts_find_count)
+
+        -- 封号只写 accounts.ban_until 并踢人，与 players 角色存档写入互不覆盖
+        local ban_res = env.service:set_ban({}, "existing_u", 1700009999, "banned")
+        assert.is_true(ban_res.ok)
+        assert.are.equal(1700009999, env.accounts.existing_u.ban_until)
+        assert.are.equal(1, #env.kicks)
+        assert.are.equal("100202", env.kicks[1].pid)
+        assert.are.equal(game_error.KICK_BANNED, env.kicks[1].reason)
+
+        -- 下次登录首次读 accounts 即被拒（且仍只读 1 次 accounts）
+        accounts_find_count = 0
+        local r_banned = env.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "b1",
+            session_id = 104,
+            seq = 1,
+            budget_ticks = 1000,
+            token = auth.sign_hmac("existing_u", 1700000300, AUTH_SECRET),
+        })
+        assert.is_false(r_banned.ok)
+        assert.are.equal(game_error.BANNED, r_banned.code)
+        assert.are.equal(1, accounts_find_count)
 
         -- 4. reconnect 使用独立 reconnect_bucket：刷干重连桶不影响真实登录
         env.service.login_bucket.available = 2
@@ -1428,7 +1444,7 @@ describe("login service", function()
             gate_node = "gate",
             gate_service = "gate",
             gate_boot = "b1",
-            session_id = 104,
+            session_id = 105,
             seq = 1,
             budget_ticks = 1000,
             resume_token = "rt",
@@ -1438,21 +1454,12 @@ describe("login service", function()
         assert.are.equal(game_error.SERVER_BUSY, r_rec_lim.code)
         assert.are.equal(2, env.service.login_bucket.available)
 
-        -- 5. 在线缓存过期后登录只读缓存不惊群，刷新由 1 秒定时器单飞完成
-        env.set_monotonic_ticks(1000 + 500)
-        local sel_before_stale = #env.select_calls
-        assert.is_true(env.service:login({}, {
-            gate_node = "gate",
-            gate_service = "gate",
-            gate_boot = "b1",
-            session_id = 105,
-            seq = 1,
-            budget_ticks = 1000,
-            token = auth.sign_hmac("u3", 1700000300, AUTH_SECRET),
-        }).ok)
-        assert.are.equal(sel_before_stale, #env.select_calls)
+        -- 5. 后台低频定时器按 5 秒刷新（4 秒内不扇出，第 5 秒单飞刷新），登录永不主动同步扇出
+        local sel_before_timer = #env.select_calls
+        env.service.timer:advance(4)
+        assert.are.equal(sel_before_timer, #env.select_calls)
         env.service.timer:advance(1)
-        assert.are.equal(sel_before_stale + 1, #env.select_calls)
+        assert.are.equal(sel_before_timer + 1, #env.select_calls)
     end)
 
     it("Redis 全局登录锁支持多节点互斥、异常自动解锁与 RPC 故障降级放行", function()
@@ -1678,7 +1685,7 @@ describe("login service", function()
         assert.are.equal(0, #env.mail_sends)
     end)
 
-    it("登录/重连沿全链路透传剩余时间预算，超时、call_fail、缺少 frames 或复检失败时按四元组清理迟到绑定", function()
+    it("登录/重连沿全链路透传剩余时间预算，超时、call_fail 或缺少 frames 时按四元组清理迟到绑定", function()
         local mode = "ok"
         local db_calls = 0
         local env
@@ -1689,9 +1696,6 @@ describe("login service", function()
             db_find_hook = function(filter)
                 db_calls = db_calls + 1
                 if mode == "upsert_conflict_reread_timeout" and filter.account == "new_conflict" and db_calls == 2 then
-                    return base_error.timeout
-                end
-                if mode == "slow_recheck" and db_calls == 2 then
                     return base_error.timeout
                 end
                 if mode == "budget_drain_on_first_db" and db_calls == 1 then
@@ -1772,18 +1776,7 @@ describe("login service", function()
         assert.are.equal("gboot-9", disc1.args[4])
         assert.are.equal(12, disc1.args[5])
 
-        -- 3. 二次封禁复检超时 -> 发送四元组 disconnect 且绝不返回 LoginRes
-        mode = "slow_recheck"
-        db_calls = 0
-        sends_before = #env.sends
-        local r_rc = env.service:login({}, make_login_req(13, 400))
-        assert.is_false(r_rc.ok)
-        assert.is_nil(r_rc.frames)
-        assert.are.equal(game_error.SERVER_BUSY, r_rc.code)
-        assert.are.equal(sends_before + 1, #env.sends)
-        assert.are.equal(13, env.sends[#env.sends].args[5])
-
-        -- 4. agent 返回缺少 frames -> 拒绝登录并发送四元组 disconnect
+        -- 3. agent 返回缺少 frames -> 拒绝登录并发送四元组 disconnect
         mode = "missing_frames"
         db_calls = 0
         sends_before = #env.sends
@@ -1793,7 +1786,7 @@ describe("login service", function()
         assert.are.equal(sends_before + 1, #env.sends)
         assert.are.equal(14, env.sends[#env.sends].args[5])
 
-        -- 5. 首次查库耗尽全部预算 -> 在调 agent 前提前返回 503，不触发 agent 登录
+        -- 4. 首次查库耗尽全部预算 -> 在调 agent 前提前返回 503，不触发 agent 登录
         mode = "budget_drain_on_first_db"
         db_calls = 0
         env.set_monotonic_ticks(1000)
@@ -1803,36 +1796,10 @@ describe("login service", function()
         assert.are.equal(game_error.SERVER_BUSY, r_drain.code)
         assert.are.equal(agent_before, #env.agent_calls)
 
-        -- 6. 封禁复检命中且剩余预算耗尽 -> 同步 kick 降级异步 send("kick") 补偿并仍返回 BANNED（绝不泄露 LoginRes）
-        mode = "ok"
-        db_calls = 0
-        env.set_monotonic_ticks(1000)
-        local rpc_mock = require("network.rpc")
-        local orig_call_timeout = rpc_mock.call_timeout
-        rpc_mock.call_timeout = function(target, timeout, cmd, ...)
-            if cmd == "kick" then
-                return base_error.timeout
-            end
-            if cmd == "find_one" and db_calls == 1 then
-                env.accounts.budget_user.ban_until = 1700009999
-            end
-            return orig_call_timeout(target, timeout, cmd, ...)
-        end
-        local sends_before_ban = #env.sends
-        local r_ban = env.service:login({}, make_login_req(16, 400))
-        rpc_mock.call_timeout = orig_call_timeout
-        env.accounts.budget_user.ban_until = 0
-        assert.is_false(r_ban.ok)
-        assert.is_nil(r_ban.frames)
-        assert.are.equal(game_error.BANNED, r_ban.code)
-        assert.are.equal(sends_before_ban + 1, #env.sends)
-        assert.are.equal("kick", env.sends[#env.sends].cmd)
-        assert.are.equal("100801", env.sends[#env.sends].args[1])
-        assert.are.equal(game_error.KICK_BANNED, env.sends[#env.sends].args[2])
-
-        -- 7. agent 登录与重连返回 call_fail 同样发送四元组 disconnect 清理可能的迟到绑定
+        -- 5. agent 登录与重连返回 call_fail 同样发送四元组 disconnect 清理可能的迟到绑定
         mode = "agent_call_fail"
         db_calls = 0
+        env.set_monotonic_ticks(1000)
         local sends_before_cf = #env.sends
         local r_cf = env.service:login({}, make_login_req(17, 400))
         assert.is_false(r_cf.ok)
@@ -1898,7 +1865,7 @@ describe("login service", function()
         assert.are.equal(game_error.BAD_REQUEST, r_no_budget_rec.code)
     end)
 
-    it("在线人数查询超时保留各 agent 最近有效值不归零并上报指标告警，单节点失联不放大为全服拒登", function()
+    it("G-05 首登无人数查询等待、短暂超时保留有效样本、过期满服样本自动剔除不长期拒登", function()
         local select_mode = "ok"
         local env = setup_login({
             max_online = 10,
@@ -1912,10 +1879,12 @@ describe("login service", function()
             env.scope:restore()
         end)
 
+        local online_select_calls = 0
         local rpc_mock = require("network.rpc")
         local orig_select_call = rpc_mock.select_call
         rpc_mock.select_call = function(targets, timeout, cmd, ...)
             if cmd == "online" then
+                online_select_calls = online_select_calls + 1
                 if select_mode == "all_timeout" then
                     local out = {}
                     for k in pairs(targets) do
@@ -1938,6 +1907,17 @@ describe("login service", function()
                     local out = {}
                     for k in pairs(targets) do
                         out[k] = { code = base_error.succ, value = { online = 5, loaded = 5 } }
+                    end
+                    return out
+                end
+                if select_mode == "agent1_full_agent2_zero" then
+                    local out = {}
+                    for k in pairs(targets) do
+                        if k == "agent_1" then
+                            out[k] = { code = base_error.succ, value = { online = 10, loaded = 10 } }
+                        else
+                            out[k] = { code = base_error.succ, value = { online = 0, loaded = 0 } }
+                        end
                     end
                     return out
                 end
@@ -1964,12 +1944,19 @@ describe("login service", function()
             }
         end
 
-        -- 1. 冷启动首次查询全超时 -> 无样本按 0 计并上报降级告警与缺失指标，但不放大为全服拒登
+        -- 1. 冷启动尚无样本时首登零人数查询、零等待，直接按令牌桶放行
         select_mode = "all_timeout"
         local r_cold = env.service:login({}, make_req("cold_user"))
         assert.is_true(r_cold.ok)
+        assert.are.equal(0, online_select_calls)
+        assert.is_nil(env.service.cached_online_stats)
+
+        -- 后台刷新全超时 -> 缺失指标=2 且发告警，但无有效样本计 0，不放大为全服拒登
+        env.service:_refresh_online_cache()
+        assert.are.equal(1, online_select_calls)
         assert.are.equal(2, env.service.online_stats_missing_agents)
         assert.is_true(#env.alerts >= 1)
+        assert.is_true(env.service:login({}, make_req("cold_user_2")).ok)
         assert.is_true(env.service:login({}, make_req("gm_vip")).ok)
 
         -- 2. 恢复正常满服（agent_1=5, agent_2=5 -> total=10 >= 10）-> 普通登录被 503 拦下
@@ -1981,9 +1968,9 @@ describe("login service", function()
         assert.is_false(r_full1.ok)
         assert.are.equal(game_error.SERVER_BUSY, r_full1.code)
 
-        -- 3. 随后全部 agent 短暂超时 -> 保留最近有效值 10（绝不归零），普通登录继续返回 503
+        -- 3. 随后全部 agent 短暂超时（+2s <= 15s）-> 保留最近有效值 10（不抖动归零），普通登录继续返回 503
         select_mode = "all_timeout"
-        env.set_monotonic_ticks(1000 + 200) -- +2s，在 15s 过期窗口内
+        env.set_monotonic_ticks(1000 + 200)
         env.service:_refresh_online_cache()
         assert.are.equal(10, env.service.cached_online_stats.online)
         assert.is_false(env.service.cached_online_stats.complete)
@@ -1993,22 +1980,28 @@ describe("login service", function()
         assert.is_false(r_full2.ok)
         assert.are.equal(game_error.SERVER_BUSY, r_full2.code)
 
-        -- 4. 部分 agent 超时（agent_1 超时沿用 5 + agent_2 返回 4 -> total = 9 < 10）-> 可准确计入缺失节点历史人数
-        select_mode = "partial_timeout"
-        env.set_monotonic_ticks(1000 + 400) -- +4s
-        env.service:_refresh_online_cache()
-        assert.are.equal(9, env.service.cached_online_stats.online)
-        assert.are.equal(1, env.service.online_stats_missing_agents)
-        assert.is_true(env.service:login({}, make_req("normal_3")).ok)
+        -- 4. 后台刷新若彻底停滞超过 15s -> 整份满服缓存视为过期，绝不长期拒登
+        env.set_monotonic_ticks(1000 + 2000) -- 距 updated_at(12s) 已过 18s > 15s
+        assert.is_nil(env.service:_get_cached_online_stats())
+        assert.is_true(env.service:login({}, make_req("stale_cache_user")).ok)
 
-        -- 5. agent_1 持续超时超过 15s（stale）-> 沿用最后样本并触发告警，不阻断健康节点的普通玩家登录
-        local alerts_before_stale = #env.alerts
-        env.set_monotonic_ticks(1000 + 2000) -- +20s > 15s
+        -- 5. 单节点满服样本（agent_1=10, agent_2=0）随后 agent_1 持续失联超过 15s：
+        --    过期样本必须从 total_online 中剔除，仅保留健康 agent_2 的 4 人，不再长期拒登！
+        env.set_monotonic_ticks(3000)
+        select_mode = "agent1_full_agent2_zero"
         env.service:_refresh_online_cache()
+        assert.are.equal(10, env.service.cached_online_stats.online)
+        assert.are.equal(game_error.SERVER_BUSY, env.service:login({}, make_req("full_before_stale")).code)
+
+        local alerts_before_stale = #env.alerts
+        select_mode = "partial_timeout"      -- agent_1 超时，agent_2 返回 4
+        env.set_monotonic_ticks(3000 + 1600) -- +16s > 15s，agent_1 的 10 人旧样本过期
+        env.service:_refresh_online_cache()
+        assert.are.equal(4, env.service.cached_online_stats.online)
         assert.is_true(env.service.cached_online_stats.degraded)
+        assert.is_nil(env.service.agent_online_samples["agent_1"])
         assert.is_true(#env.alerts > alerts_before_stale)
-        local r_stale = env.service:login({}, make_req("normal_4"))
-        assert.is_true(r_stale.ok)
+        assert.is_true(env.service:login({}, make_req("normal_4")).ok)
         assert.is_true(env.service:login({}, make_req("gm_vip")).ok)
 
         -- 6. 节点恢复低负载 -> 缺失指标清零并恢复放行普通登录
