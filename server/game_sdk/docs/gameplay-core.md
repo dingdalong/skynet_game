@@ -48,7 +48,7 @@
 
 - **动态开服时间与节点启动标识（`game.server_meta`）**：
   - 存于 MongoDB `server_meta` 单文档（`_id = "server"`），启动期 `main.lua` 调用 `server_meta.init()` 允许未设置（`open_time = nil`）正常起服，并同时在 `datacenter` 写入节点级共享 `boot_id`；各业务服务在 `init()` 中 `server_meta.attach()` 共享本地缓存，通过 `server_meta.get_boot_id()` 获取统一的节点启动标识（供 `login`/`agent` 与网关同节点重启判定一致对齐）。
-  - 通过签名 GM `POST /gm/set_open_time`（传 `open_time` 或 `open_time_str`）写入 MongoDB 并广播刷新全服缓存；`prod` 环境若服务器已正式开服，必须显式传 `force = true` 防误改。
+  - 通过签名 GM `POST /gm/set_open_time`（传 `open_time` 或 `open_time_str`）写入 MongoDB 并广播刷新全服缓存（同 VM 回调正确透传 `prev_open_time` 旧值）；`prod`（或未解析出运行环境时按 fail-closed 视作 `prod`）若服务器已正式开服，必须显式传 `force = true` 防误改。
   - 未设置或尚未到达开服逻辑日时，`server_meta.open_day()` 安全返回 `1`，是否正式开服以 `server_meta.is_opened()` 为准。
 - **惰性配额（`game.quota`）与冷却（`game.cooldown`）**：
   - 无需在 `on_new_day` / `on_new_week` 写样板清零代码，也无需为冷却开定时器；每次读取/消耗按 `game.calendar` 周期序号或 `game.clock.now()` 惰性判定，提供 `prune()` 清理陈旧条目与 BSON 安全 `dump()` / `load()`。

@@ -135,8 +135,12 @@ function ServerMeta._on_multicast(msg)
     if type(msg) ~= "table" then
         return
     end
+    local new_open_time = normalize_open_time(msg.open_time)
     local prev = state.open_time
-    state.open_time = normalize_open_time(msg.open_time)
+    if prev == new_open_time and msg.has_prev == true then
+        prev = normalize_open_time(msg.prev_open_time)
+    end
+    state.open_time = new_open_time
     if type(state.on_change) == "function" then
         local ok, err = xpcall(state.on_change, debug.traceback, state.open_time, prev)
         if not ok then
@@ -192,6 +196,7 @@ end
 ---@param opts game.ServerMetaOptions?
 ---@return integer?
 function ServerMeta.publish_local(open_time, opts)
+    local prev = state.open_time
     local normalized = normalize_open_time(open_time)
     state.open_time = normalized
     local ok_dc, datacenter = pcall(get_dep, "datacenter", "skynet.datacenter", opts)
@@ -210,13 +215,17 @@ function ServerMeta.publish_local(open_time, opts)
         end
     end
     if state.pub_channel ~= nil then
-        state.pub_channel:publish({ open_time = normalized or 0 })
+        state.pub_channel:publish({
+            open_time = normalized or 0,
+            prev_open_time = prev or 0,
+            has_prev = true,
+        })
     end
     return normalized
 end
 
 ---动态设置开服时间（写入 MongoDB `server_meta` 并广播刷新本节点全部服务缓存）。
----生产环境若服务器已正式开服，必须显式传入 `opts.force = true` 防误改。
+---生产环境（或无法解析运行环境时按 fail-closed 视作生产环境）若服务器已正式开服，必须显式传入 `opts.force = true` 防误改。
 ---@param open_time integer
 ---@param opts game.ServerMetaOptions?
 ---@return boolean ok
@@ -233,6 +242,9 @@ function ServerMeta.set_open_time(open_time, opts)
         if ok_cfg and type(cfg) == "table" and type(cfg.runtime) == "table" then
             env_name = cfg.runtime.env
         end
+    end
+    if type(env_name) ~= "string" or env_name == "" then
+        env_name = "prod"
     end
     local now = (opts and opts.now) or clock.now()
     if env_name == "prod" and ServerMeta.is_opened(now) and not (opts and opts.force == true) then

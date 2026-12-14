@@ -464,28 +464,36 @@ describe("Phase 1 玩法核心基础包", function()
         server_meta.set_deps({ multicast = mock_mc, datacenter = mock_dc, rpc = mock_rpc })
         assert.is_nil(server_meta.init())
         local meta_changes = {}
-        assert.is_true(server_meta.attach(function(new_ts)
-            meta_changes[#meta_changes + 1] = new_ts
+        assert.is_true(server_meta.attach(function(new_ts, prev_ts)
+            meta_changes[#meta_changes + 1] = { prev = prev_ts, cur = new_ts }
         end))
         assert.is_false(server_meta.is_opened(t2))
         assert.are.equal(1, server_meta.open_day(t2, cal))
 
-        -- 动态设置开服时间（未来时刻）：设置前/开服前 open_day 仍返回 1，到达后递增
+        -- 动态设置开服时间（未来时刻）：设置前/开服前 open_day 仍返回 1，到达后递增；同 VM 回调必须收到真实旧值 nil（S-08）
         local open_ts = calendar.parse_datetime("2024-01-10 10:00:00", cal)
         local ok_set = server_meta.set_open_time(open_ts, { env = "prod", now = t2 })
         assert.is_true(ok_set)
-        assert.are.same({ open_ts }, meta_changes)
+        assert.are.same({ { prev = nil, cur = open_ts } }, meta_changes)
         assert.is_false(server_meta.is_opened(open_ts - 1))
         assert.are.equal(1, server_meta.open_day(open_ts - 86400 * 3, cal))
         assert.is_true(server_meta.is_opened(open_ts))
         assert.are.equal(1, server_meta.open_day(open_ts, cal))
         assert.are.equal(2, server_meta.open_day(calendar.parse_datetime("2024-01-11 05:00:00", cal), cal))
 
-        -- prod 已开服后修改未传 force=true 被拒绝
+        -- S-08：prod 或未知环境（未传 env 且无 etc.cfg）已开服后未传 force=true 一律按 fail-closed 拒绝
         local ok_deny, err_deny = server_meta.set_open_time(open_ts + 3600, { env = "prod", now = open_ts + 10 })
         assert.is_false(ok_deny)
         assert.matches("force=true", err_deny)
+        local ok_unknown_env, err_unknown_env = server_meta.set_open_time(open_ts + 3600, { now = open_ts + 10 })
+        assert.is_false(ok_unknown_env)
+        assert.matches("force=true", err_unknown_env)
         assert.is_true(server_meta.set_open_time(open_ts + 3600, { env = "prod", now = open_ts + 10, force = true }))
+        -- 第二次更新后，同 VM on_change 回调收到的 prev 必须是变更前的 open_ts 而非覆盖后的新值（S-08）
+        assert.are.same({
+            { prev = nil,     cur = open_ts },
+            { prev = open_ts, cur = open_ts + 3600 },
+        }, meta_changes)
     end)
 
     it("game.datatable 两段式校验与局部热更：drop 跨表校验 item、拦截小数、热更即刻生效且失败零发布", function()
