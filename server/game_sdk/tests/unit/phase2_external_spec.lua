@@ -648,6 +648,12 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                         return base_error.succ,
                             { ok = true, status = 200, body = cjson.encode({ allowed = false, reason = "banned_word" }) }
                     end
+                    if censor_mode == "malformed_html" then
+                        return base_error.succ, { ok = true, status = 200, body = "<html>502 Bad Gateway</html>" }
+                    end
+                    if censor_mode == "malformed_json" then
+                        return base_error.succ, { ok = true, status = 200, body = '{"code":500,"msg":"upstream err"}' }
+                    end
                     return base_error.succ, { ok = true, status = 200, body = cjson.encode({ allowed = true }) }
                 end
                 if addr == ".redis" then
@@ -686,6 +692,55 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         })
         assert.is_false(allow_closed)
         assert.are.equal("censor_unavailable", reason_closed)
+
+        -- S-06：畸形 HTTP 200（HTML/缺 allowed 字段/自定义解析返回 nil）按服务不可用归类：遵循 fail_policy 并上报 .alert
+        local alerts_before_bad = #alerts_emitted
+        censor_mode = "malformed_html"
+        local ok_html_open, r_html_open = Text.check_censor("龙骑士", {
+            url = "http://127.0.0.1:9001/censor",
+            fail_policy = "open",
+            rpc = fake_rpc,
+        })
+        assert.is_true(ok_html_open)
+        assert.are.equal("degraded_open", r_html_open)
+        assert.are.equal(alerts_before_bad + 1, #alerts_emitted)
+        assert.are.equal("parse_error", alerts_emitted[#alerts_emitted].action)
+
+        censor_mode = "malformed_json"
+        local ok_json_closed, r_json_closed = Text.check_censor("龙骑士", {
+            url = "http://127.0.0.1:9001/censor",
+            fail_policy = "closed",
+            rpc = fake_rpc,
+        })
+        assert.is_false(ok_json_closed)
+        assert.are.equal("censor_unavailable", r_json_closed)
+        assert.are.equal(alerts_before_bad + 2, #alerts_emitted)
+        assert.are.equal("parse_error", alerts_emitted[#alerts_emitted].action)
+
+        censor_mode = "allow"
+        local ok_custom_nil, r_custom_nil = Text.check_censor("龙骑士", {
+            url = "http://127.0.0.1:9001/censor",
+            fail_policy = "open",
+            rpc = fake_rpc,
+            parse_response = function()
+                return nil, "unexpected_schema"
+            end,
+        })
+        assert.is_true(ok_custom_nil)
+        assert.are.equal("degraded_open", r_custom_nil)
+        assert.are.equal(alerts_before_bad + 3, #alerts_emitted)
+
+        -- 明确的敏感词拒绝不得误报 .alert
+        local alerts_before_rej = #alerts_emitted
+        censor_mode = "reject"
+        local ok_rej, r_rej = Text.check_censor("坏词", {
+            url = "http://127.0.0.1:9001/censor",
+            fail_policy = "open",
+            rpc = fake_rpc,
+        })
+        assert.is_false(ok_rej)
+        assert.are.equal("banned_word", r_rej)
+        assert.are.equal(alerts_before_rej, #alerts_emitted)
 
         -- 3. 精简 NameRegistry：队列外格式/审核/点查 -> 队列内单次 commit_fn 提交（零 Redis 占坑、零二次回查、零自动退卡）
         local mem_name = "OldHero"

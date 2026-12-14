@@ -48,7 +48,7 @@
 
 - **轻量本地校验 + 外部 HTTP 敏感词（不维护本地词库）**：
   - `Text.validate` 基于 `skynet_base` 编译的 `lua-utf8` 执行 UTF-8 合法性、显示宽度（`utf8.width`，汉字计 2 / ASCII 计 1）、字符集检查，并拦截 ASCII/C1 控制符、零宽字符（`U+200B..200F`/`U+FEFF`）与 BiDi 双向排版欺骗字符（`U+202A..202E`/`U+2066..2069`）；
-  - `Text.check_censor` 经 `.http_client` 异步调用外部风控接口（**必须在 `keyed_queue` 外执行**），超时按 `fail_policy`（`"open"` 或 `"closed"`）降级并向 `.alert` 上报去重告警。
+  - `Text.check_censor` 经 `.http_client` 异步调用外部风控接口（**必须在 `keyed_queue` 外执行**），超时、网络失败或返回畸形 HTTP 200 响应体（非预期 JSON、HTML 错误页、缺少布尔 `allowed` 或自定义解析返回非布尔值/抛错）均按服务不可用归类，遵循 `fail_policy`（`"open"` 放行或 `"closed"` 拒绝）并向 `.alert` 上报去重告警。
 - **唯一改名流程（`game.name_registry` + `Player:rename`）**：
   1. 队列外校验格式、是否同名、可选只读预检、外部敏感词与 `players.name` 唯一索引点查，均不修改状态。
   2. 回到玩家串行队列复核当前玩家与改名卡余额，通过 `Player:rename` 将新名字、扣卡变更及已有脏模块随同一份正常增量存档提交，沿用 `players.name` 唯一索引兜底并发抢名。抢名或落盘失败时冲突名称自动清除，绝不混入后续普通存档。

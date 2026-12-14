@@ -180,15 +180,15 @@ function Text.fold(raw)
 end
 
 ---@param resp table
----@return boolean allowed
+---@return boolean? allowed 返回 `nil` 表示响应格式异常（按服务不可用处理）
 ---@return string? reason
 local function default_parse_censor(resp)
     if type(resp) ~= "table" or not resp.ok or resp.status ~= 200 then
-        return false, "http_error"
+        return nil, "http_error"
     end
     local decoded = cjson.decode(resp.body or "")
     if type(decoded) ~= "table" or type(decoded.allowed) ~= "boolean" then
-        return false, "invalid_censor_payload"
+        return nil, "invalid_censor_payload"
     end
     if decoded.allowed then
         return true, nil
@@ -197,7 +197,7 @@ local function default_parse_censor(resp)
 end
 
 ---通过独立 `.http_client` 服务调用外部风控敏感词审核接口（**严禁在玩家 `keyed_queue` 内调用**）。
----当外部审核接口超时或不可用时，按 `opts.fail_policy`（`"open"` 或 `"closed"`）降级并向 `.alert` 上报去重告警。
+---当外部审核接口超时、不可用或返回畸形响应体时，按 `opts.fail_policy`（`"open"` 或 `"closed"`）降级并向 `.alert` 上报去重告警。
 ---@param text string
 ---@param opts game.TextCensorOptions
 ---@return boolean allowed
@@ -226,6 +226,17 @@ function Text.check_censor(text, opts)
         headers = opts.headers,
     }
 
+    local function degrade_unavailable(action, err_reason)
+        alert.emit("text_censor", action, err_reason, {
+            scene = payload.scene,
+            fail_policy = fail_policy,
+        })
+        if fail_policy == "open" then
+            return true, "degraded_open"
+        end
+        return false, "censor_unavailable"
+    end
+
     local code, resp
     if type(rpc.call_timeout) == "function" then
         code, resp = rpc.call_timeout(addr, rpc_ticks, "post_json", opts.url, payload, req_opts)
@@ -237,25 +248,17 @@ function Text.check_censor(text, opts)
     if code ~= base_error.succ or type(resp) ~= "table" or not resp.ok or resp.status ~= 200 then
         local err_reason = code ~= base_error.succ and ("rpc_code=" .. tostring(code))
             or tostring((type(resp) == "table" and (resp.error or resp.status)) or "censor_failed")
-        alert.emit("text_censor", "degraded", err_reason, {
-            scene = payload.scene,
-            fail_policy = fail_policy,
-        })
-        if fail_policy == "open" then
-            return true, "degraded_open"
-        end
-        return false, "censor_unavailable"
+        return degrade_unavailable("degraded", err_reason)
     end
 
     local ok_parse, allowed, reason = pcall(parse_fn, resp)
     if not ok_parse then
-        alert.emit("text_censor", "parse_error", tostring(allowed), { scene = payload.scene })
-        if fail_policy == "open" then
-            return true, "degraded_open"
-        end
-        return false, "censor_unavailable"
+        return degrade_unavailable("parse_error", tostring(allowed))
     end
-    return allowed == true, reason
+    if type(allowed) ~= "boolean" then
+        return degrade_unavailable("parse_error", tostring(reason or "invalid_censor_payload"))
+    end
+    return allowed, reason
 end
 
 return Text
