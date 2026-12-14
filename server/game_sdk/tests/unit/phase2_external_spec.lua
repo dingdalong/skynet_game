@@ -173,6 +173,138 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.are.equal("http_client_closing", after_close.error)
         assert.is_true(coroutine.resume(hold_co))
         assert.are.equal(0, svc.inflight)
+
+        -- 6. S-04：队列满快速失败（max_waiters=0 与有界溢出）、排队超时释放槽位、响应体超限不重试、URL/头校验与大小写去重
+        local timers = {}
+        local svc_bounded = HttpClient:new()
+        svc_bounded:init({
+            deps = {
+                httpc = mock_httpc,
+                timeout_fn = function(ticks, fn)
+                    timers[#timers + 1] = { ticks = ticks, fn = fn }
+                end,
+            },
+            config = {
+                max_concurrency = 1,
+                max_waiters = 1,
+                queue_timeout_sec = 1.5,
+                max_response_bytes = 16,
+                egress_proxy_url = "http://127.0.0.1:18080/proxy",
+            },
+        })
+
+        -- 6a. 拒绝 userinfo SSRF、CRLF 注入头；保留大小写 Content-Type 不重复注入，覆盖大小写 X-Target-Url
+        local r_ssrf = svc_bounded:get({}, "http://127.0.0.1:80@evil.com/leak")
+        assert.is_false(r_ssrf.ok)
+        assert.are.equal("invalid_url", r_ssrf.error)
+
+        local r_crlf = svc_bounded:get({}, "http://127.0.0.1:9000/ok", { headers = { ["X-Bad"] = "a\r\nX-Inject: 1" } })
+        assert.is_false(r_crlf.ok)
+        assert.are.equal("invalid_headers", r_crlf.error)
+
+        local calls_before_hdr = #calls
+        next_responses = { { status = 200, body = "ok" } }
+        local r_hdr = svc_bounded:post_json({}, "https://api.example.com/pay", { a = 1 }, {
+            headers = {
+                ["Content-Type"] = "application/json; charset=utf-8",
+                ["X-Target-Url"] = "https://spoof.example.com",
+            },
+        })
+        assert.is_true(r_hdr.ok)
+        local hdr_sent = calls[calls_before_hdr + 1].headers
+        assert.are.equal("application/json; charset=utf-8", hdr_sent["Content-Type"])
+        assert.is_nil(hdr_sent["content-type"])
+        assert.is_nil(hdr_sent["X-Target-Url"])
+        assert.are.equal("https://api.example.com/pay", hdr_sent["x-target-url"])
+
+        -- 6b. 响应体超限（> 16B）立即返回 response_too_large 且幂等 GET 也不重试
+        local calls_before_big = #calls
+        next_responses = {
+            { status = 200, body = string.rep("x", 17) },
+            { status = 200, body = "should_not_retry" },
+        }
+        local r_big = svc_bounded:get({}, "http://127.0.0.1:9000/big", { max_retries = 2 })
+        assert.is_false(r_big.ok)
+        assert.are.equal("response_too_large", r_big.error)
+        assert.are.equal(200, r_big.status)
+        assert.are.equal(calls_before_big + 1, #calls)
+
+        -- 6c. 并发占满 + 队列占满快速失败，排队超时立即腾出队列位
+        local slow_co
+        next_responses = {
+            function()
+                slow_co = coroutine.running()
+                coroutine.yield("slow_io")
+                return 200, "done"
+            end,
+            { status = 200, body = "after_timeout_ok" },
+        }
+        timers = {}
+        local co_s1 = coroutine.create(function()
+            return svc_bounded:get({}, "http://127.0.0.1:9000/s1")
+        end)
+        assert.is_true(coroutine.resume(co_s1))
+        assert.are.equal(1, svc_bounded.inflight)
+
+        local q1_res
+        local co_q1 = coroutine.create(function()
+            q1_res = svc_bounded:get({}, "http://127.0.0.1:9000/q1")
+        end)
+        local ok_q1, tag_q1 = coroutine.resume(co_q1)
+        assert.is_true(ok_q1)
+        assert.are.equal("permit_wait", tag_q1)
+        assert.are.equal(1, svc_bounded:stats().waiters)
+        assert.are.equal(1, #timers)
+        assert.are.equal(150, timers[1].ticks)
+
+        -- 队列已满（max_waiters = 1），第三个请求立即快速失败
+        local r_overloaded = svc_bounded:get({}, "http://127.0.0.1:9000/q2")
+        assert.is_false(r_overloaded.ok)
+        assert.are.equal("http_client_overloaded", r_overloaded.error)
+
+        -- 触发 q1 排队超时：返回 http_client_queue_timeout 且队列位立刻释放
+        timers[1].fn()
+        assert.is_table(q1_res)
+        assert.is_false(q1_res.ok)
+        assert.are.equal("http_client_queue_timeout", q1_res.error)
+        assert.are.equal(0, svc_bounded:stats().waiters)
+
+        -- 释放队列位后新请求可重新入队，并在 s1 完成后获权执行
+        local q3_res
+        local co_q3 = coroutine.create(function()
+            q3_res = svc_bounded:get({}, "http://127.0.0.1:9000/q3")
+        end)
+        assert.is_true(coroutine.resume(co_q3))
+        assert.are.equal(1, svc_bounded:stats().waiters)
+        assert.is_true(coroutine.resume(slow_co))
+        assert.is_true(q3_res.ok)
+        assert.are.equal("after_timeout_ok", q3_res.body)
+        assert.are.equal(0, svc_bounded.inflight)
+        assert.are.equal(0, svc_bounded:stats().waiters)
+
+        -- 6d. max_waiters = 0 时满并发直接快速失败不排队
+        local svc_zero_wait = HttpClient:new()
+        svc_zero_wait:init({
+            deps = { httpc = mock_httpc },
+            config = { max_concurrency = 1, max_waiters = 0 },
+        })
+        local hold_zero_co
+        next_responses = {
+            function()
+                hold_zero_co = coroutine.running()
+                coroutine.yield("zero_io")
+                return 200, "ok"
+            end,
+        }
+        local co_z1 = coroutine.create(function()
+            return svc_zero_wait:get({}, "http://127.0.0.1:9000/z1")
+        end)
+        assert.is_true(coroutine.resume(co_z1))
+        local r_z2 = svc_zero_wait:get({}, "http://127.0.0.1:9000/z2")
+        assert.is_false(r_z2.ok)
+        assert.are.equal("http_client_overloaded", r_z2.error)
+        assert.is_true(coroutine.resume(hold_zero_co))
+        assert.are.equal(0, svc_zero_wait.inflight)
     end)
 
     it("game.payment：两态 claimed->done、未知插入绝不发货、全字段冲突告警、nil 回调绝不误标成功与只读对账", function()

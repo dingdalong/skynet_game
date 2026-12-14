@@ -185,6 +185,39 @@ describe("game_sdk", function()
             })
         end, "http_client.egress_proxy_url")
 
+        -- S-04：拒绝 userinfo @ 绕过、畸形 IPv6 括号、非法端口、CRLF 控制符及非法队列/响应体上限
+        assert.is_false(game_config.is_safe_egress_proxy_url("http://127.0.0.1:80@evil.com/proxy"))
+        assert.is_false(game_config.is_safe_egress_proxy_url("http://[::1]evil.com/proxy"))
+        assert.is_false(game_config.is_safe_egress_proxy_url("http://127.0.0.1:99999/proxy"))
+        assert.is_false(game_config.is_safe_egress_proxy_url("http://127.0.0.1:18080/a\r\nb"))
+        assert.is_true(game_config.is_safe_egress_proxy_url("http://[::1]:18080/proxy"))
+        local s_scheme, s_hp, s_host, s_path = game_config.parse_http_url("http://127.0.0.1:8080?x=1#frag")
+        assert.are.equal("http", s_scheme)
+        assert.are.equal("127.0.0.1:8080", s_hp)
+        assert.are.equal("127.0.0.1", s_host)
+        assert.are.equal("/?x=1", s_path)
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                http_client = { max_waiters = -1 },
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "http_client.max_waiters")
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                http_client = { queue_timeout_sec = 0 },
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "http_client.queue_timeout_sec")
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                http_client = { max_response_bytes = 0 },
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "http_client.max_response_bytes")
+
         assert.error_matches(function()
             game_config.build(defaults, {
                 runtime = { env = "prod" },

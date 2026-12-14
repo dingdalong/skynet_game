@@ -54,7 +54,10 @@ local VALID_AUTH_MODES = {
 
 ---@class game.HttpClientConfig
 ---@field max_concurrency integer
+---@field max_waiters integer
+---@field queue_timeout_sec number
 ---@field default_timeout_sec number
+---@field max_response_bytes integer
 ---@field egress_proxy_url string?
 ---@field allow_unsafe_direct boolean?
 
@@ -129,23 +132,95 @@ function GameConfig.is_private_or_loopback_ip(host)
     return false
 end
 
+---严格解析 HTTP/HTTPS URL（拒绝控制字符、空白、userinfo `@`、非法端口与畸形 IPv6 括号）。
+---配置校验与 `.http_client` 路由共用同一解析入口，防止 `http://127.0.0.1:80@evil.com` 等 SSRF/CRLF 绕过。
+---@param url any
+---@return "http"|"https"? scheme
+---@return string? host_port
+---@return string? host_only
+---@return string? path
+function GameConfig.parse_http_url(url)
+    if type(url) ~= "string" or url == "" then
+        return nil
+    end
+    if url:find("[%z\1-\31\127 \t]") then
+        return nil
+    end
+    local raw_scheme, rest = url:match("^([hH][tT][tT][pP][sS]?)://(.+)$")
+    if not raw_scheme or not rest then
+        return nil
+    end
+    local scheme = raw_scheme:lower()
+    if scheme ~= "http" and scheme ~= "https" then
+        return nil
+    end
+
+    local authority, suffix = rest:match("^([^/?#]+)(.*)$")
+    if not authority or authority == "" then
+        return nil
+    end
+    -- 拒绝 userinfo（user:pass@host），防止内网 IP 校验被 @ 绕过。
+    if authority:find("@", 1, true) then
+        return nil
+    end
+
+    local host_only, port_str
+    if authority:sub(1, 1) == "[" then
+        local ipv6_host, tail = authority:match("^%[([^%]]+)%](.*)$")
+        if not ipv6_host or ipv6_host == "" then
+            return nil
+        end
+        if tail ~= "" then
+            port_str = tail:match("^:(%d+)$")
+            if not port_str then
+                return nil
+            end
+        end
+        host_only = ipv6_host
+    else
+        if authority:find("[%[%]]") then
+            return nil
+        end
+        local colon_pos = authority:find(":", 1, true)
+        if colon_pos then
+            host_only = authority:sub(1, colon_pos - 1)
+            port_str = authority:sub(colon_pos + 1)
+            if host_only == "" or not port_str:match("^%d+$") then
+                return nil
+            end
+        else
+            host_only = authority
+        end
+    end
+
+    if port_str ~= nil then
+        local port_num = math.tointeger(port_str)
+        if not port_num or port_num < 1 or port_num > 65535 then
+            return nil
+        end
+    end
+
+    local hash_pos = suffix:find("#", 1, true)
+    if hash_pos then
+        suffix = suffix:sub(1, hash_pos - 1)
+    end
+    local path
+    if suffix == "" then
+        path = "/"
+    elseif suffix:sub(1, 1) == "?" then
+        path = "/" .. suffix
+    else
+        path = suffix
+    end
+    return scheme, authority, host_only, path
+end
+
 ---判断出口代理 URL 是否为合法的内网/回环字面 IP HTTP 地址（与 `.http_client` 启动校验共用同一规则）。
 ---@param url any
 ---@return boolean
 function GameConfig.is_safe_egress_proxy_url(url)
-    if type(url) ~= "string" then
-        return false
-    end
-    local rest = url:match("^http://(.+)$")
-    if not rest then
-        return false
-    end
-    local host_port = rest:match("^([^/]+)")
-    if not host_port or host_port == "" then
-        return false
-    end
-    local host_only = host_port:match("^%[([^%]]+)%]") or host_port:match("^([^:]+)")
-    if not host_only or host_only == "" then
+    local scheme, _, host_only = GameConfig.parse_http_url(url)
+    if scheme ~= "http" or not host_only then
         return false
     end
     return GameConfig.is_private_or_loopback_ip(host_only)
@@ -305,7 +380,10 @@ function GameConfig.defaults()
     }
     defaults.http_client = {
         max_concurrency = 32,
+        max_waiters = 64,
+        queue_timeout_sec = 2,
         default_timeout_sec = 5,
+        max_response_bytes = 1048576,
         egress_proxy_url = nil,
         allow_unsafe_direct = false,
     }
@@ -361,12 +439,25 @@ function GameConfig.game_env()
 
     local hc_proxy = Loader.env("HTTP_CLIENT_EGRESS_PROXY_URL")
     local hc_max_conc = Loader.env_number("HTTP_CLIENT_MAX_CONCURRENCY")
+    local hc_max_waiters = Loader.env_number("HTTP_CLIENT_MAX_WAITERS")
+    local hc_queue_timeout = Loader.env_number("HTTP_CLIENT_QUEUE_TIMEOUT_SEC")
     local hc_timeout = Loader.env_number("HTTP_CLIENT_TIMEOUT_SEC")
-    if hc_proxy ~= nil or hc_max_conc ~= nil or hc_timeout ~= nil then
+    local hc_max_resp = Loader.env_number("HTTP_CLIENT_MAX_RESPONSE_BYTES")
+    if
+        hc_proxy ~= nil
+        or hc_max_conc ~= nil
+        or hc_max_waiters ~= nil
+        or hc_queue_timeout ~= nil
+        or hc_timeout ~= nil
+        or hc_max_resp ~= nil
+    then
         env.http_client = {
             egress_proxy_url = hc_proxy,
             max_concurrency = hc_max_conc,
+            max_waiters = hc_max_waiters,
+            queue_timeout_sec = hc_queue_timeout,
             default_timeout_sec = hc_timeout,
+            max_response_bytes = hc_max_resp,
         }
     end
 
@@ -489,9 +580,19 @@ local function validate_http_client(hc, env_name)
     if hc.max_concurrency ~= nil then
         Loader.integer_field(hc.max_concurrency, "http_client.max_concurrency", 1)
     end
+    if hc.max_waiters ~= nil then
+        Loader.integer_field(hc.max_waiters, "http_client.max_waiters", 0)
+    end
+    if hc.queue_timeout_sec ~= nil then
+        local qv = non_negative_finite_number(hc.queue_timeout_sec, "http_client.queue_timeout_sec")
+        assert(qv > 0, "服务器配置 http_client.queue_timeout_sec 必须大于 0")
+    end
     if hc.default_timeout_sec ~= nil then
         local v = non_negative_finite_number(hc.default_timeout_sec, "http_client.default_timeout_sec")
         assert(v > 0, "服务器配置 http_client.default_timeout_sec 必须大于 0")
+    end
+    if hc.max_response_bytes ~= nil then
+        Loader.integer_field(hc.max_response_bytes, "http_client.max_response_bytes", 1)
     end
     if hc.egress_proxy_url ~= nil then
         local url = Loader.string_field(hc.egress_proxy_url, "http_client.egress_proxy_url")
