@@ -110,6 +110,7 @@ Agent.commands = {
     broadcast = true,
     kick = true,
     kick_all = true,
+    shutdown_kick = true,
     set_clock_offset = true,
     player_cmd = true,
     player_gm = true,
@@ -963,7 +964,6 @@ function Agent:_unload_expired_player(pid, expected_player)
 
     if expected_player:has_session() then
         expected_player:send_kick(game_error.KICK_IDLE_TIMEOUT, false, "session timeout")
-        expected_player:detach_session()
     end
     if expected_player.state == "online" then
         self:_set_player_state(expected_player, "grace")
@@ -1624,6 +1624,9 @@ end
 ---@param seq integer
 ---@param payload string
 function Agent:client(_, pid, gate_node, gate_service, gate_boot, session_id, msg_id, seq, payload)
+    if self.closing then
+        return
+    end
     -- 严禁在进入 keyed_queue 前产生任何让出，保证单玩家客户端消息严格保序。
     self.queue:run(pid, function()
         local started, scale = clock_start()
@@ -1680,7 +1683,11 @@ end
 ---并行覆盖一批玩家并等待全部完成：空闲玩家同步直跑，繁忙玩家并发 fork 避免串行队头叠加超时。
 ---@param pids string[]
 ---@param fn fun(pid: string)
+---@param pids string[]
+---@param fn fun(pid: string)
+---@return boolean all_ok
 function Agent:_run_players_parallel(pids, fn)
+    local all_ok = true
     local busy_pids = {}
     for i = 1, #pids do
         local pid = pids[i]
@@ -1693,7 +1700,7 @@ function Agent:_run_players_parallel(pids, fn)
         end
     end
     if #busy_pids == 0 then
-        return
+        return all_ok
     end
     local remaining = #busy_pids
     local done_co = coroutine.running()
@@ -1704,6 +1711,7 @@ function Agent:_run_players_parallel(pids, fn)
                 fn(pid)
             end)
             if not ok then
+                all_ok = false
                 log.failure(self.service_name, "parallel_player",
                     string.format("player_id=%s err=%s", pid, tostring(err)))
             end
@@ -1716,6 +1724,7 @@ function Agent:_run_players_parallel(pids, fn)
     if remaining > 0 then
         skynet.wait(done_co)
     end
+    return all_ok
 end
 
 ---@param _ base.CommandContext
@@ -1859,6 +1868,16 @@ function Agent:kick_all(_, reason, fatal, message)
         end
     end)
     return { kicked = kicked }
+end
+
+---关服前停接客并统一踢出在线玩家：设置 `self.closing = true` 拦截跨节点路由的新登录/重连与客户端业务帧，
+---再复用 `kick_all` 向网关下发 `KICK_SERVER_SHUTDOWN`（不等待客户端确认）。普通 GM `kick_all` 不受影响。
+---@param context base.CommandContext
+---@param message string?
+---@return { kicked: integer }
+function Agent:shutdown_kick(context, message)
+    self.closing = true
+    return self:kick_all(context, game_error.KICK_SERVER_SHUTDOWN, false, message or "server shutting down")
 end
 
 ---@param _ base.CommandContext
@@ -2085,9 +2104,37 @@ function Agent:online(_)
 end
 
 ---@param pid string
+---@return boolean
+function Agent:_prepare_shutdown_player(pid)
+    local player = self.players[pid]
+    if not player then
+        return true
+    end
+    local prev = player_call.set_current_player(pid)
+    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+    local _ = _pc_guard
+
+    if player:has_session() then
+        player:send_kick(game_error.KICK_SERVER_SHUTDOWN, false, "server shutting down")
+    end
+    if player.state ~= "unloading" then
+        self:_set_player_state(player, "unloading")
+    end
+    if not player.logged_out then
+        local hooks_ok = player:call_hook("on_logout")
+        player:cancel_all_timers()
+        if not hooks_ok then
+            return false
+        end
+        player.logged_out = true
+    end
+    return true
+end
+
+---@param pid string
 ---@param max_retries integer
 ---@return boolean
-function Agent:_shutdown_one_player(pid, max_retries)
+function Agent:_save_shutdown_player(pid, max_retries)
     return self.queue:run(pid, function()
         local player = self.players[pid]
         if not player then
@@ -2096,19 +2143,6 @@ function Agent:_shutdown_one_player(pid, max_retries)
         local prev = player_call.set_current_player(pid)
         local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
         local _ = _pc_guard
-
-        if player:has_session() then
-            player:send_kick(game_error.KICK_SERVER_SHUTDOWN, false, "server shutting down")
-            player:detach_session()
-        end
-        if player.state ~= "unloading" then
-            self:_set_player_state(player, "unloading")
-        end
-        if not player.logged_out then
-            player:call_hook("on_logout")
-            player.logged_out = true
-            player:cancel_all_timers()
-        end
 
         local ok_save, save_err = false, nil
         for attempt = 1, max_retries do
@@ -2176,48 +2210,81 @@ function Agent:close()
 
     local all_ok = true
     if #pids > 0 then
-        local game_cfg = self.config and self.config.game or {}
-        local concurrency = game_cfg.shutdown_save_concurrency or 16
-        local max_retries = game_cfg.shutdown_save_retries or 3
-        local worker_count = #pids < concurrency and #pids or concurrency
+        -- 第 1 阶段（纯内存 + 网关发包，不碰 DB）：先把本 Agent 全部在线玩家统一踢下线、执行一次 on_logout 并冲刷出站缓冲，
+        -- 避免前面玩家存盘慢或失败导致其余玩家迟迟无法下线；任何下线准备失败均记录失败并阻止当作成功释放。
+        local failed_prepare = {}
+        local parallel_ok = self:_run_players_parallel(pids, function(pid)
+            local ok_prep, prep_ok_or_err = xpcall(self._prepare_shutdown_player, debug.traceback, self, pid)
+            if not ok_prep or prep_ok_or_err ~= true then
+                failed_prepare[pid] = true
+                all_ok = false
+                if not ok_prep then
+                    log.failure(
+                        self.service_name,
+                        "close_prepare",
+                        string.format("player_id=%s err=%s", pid, tostring(prep_ok_or_err))
+                    )
+                end
+            end
+        end)
+        if not parallel_ok then
+            all_ok = false
+        end
+        self:_flush_all_outboxes()
 
-        local next_idx = 1
-        local active = 0
-        local done_co = coroutine.running()
+        local save_pids = {}
+        for i = 1, #pids do
+            if not failed_prepare[pids[i]] then
+                save_pids[#save_pids + 1] = pids[i]
+            end
+        end
 
-        for _ = 1, worker_count do
-            active = active + 1
-            skynet.fork(function()
-                while true do
-                    local idx = next_idx
-                    if idx > #pids then
-                        break
-                    end
-                    next_idx = idx + 1
-                    local ok_run, saved = xpcall(self._shutdown_one_player, debug.traceback, self, pids[idx], max_retries)
-                    if not ok_run or not saved then
-                        all_ok = false
-                        if not ok_run then
-                            log.failure(
-                                self.service_name,
-                                "close_worker",
-                                string.format("player_id=%s err=%s", pids[idx], tostring(saved))
-                            )
+        -- 第 2 阶段（受控并发存盘）：仅对下线准备成功的玩家执行持久化与释放，失败时保留内存对象待人工重试。
+        if #save_pids > 0 then
+            local game_cfg = self.config and self.config.game or {}
+            local concurrency = game_cfg.shutdown_save_concurrency or 16
+            local max_retries = game_cfg.shutdown_save_retries or 3
+            local worker_count = #save_pids < concurrency and #save_pids or concurrency
+
+            local next_idx = 1
+            local active = 0
+            local done_co = coroutine.running()
+
+            for _ = 1, worker_count do
+                active = active + 1
+                skynet.fork(function()
+                    while true do
+                        local idx = next_idx
+                        if idx > #save_pids then
+                            break
+                        end
+                        next_idx = idx + 1
+                        local ok_run, saved =
+                            xpcall(self._save_shutdown_player, debug.traceback, self, save_pids[idx], max_retries)
+                        if not ok_run or not saved then
+                            all_ok = false
+                            if not ok_run then
+                                log.failure(
+                                    self.service_name,
+                                    "close_worker",
+                                    string.format("player_id=%s err=%s", save_pids[idx], tostring(saved))
+                                )
+                            end
                         end
                     end
-                end
-                active = active - 1
-                if active == 0 and done_co ~= nil then
-                    skynet.wakeup(done_co)
-                end
-            end)
-        end
+                    active = active - 1
+                    if active == 0 and done_co ~= nil then
+                        skynet.wakeup(done_co)
+                    end
+                end)
+            end
 
-        if active > 0 then
-            skynet.wait(done_co)
-        end
+            if active > 0 then
+                skynet.wait(done_co)
+            end
 
-        self:_flush_all_outboxes()
+            self:_flush_all_outboxes()
+        end
     end
 
     if all_ok then

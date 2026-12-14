@@ -10,6 +10,7 @@ barrier_dir="$temp_dir/barriers"
 game_pid=
 gate_pid=
 probe_pid=
+proxy_pid=
 password_file="$temp_dir/mongo.password"
 auth_secret_file="$temp_dir/auth.secret"
 admin_secret_file="$temp_dir/admin.secret"
@@ -27,7 +28,7 @@ cleanup() {
             fi
         done
     fi
-    for pid in "$probe_pid" "$gate_pid" "$game_pid"; do
+    for pid in "$probe_pid" "$gate_pid" "$game_pid" "$proxy_pid"; do
         if [ -n "$pid" ]; then
             kill -KILL "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
@@ -85,6 +86,9 @@ start_game() {
     game_log=$2
     session_timeout_sec=${3:-30}
     ring_size=${4:-128}
+    mongo_port_override=${5:-${MONGO_PORT:-27017}}
+    debug_console_port=${6:-}
+    save_interval_override=${7:-}
     mkdir -p "$ctrl_game"
 
     (
@@ -93,7 +97,7 @@ start_game() {
         export NODE_CONTROL_DIR="$ctrl_game"
         export DATA_DIR="$data_dir"
         export MONGO_HOST="${MONGO_HOST:-127.0.0.1}"
-        export MONGO_PORT="${MONGO_PORT:-27017}"
+        export MONGO_PORT="$mongo_port_override"
         export MONGO_ROOT_PASSWORD_FILE="$password_file"
         export REDIS_HOST="${REDIS_HOST:-127.0.0.1}"
         export REDIS_PORT="${REDIS_PORT:-6379}"
@@ -106,6 +110,12 @@ start_game() {
         export GATE_ADDR="127.0.0.1:19001"
         export GAME_SESSION_TIMEOUT_SEC="$session_timeout_sec"
         export GAME_REPLAY_RING_SIZE="$ring_size"
+        if [ -n "$debug_console_port" ]; then
+            export SKYNET_DEBUG_CONSOLE_PORT="$debug_console_port"
+        fi
+        if [ -n "$save_interval_override" ]; then
+            export GAME_SAVE_INTERVAL_SEC="$save_interval_override"
+        fi
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$game_log" 2>&1 &
     game_pid=$!
@@ -149,6 +159,26 @@ start_gate() {
     wait_ready "$gate_pid" "$ctrl_gate/skynet-ready"
 }
 
+wait_exit() {
+    target_pid=$1
+    timeout_tenths=${2:-150}
+    label=$3
+    attempt=0
+    while kill -0 "$target_pid" 2>/dev/null; do
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge "$timeout_tenths" ]; then
+            printf '等待进程退出超时: %s (pid=%s)\n' "$label" "$target_pid" >&2
+            kill -KILL "$target_pid" 2>/dev/null || true
+            wait "$target_pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+    done
+    status=0
+    wait "$target_pid" || status=$?
+    return "$status"
+}
+
 stop_nodes() {
     ctrl_game=$1
     ctrl_gate=$2
@@ -157,14 +187,14 @@ stop_nodes() {
     gate_status=0
     if [ -n "$gate_pid" ]; then
         touch "$ctrl_gate/skynet-stop"
-        wait "$gate_pid" || gate_status=$?
+        wait_exit "$gate_pid" 150 "gate($phase_label)" || gate_status=$?
         gate_pid=
     fi
 
     game_status=0
     if [ -n "$game_pid" ]; then
         touch "$ctrl_game/skynet-stop"
-        wait "$game_pid" || game_status=$?
+        wait_exit "$game_pid" 150 "game($phase_label)" || game_status=$?
         game_pid=
     fi
 
@@ -269,4 +299,81 @@ start_gate "$temp_dir/ctrl-gate-4" "$log_dir/gate-4.log" 5 3 4 256 3 0 2
 run_probe_sync "gate_protections" "FAULT_SUITE_GATE_PROTECT_OK" "$log_dir/probe-gate-protect.log"
 stop_nodes "$temp_dir/ctrl-game-4" "$temp_dir/ctrl-gate-4" "网关实时防护演练"
 
-printf '%s\n' '双节点故障与边界演练通过（gate/game 硬杀重启隔离接管 + 租约到期与静默超时卸载落盘 + 回放环断档与令牌轮换 + 网关超长帧/限流/超时/连接上限 + 真实 MongoDB 并发建号竞态）'
+# Suite 5: 场景 7（B-02 真实 MongoDB 断连下停服存盘失败保活 + 全体玩家先踢下线 + 人工重试补存恢复）
+proxy_block="$barrier_dir/s5_block_mongo"
+proxy_ready="$barrier_dir/s5_proxy_ready"
+python3 "$tests_dir/integration/mongo_fault_proxy.py" 27018 "${MONGO_PORT:-27017}" "$proxy_block" "$proxy_ready" \
+    >"$log_dir/mongo-proxy.log" 2>&1 &
+proxy_pid=$!
+wait_ready "$proxy_pid" "$proxy_ready"
+
+start_game "$temp_dir/ctrl-game-5a" "$log_dir/game-5a.log" 30 128 27018 19212 300
+start_gate "$temp_dir/ctrl-gate-5" "$log_dir/gate-5.log" 1 2
+
+(
+    cd "$tests_dir"
+    export TEST_FAULT_SUITE="shutdown_save_recover"
+    export TEST_GATE_WS_URL="ws://127.0.0.1:19100/ws"
+    export TEST_AUTH_SECRET="$auth_secret"
+    export TEST_ADMIN_SECRET="$admin_secret"
+    export TEST_GAME_ADMIN_HOST="127.0.0.1:19202"
+    export TEST_BARRIER_DIR="$barrier_dir"
+    exec ../skynet_base/3rd/skynet/skynet integration/fault_probe.config
+) >"$log_dir/probe-shutdown-recover.log" 2>&1 &
+probe_pid=$!
+
+wait_barrier "$probe_pid" "$barrier_dir/s5_trigger_fault_shutdown"
+touch "$proxy_block"
+sleep 0.2
+touch "$temp_dir/ctrl-game-5a/skynet-stop"
+
+wait_log_pattern "$game_pid" "$log_dir/game-5a.log" "shutdown_save_failed"
+wait_log_pattern "$game_pid" "$log_dir/game-5a.log" "优雅关服失败"
+
+if [ -f "$temp_dir/ctrl-game-5a/skynet-ready" ]; then
+    printf 'Suite 5 关服开始后未删除 skynet-ready\n' >&2
+    exit 1
+fi
+if ! kill -0 "$game_pid" 2>/dev/null; then
+    printf 'Suite 5 存盘失败后 game 进程提前退出，未保活等待人工重试\n' >&2
+    exit 1
+fi
+
+"$server_dir/skynet_base/deploy/console.sh" status 19212 >"$log_dir/game-5a-status.log"
+grep -q '\.admin .* closed' "$log_dir/game-5a-status.log"
+grep -q '\.login .* closed' "$log_dir/game-5a-status.log"
+grep -q '\.agent_[0-9]* .* failed' "$log_dir/game-5a-status.log"
+grep -q '\.database .* ready' "$log_dir/game-5a-status.log"
+
+# 恢复 MongoDB 连通性，再次写入 skynet-stop 人工重试关服，有限等待退出并断言补存成功以 0 退出。
+rm -f "$proxy_block"
+sleep 0.2
+touch "$temp_dir/ctrl-game-5a/skynet-stop"
+game_retry_status=0
+wait_exit "$game_pid" 150 "game(Suite 5 人工重试关服)" || game_retry_status=$?
+game_pid=
+if [ "$game_retry_status" -ne 0 ]; then
+    printf 'Suite 5 人工重试关服退出码异常: %s\n' "$game_retry_status" >&2
+    exit 1
+fi
+grep -q '清理完成 succeeded=true' "$log_dir/game-5a.log"
+
+kill -TERM "$proxy_pid" 2>/dev/null || true
+wait "$proxy_pid" 2>/dev/null || true
+proxy_pid=
+
+# 重启 game 直连真实 MongoDB，通知探针重新登录核对脏档完整持久化。
+start_game "$temp_dir/ctrl-game-5b" "$log_dir/game-5b.log" 30 128
+printf 'ready\n' >"$barrier_dir/s5_game_restarted.tmp"
+mv "$barrier_dir/s5_game_restarted.tmp" "$barrier_dir/s5_game_restarted"
+
+probe_status=0
+wait "$probe_pid" || probe_status=$?
+probe_pid=
+if [ "$probe_status" -ne 0 ] || ! grep -q "FAULT_SUITE_SHUTDOWN_RECOVER_OK" "$log_dir/probe-shutdown-recover.log"; then
+    cat "$log_dir/probe-shutdown-recover.log" >&2
+    exit 1
+fi
+stop_nodes "$temp_dir/ctrl-game-5b" "$temp_dir/ctrl-gate-5" "停服存盘失败保活与重试演练"
+
+printf '%s\n' '双节点故障与边界演练通过（gate/game 硬杀重启隔离接管 + 租约到期与静默超时卸载落盘 + 回放环断档与令牌轮换 + 网关超长帧/限流/超时/连接上限 + 真实 MongoDB 并发建号竞态 + B-02 停服存盘失败保活与人工重试补存）'

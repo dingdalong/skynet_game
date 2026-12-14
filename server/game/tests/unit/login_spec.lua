@@ -2099,4 +2099,34 @@ describe("login service", function()
             setup_login({ skip_boot_id = true })
         end, "server_meta")
     end)
+
+    it("Login:close 发送关服 shutdown_kick 停接客并踢人，RPC 失败返回 false 允许人工重试", function()
+        local env = setup_login()
+        finally(function()
+            env.scope:restore()
+        end)
+
+        local fail_agent2 = true
+        local orig_select = package.loaded["network.rpc"].select_call
+        package.loaded["network.rpc"].select_call = function(targets, timeout, cmd, ...)
+            local res = orig_select(targets, timeout, cmd, ...)
+            if cmd == "shutdown_kick" and fail_agent2 and res.agent_2 then
+                res.agent_2 = { code = base_error.call_fail }
+            end
+            return res
+        end
+
+        -- 首次关服 agent_2 RPC 失败：Login:close 必须返回 false（允许人工重试），且向本节点全部 Agent 发送 shutdown_kick。
+        local before = #env.select_calls
+        assert.is_false(env.service:close())
+        assert.are.equal(before + 1, #env.select_calls)
+        local kick_call = env.select_calls[#env.select_calls]
+        assert.are.equal("shutdown_kick", kick_call.cmd)
+        assert.same({ agent_1 = ".agent_1", agent_2 = ".agent_2" }, kick_call.targets)
+        assert.are.equal("server shutting down", kick_call.args[1])
+
+        -- 恢复后重试 Login:close 成功返回 true。
+        fail_agent2 = false
+        assert.is_true(env.service:close())
+    end)
 end)

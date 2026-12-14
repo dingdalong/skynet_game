@@ -233,8 +233,41 @@ end
 
 ---@return boolean
 function Login:close()
-    if self.timer then
+    if self.timer and not self.timer.closed then
         self.timer:close(TIMER_CLOSE_WAIT_SEC)
+    end
+    -- 关服已停止受理新登录/重连；在进入逐个 Agent 存盘前，先统一向本节点全部 Agent 发送关服停接客并踢人，
+    -- 同时阻断其他 Game 节点路由过来的登录/重连请求。RPC 明确失败时返回 false，允许人工重试。
+    local agents_per_game = self.config and self.config.topology and self.config.topology.agents_per_game or 0
+    if agents_per_game > 0 then
+        local targets = {}
+        for i = 1, agents_per_game do
+            local svc_name = "agent_" .. i
+            targets[svc_name] = "." .. svc_name
+        end
+        local ok_kick, results = pcall(
+            network_rpc.select_call,
+            targets,
+            GM_FANOUT_TIMEOUT_TICKS,
+            "shutdown_kick",
+            "server shutting down"
+        )
+        if not ok_kick then
+            log.failure("login", "close", "关服通知 Agent 停接客踢人异常 err=" .. tostring(results))
+            return false
+        end
+        local failed = {}
+        for name in pairs(targets) do
+            local item = type(results) == "table" and results[name] or nil
+            if not item or item.code ~= base_error.succ then
+                failed[#failed + 1] = string.format("%s(code=%s)", name, tostring(item and item.code))
+            end
+        end
+        if #failed > 0 then
+            table.sort(failed)
+            log.failure("login", "close", "关服通知 Agent 停接客踢人失败 agents=" .. table.concat(failed, ","))
+            return false
+        end
     end
     datatable.detach()
     clock.detach()

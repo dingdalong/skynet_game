@@ -117,7 +117,8 @@ flowchart LR
 4. **Fail-Closed 加载与租约到期落盘保底**：
    - 已有存档加载时，任一模块 `load()` 抛错，`Player:load()` 立即返回 `false` 拒绝登录，**绝不把残缺对象登记进内存，更不会在后续存盘中覆盖线上好档**。
    - 租约到期（`session_timeout_sec` 无上行消息/心跳）执行 `on_logout` + `flush_save()`；若 `flush_save()` 失败，**绝不驱逐内存玩家**，保持 `player.logged_out = true`（确保 `on_logout` 只触发一次且阻断重连/推送）并在 `min(session_timeout_sec, 5)s` 后由巡检定时器自动重试落盘；若玩家此时发起完整 `LoginReq` 则恢复正常在线。
-   - 优雅停机（`Agent:close()`）向在线玩家发 `KICK_SERVER_SHUTDOWN`，然后以 `shutdown_save_concurrency = 16` 并发、单玩家最多尝试 `shutdown_save_retries = 3` 次。耗尽尝试仍失败时**不销毁内存玩家对象**，保留脏状态（`logged_out = true` 确保重试不重跑 `on_logout` 或业务动作）、写 `shutdown_save_failed` 审计与告警并返回 `false`；后续还需与底座 `Service` / `Node:shutdown()` 退出策略联合验收闭环。
+   - 优雅停机按启动逆序逐个关闭服务：`.admin` 停运维入口 → `.login` 停止受理新登录/重连并在 `Login:close()` 向本节点全部 Agent 发送 `shutdown_kick`（同步置 `self.closing = true` 拦截跨节点路由来的登录/重连与业务帧并广播 `KICK_SERVER_SHUTDOWN` 统一踢人；RPC 明确失败时返回 `false` 允许人工重试）→ 逐个 `Agent:close()` 先执行下线准备（踢出剩余在线玩家、执行一次 `on_logout` 并冲刷缓冲），再以 `shutdown_save_concurrency = 16` 并发、单玩家最多尝试 `shutdown_save_retries = 3` 次执行存盘 → 最后关闭 `.database` 等底层依赖（底座 `Service` 先等待在途命令归零再调用 `instance:close()` 断开连接）。
+   - 任一 `Agent:close()` 存盘耗尽重试仍失败时，**不销毁内存玩家对象**，保留脏状态（`logged_out = true` 确保重试不重跑 `on_logout` 或重复踢人）、写 `shutdown_save_failed` 审计与告警并返回 `false`；底座 `Node:close()` 立即停止关闭后续依赖（`.database` 等保持 `ready`）且 `Node:shutdown()` 保持进程存活、不调用 `os.exit(1)`，同时撤销 `skynet-ready` 就绪标记；待人工修复依赖后再次写入 `skynet-stop` 或执行 `console.sh stop`，跳过已关闭服务从失败处继续补存直至全部关闭并以 `0` 退出。
 5. **漏标脏开发环境自检（`game.save_data_check`）**：
    - 开启 `game.save_data_check = true`（环境变量 `GAME_SAVE_DATA_CHECK=1`）后，系统会记录每个模块最近一次落盘快照；卸载前 `check_unsaved_mutations()` 深度比对当前 `dump()` 与上次落盘快照，若数据已变但未标脏则输出告警日志，帮助开发期第一时间定位漏调 `self:mark_dirty()`。
 

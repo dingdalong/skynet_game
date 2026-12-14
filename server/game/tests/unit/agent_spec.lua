@@ -1115,6 +1115,25 @@ describe("agent service", function()
         assert.is_true(family_names["agent_saves_total"])
 
         -- 停机存盘：100001 失败、100002 成功落盘；100001 不销毁内存对象、保留脏状态与失败审计告警，恢复后可幂等重试落盘
+        -- 同时验证：即使并发度为 1 且首位玩家 100001 存盘失败，全体玩家（含 100002）都必须在首次落盘前先完成踢人下线。
+        env.service.config.game.shutdown_save_concurrency = 1
+        local events = {}
+        local orig_send_kick = env.service.send_kick
+        env.service.send_kick = function(self_agent, ...)
+            events[#events + 1] = "kick:" .. tostring(select(4, ...))
+            return orig_send_kick(self_agent, ...)
+        end
+        local orig_flush_1 = env.service.players["100001"].flush_save
+        env.service.players["100001"].flush_save = function(self_p, ...)
+            events[#events + 1] = "save:100001"
+            return orig_flush_1(self_p, ...)
+        end
+        local orig_flush_2 = env.service.players["100002"].flush_save
+        env.service.players["100002"].flush_save = function(self_p, ...)
+            events[#events + 1] = "save:100002"
+            return orig_flush_2(self_p, ...)
+        end
+
         local logout_calls = 0
         local orig_logout = env.service.players["100001"].modules.demo.on_logout
         env.service.players["100001"].modules.demo.on_logout = function(self_mod)
@@ -1125,6 +1144,10 @@ describe("agent service", function()
         env.fail_save_pids["100001"] = true
         local close_ok = env.service:close()
         assert.is_false(close_ok)
+        -- 两个在线玩家的踢人必须全部发生在第一次 DB 存盘之前。
+        assert.are.equal("kick:4", events[1])
+        assert.are.equal("kick:3", events[2])
+        assert.are.equal("save:100001", events[3])
         assert.are.equal(22, env.db_players["100002"].modules.demo.echo_count)
         assert.is_nil(env.service.players["100002"])
         assert.are.equal(1, env.service:online({}).loaded)
@@ -1141,13 +1164,15 @@ describe("agent service", function()
         end
         assert.is_true(saw_shutdown_audit)
 
-        -- DB 恢复后重试 Agent:close()：不再重复触发 on_logout，仅完成脏数据落盘并释放玩家对象
+        -- DB 恢复后重试 Agent:close()：不再重复踢人或触发 on_logout，仅完成脏数据落盘并释放玩家对象
+        local kicks_before_retry = #env.gate_events
         env.fail_save_pids["100001"] = nil
         local close_retry_ok = env.service:close()
         assert.is_true(close_retry_ok)
         assert.are.equal(11, env.db_players["100001"].modules.demo.echo_count)
         assert.are.equal(0, env.service:online({}).loaded)
         assert.are.equal(1, logout_calls)
+        assert.are.equal(kicks_before_retry, #env.gate_events)
     end)
 
     it("客户端 GmReq 权限门控（默认 403、is_gm/client_enabled 放行、严禁服级 GM 转发）与审计", function()
@@ -3192,5 +3217,108 @@ describe("agent service", function()
         assert.are.equal(3, p.head_sid)
         env.service.timer:advance(5)
         assert.are.equal(1, timer_fired)
+    end)
+
+    it("shutdown_kick 同步置 closing 拦截新登录与重连，普通 GM kick_all 不受影响，且下线准备异常不吞错", function()
+        local env = setup_agent()
+        finally(function()
+            env.scope:restore()
+        end)
+
+        -- 1. 普通 GM kick_all：踢出在线玩家，但不置 self.closing，后续仍可正常登录。
+        assert.is_true(env.service:login({}, {
+            player_id = "500001",
+            account = "gm_kick_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 1,
+            seq = 1,
+        }).ok)
+        env.send_ready("500001", 1, 2)
+        local gm_res = env.service:kick_all({}, game_error.KICK_ADMIN, true, "gm maint")
+        assert.are.equal(1, gm_res.kicked)
+        assert.is_false(env.service.closing)
+
+        assert.is_true(env.service:login({}, {
+            player_id = "500001",
+            account = "gm_kick_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 2,
+            seq = 1,
+        }).ok)
+        env.send_ready("500001", 2, 2)
+        local token_500001 = env.service.players["500001"].resume_token
+
+        assert.is_true(env.service:login({}, {
+            player_id = "500002",
+            account = "healthy_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 3,
+            seq = 1,
+        }).ok)
+        env.send_ready("500002", 3, 2)
+        env.service.players["500002"].modules.demo.echo_count = 7
+        env.service.players["500002"].modules.demo:mark_dirty()
+
+        -- 2. 关服专用 shutdown_kick：置 self.closing=true 并踢人，拦截跨节点路由过来的新登录与重连。
+        env.clear_events()
+        local sk_res = env.service:shutdown_kick({}, "server shutting down")
+        assert.are.equal(2, sk_res.kicked)
+        assert.is_true(env.service.closing)
+
+        local late_login = env.service:login({}, {
+            player_id = "500003",
+            account = "late_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 4,
+            seq = 1,
+        })
+        assert.is_false(late_login.ok)
+        assert.are.equal(game_error.SERVER_BUSY, late_login.code)
+
+        local late_reconn = env.service:reconnect({}, {
+            player_id = "500001",
+            resume_token = token_500001,
+            last_sid = 0,
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 5,
+            seq = 1,
+        })
+        assert.is_false(late_reconn.ok)
+        assert.are.equal(game_error.SERVER_BUSY, late_reconn.code)
+
+        -- 3. 下线准备阶段（on_logout）抛错不得吞掉当作成功：保留异常玩家并返回 false，同时正常玩家仍完成落盘释放。
+        local fail_prepare = true
+        local orig_logout = env.service.players["500001"].modules.demo.on_logout
+        env.service.players["500001"].modules.demo.on_logout = function(self_mod)
+            if fail_prepare then
+                error("prepare_boom", 0)
+            end
+            return orig_logout(self_mod)
+        end
+
+        assert.is_false(env.service:close())
+        assert.is_not_nil(env.service.players["500001"])
+        assert.is_nil(env.service.players["500002"])
+        assert.are.equal(7, env.db_players["500002"].modules.demo.echo_count)
+
+        -- 修复异常原因后重试 Agent:close() 成功完成收尾。
+        fail_prepare = false
+        assert.is_true(env.service:close())
+        assert.is_nil(env.service.players["500001"])
     end)
 end)

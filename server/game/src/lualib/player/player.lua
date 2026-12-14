@@ -915,7 +915,9 @@ end
 ---按注册顺序调用所有模块的生命周期钩子（单模块异常隔离，不中断其余模块）。
 ---@param hook_name string
 ---@param ... any
+---@return boolean all_ok
 function Player:call_hook(hook_name, ...)
+    local all_ok = true
     for i = 1, #self.registry.order do
         local name = self.registry.order[i].name
         local mod = self.modules[name]
@@ -923,6 +925,7 @@ function Player:call_hook(hook_name, ...)
         if type(fn) == "function" then
             local ok, err = xpcall(fn, debug.traceback, mod, ...)
             if not ok then
+                all_ok = false
                 log.failure(
                     "player",
                     hook_name,
@@ -931,6 +934,7 @@ function Player:call_hook(hook_name, ...)
             end
         end
     end
+    return all_ok
 end
 
 ---O(1) 逻辑跨天/跨周检查；若跨天则触发全部模块 `on_new_day` 并向在线客户端推送 `NewDayPush`。

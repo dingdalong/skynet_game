@@ -743,6 +743,106 @@ local function run_gate_protections(ws_url)
     io.stderr:flush()
 end
 
+---场景 7（B-02 真实 MongoDB 停服存盘失败保活 + 全体玩家先踢下线 + 人工重试补存恢复）：
+---1. 两名玩家登录、Ready 并制造未落盘脏状态（Echo 计数分别为 3 与 4）；
+---2. 外壳阻断 MongoDB 并触发真实 skynet-stop：验证两名玩家立即收到 KICK_SERVER_SHUTDOWN 下线，
+---   game 因存盘失败保留内存脏档与 .database 存活不强退；
+---3. 外壳恢复 MongoDB 并再次触发 skynet-stop：game 补存并 exit(0)；
+---4. 重启 game 后两名玩家重新登录并再发一次 Echo，验证计数连续（4 与 5），未发生丢档或回档。
+---@param ws_url string
+---@param auth_secret string
+---@param barrier_dir string
+local function run_shutdown_save_recover(ws_url, auth_secret, barrier_dir)
+    local client_a = GameClient:new({ url = ws_url })
+    local client_b = GameClient:new({ url = ws_url })
+
+    local ok, err = xpcall(function()
+        local expire = os.time() + 240
+        local token_a = auth.sign_hmac("fault_s5_alice", expire, auth_secret)
+        local token_b = auth.sign_hmac("fault_s5_bob", expire, auth_secret)
+
+        client_a:connect()
+        local lf_a = assert(client_a:login(token_a, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "s5-a", channel = "fault" },
+        }))
+        support.equal(lf_a.code, game_error.OK, "S5 Client A 登录应成功")
+        support.equal(assert(client_a:ready()).code, game_error.OK, "S5 Client A Ready 应成功")
+
+        client_b:connect()
+        local lf_b = assert(client_b:login(token_b, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "s5-b", channel = "fault" },
+        }))
+        support.equal(lf_b.code, game_error.OK, "S5 Client B 登录应成功")
+        support.equal(assert(client_b:ready()).code, game_error.OK, "S5 Client B Ready 应成功")
+
+        for i = 1, 3 do
+            local ef, er = assert(client_a:request("EchoReq", { message = "s5-a-" .. i }))
+            support.equal(ef.code, game_error.OK)
+            support.equal(er.count, i)
+        end
+        for i = 1, 4 do
+            local ef, er = assert(client_b:request("EchoReq", { message = "s5-b-" .. i }))
+            support.equal(ef.code, game_error.OK)
+            support.equal(er.count, i)
+        end
+
+        -- 通知外壳切断 MongoDB 并向 game 发出首次 skynet-stop。
+        write_barrier(barrier_dir, "s5_trigger_fault_shutdown")
+
+        -- 即使 DB 已断且停机存盘会失败，全体在线玩家也必须第一时间收到 KICK_SERVER_SHUTDOWN 并下线。
+        local kick_a, kick_a_err = client_a:wait_push("KickPush", 500)
+        assert(kick_a ~= nil, "S5 Client A 应在关服时收到 KickPush: " .. tostring(kick_a_err))
+        support.equal(kick_a.body.reason, game_error.KICK_SERVER_SHUTDOWN, "S5 Client A 应收到 KICK_SERVER_SHUTDOWN")
+        support.equal(kick_a.body.fatal, false, "S5 KICK_SERVER_SHUTDOWN 应为可重连非致命踢人")
+        assert(client_a:wait_close(500), "S5 Client A 收到踢人后应断连")
+
+        local kick_b, kick_b_err = client_b:wait_push("KickPush", 500)
+        assert(kick_b ~= nil, "S5 Client B 应在关服时收到 KickPush: " .. tostring(kick_b_err))
+        support.equal(kick_b.body.reason, game_error.KICK_SERVER_SHUTDOWN, "S5 Client B 应收到 KICK_SERVER_SHUTDOWN")
+        support.equal(kick_b.body.fatal, false, "S5 KICK_SERVER_SHUTDOWN 应为可重连非致命踢人")
+        assert(client_b:wait_close(500), "S5 Client B 收到踢人后应断连")
+
+        -- 等待外壳完成：核验 game 存活与 .database ready → 恢复 MongoDB → 再次 skynet-stop 正常 exit(0) → 重启 game。
+        wait_barrier(barrier_dir, "s5_game_restarted", 2000)
+
+        -- 重启后重新登录并再各发 1 次 Echo，核对内存脏状态已完整持久化（3->4，4->5）。
+        local client_a2 = GameClient:new({ url = ws_url })
+        local client_b2 = GameClient:new({ url = ws_url })
+        local ok2, err2 = xpcall(function()
+            local rf_a = assert(login_with_retry_after_restart(client_a2, ws_url, token_a, {
+                client_version = "1.0.0",
+                client_info = { platform = "test", device_id = "s5-a2", channel = "fault" },
+            }, 1500))
+            support.equal(rf_a.code, game_error.OK, "S5 重启后 Client A 登录应成功")
+            support.equal(assert(client_a2:ready()).code, game_error.OK)
+            local ef_a, er_a = assert(client_a2:request("EchoReq", { message = "s5-a-after" }))
+            support.equal(ef_a.code, game_error.OK)
+            support.equal(er_a.count, 4, "S5 重启后 Client A 计数应从 3 续到 4（停服脏档未丢失）")
+
+            local rf_b = assert(login_with_retry_after_restart(client_b2, ws_url, token_b, {
+                client_version = "1.0.0",
+                client_info = { platform = "test", device_id = "s5-b2", channel = "fault" },
+            }, 1500))
+            support.equal(rf_b.code, game_error.OK, "S5 重启后 Client B 登录应成功")
+            support.equal(assert(client_b2:ready()).code, game_error.OK)
+            local ef_b, er_b = assert(client_b2:request("EchoReq", { message = "s5-b-after" }))
+            support.equal(ef_b.code, game_error.OK)
+            support.equal(er_b.count, 5, "S5 重启后 Client B 计数应从 4 续到 5（停服脏档未丢失）")
+        end, debug.traceback)
+        client_a2:close()
+        client_b2:close()
+        assert(ok2, err2)
+    end, debug.traceback)
+
+    client_a:close()
+    client_b:close()
+    assert(ok, err)
+    io.stderr:write("FAULT_SUITE_SHUTDOWN_RECOVER_OK\n")
+    io.stderr:flush()
+end
+
 skynet.start(function()
     local ok, failure = xpcall(function()
         local suite = assert(os.getenv("TEST_FAULT_SUITE"), "缺少 TEST_FAULT_SUITE")
@@ -765,6 +865,9 @@ skynet.start(function()
             run_replay_ring(ws_url, auth_secret, admin_secret, game_admin_host)
         elseif suite == "gate_protections" then
             run_gate_protections(ws_url)
+        elseif suite == "shutdown_save_recover" then
+            assert(type(barrier_dir) == "string" and barrier_dir ~= "", "shutdown_save_recover 缺少 TEST_BARRIER_DIR")
+            run_shutdown_save_recover(ws_url, auth_secret, barrier_dir)
         else
             error("未知 TEST_FAULT_SUITE: " .. tostring(suite))
         end
