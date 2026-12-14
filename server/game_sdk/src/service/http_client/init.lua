@@ -6,10 +6,8 @@ local Metrics = require("helper.metrics")
 local game_config = require("game.config")
 
 local DEFAULT_MAX_CONCURRENCY = 32
-local DEFAULT_MAX_WAITERS = 64
-local DEFAULT_QUEUE_TIMEOUT_SEC = 2
 local DEFAULT_TIMEOUT_SEC = 5
-local DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
+local MAX_RESPONSE_BYTES = 1024 * 1024
 local DEFAULT_MAX_RETRIES = 2
 local RETRY_BACKOFF_TICKS = 10
 
@@ -25,8 +23,6 @@ local IDEMPOTENT_METHODS = {
 ---@field headers table<string, string>? 可选请求头
 ---@field body string? 请求体原文
 ---@field timeout_sec number? 单次请求超时秒数（默认 `5`）
----@field queue_timeout_sec number? 排队等待许可超时秒数（默认取 `min(queue_timeout_sec, timeout_sec)`）
----@field max_response_bytes integer? 单次请求响应体字节上限（不可超过服务级上限）
 ---@field idempotent boolean? 是否幂等允许重试（GET/HEAD 默认 `true`，POST 等默认 `false`）
 ---@field max_retries integer? 失败重试次数（仅当 `idempotent == true` 生效，上限 `2`）
 
@@ -39,11 +35,8 @@ local IDEMPOTENT_METHODS = {
 ---@field via_proxy boolean? 是否经 Sidecar 出口代理发出
 
 ---@class game_sdk.HttpClientConfig
----@field max_concurrency integer?
----@field max_waiters integer? 满并发时允许排队的最大请求数（`0` 表示直接快速失败，默认 `64`）
----@field queue_timeout_sec number? 排队等待并发许可的超时秒数（默认 `2`）
+---@field max_concurrency integer? 最大在途并发数（默认 `32`，满并发立即快速失败 `http_client_overloaded`）
 ---@field default_timeout_sec number?
----@field max_response_bytes integer? 响应体字节上限（默认 1 MiB）
 ---@field egress_proxy_url string? 本机 Sidecar 出口代理基址（如 `"http://127.0.0.1:18080"`），用于所有公网 HTTPS/域名请求（规避 SB-005）
 ---@field allow_unsafe_direct boolean? 仅限开发/测试显式放开直连（默认 `false`）
 
@@ -51,28 +44,21 @@ local IDEMPOTENT_METHODS = {
 ---@field httpc table? 替换 `http.httpc`（单测用）
 ---@field cfg table?
 ---@field sleep_fn (fun(ticks: integer))?
----@field timeout_fn (fun(ticks: integer, fn: fun()))?
-
----@class game_sdk.HttpClientWaiter
----@field co thread
----@field state "waiting"|"granted"|"timed_out"|"closing"
 
 ---@class game_sdk.HttpClientService
 ---@field new fun(self: game_sdk.HttpClientService): game_sdk.HttpClientService
 ---@field max_concurrency integer
----@field max_waiters integer
----@field queue_timeout_sec number
 ---@field default_timeout_sec number
----@field max_response_bytes integer
 ---@field egress_proxy_url string?
 ---@field allow_unsafe_direct boolean
 ---@field closing boolean
 ---@field inflight integer
----@field waiters game_sdk.HttpClientWaiter[]
 ---@field requests_total integer
 ---@field errors_total integer
 ---@field _deps game_sdk.HttpClientDeps
 local HttpClient = class()
+
+HttpClient.MAX_RESPONSE_BYTES = MAX_RESPONSE_BYTES
 
 HttpClient.commands = {
     request = true,
@@ -129,15 +115,11 @@ end
 
 function HttpClient:ctor()
     self.max_concurrency = DEFAULT_MAX_CONCURRENCY
-    self.max_waiters = DEFAULT_MAX_WAITERS
-    self.queue_timeout_sec = DEFAULT_QUEUE_TIMEOUT_SEC
     self.default_timeout_sec = DEFAULT_TIMEOUT_SEC
-    self.max_response_bytes = DEFAULT_MAX_RESPONSE_BYTES
     self.egress_proxy_url = nil
     self.allow_unsafe_direct = false
     self.closing = false
     self.inflight = 0
-    self.waiters = {}
     self.requests_total = 0
     self.errors_total = 0
     self._deps = {}
@@ -158,11 +140,7 @@ function HttpClient:init(params)
         or {}
 
     self.max_concurrency = hc_cfg.max_concurrency ~= nil and hc_cfg.max_concurrency or DEFAULT_MAX_CONCURRENCY
-    self.max_waiters = hc_cfg.max_waiters ~= nil and hc_cfg.max_waiters or DEFAULT_MAX_WAITERS
-    self.queue_timeout_sec = hc_cfg.queue_timeout_sec ~= nil and hc_cfg.queue_timeout_sec or DEFAULT_QUEUE_TIMEOUT_SEC
     self.default_timeout_sec = hc_cfg.default_timeout_sec ~= nil and hc_cfg.default_timeout_sec or DEFAULT_TIMEOUT_SEC
-    self.max_response_bytes = hc_cfg.max_response_bytes ~= nil and hc_cfg.max_response_bytes or
-    DEFAULT_MAX_RESPONSE_BYTES
     self.egress_proxy_url = hc_cfg.egress_proxy_url
     self.allow_unsafe_direct = hc_cfg.allow_unsafe_direct == true
 
@@ -171,18 +149,7 @@ function HttpClient:init(params)
         self.max_concurrency >= 1,
         "http_client.max_concurrency 必须是正整数"
     )
-    assert(
-        type(self.max_waiters) == "number" and math.type(self.max_waiters) == "integer" and
-        self.max_waiters >= 0,
-        "http_client.max_waiters 必须是非负整数"
-    )
-    assert(is_positive_finite(self.queue_timeout_sec), "http_client.queue_timeout_sec 必须是有限正数")
     assert(is_positive_finite(self.default_timeout_sec), "http_client.default_timeout_sec 必须是有限正数")
-    assert(
-        type(self.max_response_bytes) == "number" and math.type(self.max_response_bytes) == "integer" and
-        self.max_response_bytes >= 1,
-        "http_client.max_response_bytes 必须是正整数"
-    )
     if self.egress_proxy_url ~= nil then
         assert(
             game_config.is_safe_egress_proxy_url(self.egress_proxy_url),
@@ -200,10 +167,8 @@ function HttpClient:init(params)
     log.info(
         "http_client",
         "init",
-        "出站 HTTP 服务已就绪 max_concurrency=%d max_waiters=%d max_response_bytes=%d proxy=%s",
+        "出站 HTTP 服务已就绪 max_concurrency=%d proxy=%s",
         self.max_concurrency,
-        self.max_waiters,
-        self.max_response_bytes,
         tostring(self.egress_proxy_url or "none")
     )
 end
@@ -213,73 +178,20 @@ function HttpClient:_httpc()
     return self._deps.httpc or require("http.httpc")
 end
 
----@param target game_sdk.HttpClientWaiter
-function HttpClient:_remove_waiter(target)
-    for i = 1, #self.waiters do
-        if self.waiters[i] == target then
-            table.remove(self.waiters, i)
-            return
-        end
-    end
-end
-
----@param wait_timeout_sec number
 ---@return table? guard
 ---@return string? err
-function HttpClient:_acquire_permit(wait_timeout_sec)
+function HttpClient:_acquire_permit()
     if self.closing then
         return nil, "http_client_closing"
     end
-    if self.inflight < self.max_concurrency then
-        self.inflight = self.inflight + 1
-        return setmetatable({ owner = self }, PERMIT_GUARD_MT), nil
-    end
-    if #self.waiters >= self.max_waiters then
+    if self.inflight >= self.max_concurrency then
         return nil, "http_client_overloaded"
     end
-
-    local co = coroutine.running()
-    ---@type game_sdk.HttpClientWaiter
-    local waiter = { co = co, state = "waiting" }
-    self.waiters[#self.waiters + 1] = waiter
-
-    local timeout_fn = self._deps.timeout_fn or skynet.timeout
-    if is_positive_finite(wait_timeout_sec) and type(timeout_fn) == "function" then
-        local ticks = math.max(1, math.floor(wait_timeout_sec * 100 + 0.5))
-        timeout_fn(ticks, function()
-            if waiter.state == "waiting" then
-                waiter.state = "timed_out"
-                self:_remove_waiter(waiter)
-                skynet.wakeup(co)
-            end
-        end)
-    end
-
-    skynet.wait(co)
-    if waiter.state == "granted" then
-        if self.closing then
-            self:_release_permit()
-            return nil, "http_client_closing"
-        end
-        return setmetatable({ owner = self }, PERMIT_GUARD_MT), nil
-    end
-    if self.closing or waiter.state == "closing" then
-        return nil, "http_client_closing"
-    end
-    return nil, "http_client_queue_timeout"
+    self.inflight = self.inflight + 1
+    return setmetatable({ owner = self }, PERMIT_GUARD_MT), nil
 end
 
 function HttpClient:_release_permit()
-    if not self.closing then
-        while #self.waiters > 0 do
-            local next_waiter = table.remove(self.waiters, 1)
-            if next_waiter.state == "waiting" then
-                next_waiter.state = "granted"
-                skynet.wakeup(next_waiter.co)
-                return
-            end
-        end
-    end
     if self.inflight > 0 then
         self.inflight = self.inflight - 1
     end
@@ -340,13 +252,12 @@ end
 ---@param headers table<string, string>
 ---@param body string?
 ---@param timeout_sec number
----@param max_response_bytes integer
 ---@return boolean ok
 ---@return integer? status
 ---@return string? resp_body
 ---@return table? resp_headers
 ---@return string? err
-function HttpClient:_do_once(method, target_host, target_uri, headers, body, timeout_sec, max_response_bytes)
+function HttpClient:_do_once(method, target_host, target_uri, headers, body, timeout_sec)
     local httpc = self:_httpc()
     local resp_headers = {}
     local ticks = math.max(1, math.floor(timeout_sec * 100 + 0.5))
@@ -357,15 +268,16 @@ function HttpClient:_do_once(method, target_host, target_uri, headers, body, tim
         return false, nil, nil, nil, tostring(status)
     end
     local num_status = tonumber(status)
+    -- 读取完成后的大小守卫：仅防止异常大响应体继续经 RPC 传递与 JSON 解析，不限制底层 httpc 接收过程的内存占用。
     local raw_cl = resp_headers["content-length"]
     local declared_len = type(raw_cl) == "string" and math.tointeger(raw_cl:gsub("^%s*(.-)%s*$", "%1")) or nil
-    if (declared_len and declared_len > max_response_bytes) or (type(resp_body) == "string" and #resp_body > max_response_bytes) then
+    if (declared_len and declared_len > MAX_RESPONSE_BYTES) or (type(resp_body) == "string" and #resp_body > MAX_RESPONSE_BYTES) then
         return false, num_status, nil, resp_headers, "response_too_large"
     end
     return true, num_status, resp_body, resp_headers, nil
 end
 
----发送一次受并发上限、有界排队、超时、响应体大小限制、SB-005 路由约束与幂等重试保护的出站 HTTP 请求。
+---发送一次受并发上限（满载快速失败）、超时、读后响应大小检查、SB-005 路由约束与幂等重试保护的出站 HTTP 请求。
 ---@param _ base.CommandContext?
 ---@param req game_sdk.HttpClientRequest
 ---@return game_sdk.HttpClientResponse
@@ -381,17 +293,6 @@ function HttpClient:request(_, req)
 
     local method = string.upper(type(req.method) == "string" and req.method ~= "" and req.method or "GET")
     local timeout_sec = is_positive_finite(req.timeout_sec) and req.timeout_sec or self.default_timeout_sec
-    local req_queue_timeout = is_positive_finite(req.queue_timeout_sec) and req.queue_timeout_sec or
-    self.queue_timeout_sec
-    local wait_timeout_sec = math.min(req_queue_timeout, timeout_sec)
-    local max_response_bytes = self.max_response_bytes
-    if
-        type(req.max_response_bytes) == "number"
-        and math.type(req.max_response_bytes) == "integer"
-        and req.max_response_bytes >= 1
-    then
-        max_response_bytes = math.min(req.max_response_bytes, self.max_response_bytes)
-    end
     local is_idempotent = req.idempotent
     if is_idempotent == nil then
         is_idempotent = IDEMPOTENT_METHODS[method] == true
@@ -409,7 +310,7 @@ function HttpClient:request(_, req)
     end
 
     self.requests_total = self.requests_total + 1
-    local _permit <close>, permit_err = self:_acquire_permit(wait_timeout_sec)
+    local _permit <close>, permit_err = self:_acquire_permit()
     if _permit == nil then
         self.errors_total = self.errors_total + 1
         return { ok = false, error = permit_err or "http_client_closing", via_proxy = via_proxy }
@@ -430,8 +331,7 @@ function HttpClient:request(_, req)
             assert(target_uri),
             assert(final_headers),
             req.body,
-            timeout_sec,
-            max_response_bytes
+            timeout_sec
         )
         if err == "response_too_large" then
             self.errors_total = self.errors_total + 1
@@ -517,10 +417,7 @@ end
 function HttpClient:stats(_)
     return {
         inflight = self.inflight,
-        waiters = #self.waiters,
         max_concurrency = self.max_concurrency,
-        max_waiters = self.max_waiters,
-        max_response_bytes = self.max_response_bytes,
         requests_total = self.requests_total,
         errors_total = self.errors_total,
         egress_proxy_url = self.egress_proxy_url,
@@ -530,17 +427,6 @@ end
 ---@return boolean
 function HttpClient:close()
     self.closing = true
-    local waiters = self.waiters
-    if #waiters > 0 then
-        self.waiters = {}
-        for i = 1, #waiters do
-            local waiter = waiters[i]
-            if waiter.state == "waiting" then
-                waiter.state = "closing"
-                skynet.wakeup(waiter.co)
-            end
-        end
-    end
     return true
 end
 

@@ -54,10 +54,7 @@ local VALID_AUTH_MODES = {
 
 ---@class game.HttpClientConfig
 ---@field max_concurrency integer
----@field max_waiters integer
----@field queue_timeout_sec number
 ---@field default_timeout_sec number
----@field max_response_bytes integer
 ---@field egress_proxy_url string?
 ---@field allow_unsafe_direct boolean?
 
@@ -380,10 +377,7 @@ function GameConfig.defaults()
     }
     defaults.http_client = {
         max_concurrency = 32,
-        max_waiters = 64,
-        queue_timeout_sec = 2,
         default_timeout_sec = 5,
-        max_response_bytes = 1048576,
         egress_proxy_url = nil,
         allow_unsafe_direct = false,
     }
@@ -439,25 +433,12 @@ function GameConfig.game_env()
 
     local hc_proxy = Loader.env("HTTP_CLIENT_EGRESS_PROXY_URL")
     local hc_max_conc = Loader.env_number("HTTP_CLIENT_MAX_CONCURRENCY")
-    local hc_max_waiters = Loader.env_number("HTTP_CLIENT_MAX_WAITERS")
-    local hc_queue_timeout = Loader.env_number("HTTP_CLIENT_QUEUE_TIMEOUT_SEC")
     local hc_timeout = Loader.env_number("HTTP_CLIENT_TIMEOUT_SEC")
-    local hc_max_resp = Loader.env_number("HTTP_CLIENT_MAX_RESPONSE_BYTES")
-    if
-        hc_proxy ~= nil
-        or hc_max_conc ~= nil
-        or hc_max_waiters ~= nil
-        or hc_queue_timeout ~= nil
-        or hc_timeout ~= nil
-        or hc_max_resp ~= nil
-    then
+    if hc_proxy ~= nil or hc_max_conc ~= nil or hc_timeout ~= nil then
         env.http_client = {
             egress_proxy_url = hc_proxy,
             max_concurrency = hc_max_conc,
-            max_waiters = hc_max_waiters,
-            queue_timeout_sec = hc_queue_timeout,
             default_timeout_sec = hc_timeout,
-            max_response_bytes = hc_max_resp,
         }
     end
 
@@ -580,19 +561,9 @@ local function validate_http_client(hc, env_name)
     if hc.max_concurrency ~= nil then
         Loader.integer_field(hc.max_concurrency, "http_client.max_concurrency", 1)
     end
-    if hc.max_waiters ~= nil then
-        Loader.integer_field(hc.max_waiters, "http_client.max_waiters", 0)
-    end
-    if hc.queue_timeout_sec ~= nil then
-        local qv = non_negative_finite_number(hc.queue_timeout_sec, "http_client.queue_timeout_sec")
-        assert(qv > 0, "服务器配置 http_client.queue_timeout_sec 必须大于 0")
-    end
     if hc.default_timeout_sec ~= nil then
         local v = non_negative_finite_number(hc.default_timeout_sec, "http_client.default_timeout_sec")
         assert(v > 0, "服务器配置 http_client.default_timeout_sec 必须大于 0")
-    end
-    if hc.max_response_bytes ~= nil then
-        Loader.integer_field(hc.max_response_bytes, "http_client.max_response_bytes", 1)
     end
     if hc.egress_proxy_url ~= nil then
         local url = Loader.string_field(hc.egress_proxy_url, "http_client.egress_proxy_url")

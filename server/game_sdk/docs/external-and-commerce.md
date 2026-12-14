@@ -20,8 +20,10 @@
 
 - **SB-005 路由约束**：
   - **内网/回环 IP HTTP**（`127.0.0.1` / `10.x` / `172.16-31.x` / `192.168.x` / `::1`）：可直连（例如内部风控中台、支付网关内网接口）；
-  - **公网 HTTPS 或域名请求**：默认拒绝直连（规避 Skynet `ltls.c` 不校证书与 `socket_server.c` 网络线程同步 DNS 阻塞），通过配置 `http_client.egress_proxy_url = "http://127.0.0.1:18080/..."`（配置校验与服务启动共用 `game.config.parse_http_url` 严格解析，拒绝 `localhost` 等域名、userinfo `@`、非法端口、畸形 IPv6 括号与控制符/CRLF；支持环境变量 `HTTP_CLIENT_EGRESS_PROXY_URL` / `HTTP_CLIENT_MAX_CONCURRENCY` / `HTTP_CLIENT_MAX_WAITERS` / `HTTP_CLIENT_QUEUE_TIMEOUT_SEC` / `HTTP_CLIENT_TIMEOUT_SEC` / `HTTP_CLIENT_MAX_RESPONSE_BYTES`）转交本机 Sidecar 出口代理（去重覆盖 `x-target-url` 请求头）负责 TLS 证书校验、HTTP/2 连接池与异步 DNS；**`prod` 环境配置校验强制禁止 `http_client.allow_unsafe_direct = true`**。
-- **稳定性保护**：信号量限制最大在途并发（默认 `32`，Lua 5.5 `<close>` 守卫确保异常不泄漏许可）、有界等待队列（默认 `max_waiters = 64`，设为 `0` 时满并发立即快速失败 `http_client_overloaded`）与排队等待超时（`queue_timeout_sec`，默认 `2s` 且受请求 `timeout_sec` 上限约束，超时即刻释放队列位并返回 `http_client_queue_timeout`）、关服 `close()` 唤醒等待协程并中止重试、单次响应体大小限制（`max_response_bytes`，默认 `1 MiB`，超限返回 `response_too_large` 且不重试）、仅对显式幂等请求（`GET`/`HEAD` 或 `idempotent = true`）在网络错/`429`/`5xx` 时做有界退避重试（`POST` 支付等非幂等调用绝不自动重试）。
+  - **公网 HTTPS 或域名请求**：默认拒绝直连（规避 Skynet `ltls.c` 不校证书与 `socket_server.c` 网络线程同步 DNS 阻塞），通过配置 `http_client.egress_proxy_url = "http://127.0.0.1:18080/..."`（配置校验与服务启动共用 `game.config.parse_http_url` 严格解析，拒绝 `localhost` 等域名、userinfo `@`、非法端口、畸形 IPv6 括号与控制符/CRLF；支持环境变量 `HTTP_CLIENT_EGRESS_PROXY_URL` / `HTTP_CLIENT_MAX_CONCURRENCY` / `HTTP_CLIENT_TIMEOUT_SEC`）转交本机 Sidecar 出口代理（去重覆盖 `x-target-url` 请求头）负责 TLS 证书校验、HTTP/2 连接池与异步 DNS；**`prod` 环境配置校验强制禁止 `http_client.allow_unsafe_direct = true`**。
+- **稳定性保护与入站/出站边界**：
+  - **入站 HTTP（`httpd`）**：面对外部调用方，由底座 `helper.http_server` 直接复用 Skynet 原生 `httpd.read_request(readfunc, max_body_bytes)` 在接收阶段同时限制 `Content-Length` 与 `Chunked` 请求体大小（默认 `1 MiB`，超限直接返回 `413`）。
+  - **出站 HTTP（`.http_client`）**：目标均为自有后台或可信第三方接口，采用简单直接保护，不维护等待队列：最大在途并发默认 `32`（Lua 5.5 `<close>` 守卫保证异常释放许可），并发满立即快速失败返回 `http_client_overloaded`；已发出请求依靠正常请求超时结束，关服期间由底座拒绝新请求；响应体读取完成后执行固定 `1 MiB` 大小检查（超限返回 `response_too_large` 且不重试），**该检查仅限制向业务层 RPC 返回与 JSON 解析的数据量，不限制底层 `httpc` 接收过程的内存占用**；仅对显式幂等请求（`GET`/`HEAD` 或 `idempotent = true`）在网络错/`429`/`5xx` 时做有界退避重试，`POST` 等有副作用的请求绝不自动重试。
 
 ---
 
