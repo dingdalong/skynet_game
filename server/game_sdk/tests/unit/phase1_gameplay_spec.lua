@@ -817,6 +817,43 @@ return {
         assert.are.equal(0, re_tracker:get("q_c_replaced").progress)
         assert.are.equal(5, re_tracker:get("q_c_replaced").target)
 
+        -- 同一条目回调内嵌套 evaluate 推进至完成时，on_complete 只允许触发一次（S-07 收尾）
+        local nested_completes = {}
+        local nested_state = 1
+        local nested_tracker
+        local nested_mod = {
+            on_change = function(_, id, st)
+                if id == "q_nested" and st.progress == 1 and not st.completed then
+                    nested_state = 2
+                    nested_tracker:evaluate("q_nested", false)
+                end
+            end,
+            on_complete = function(_, id, st)
+                nested_completes[#nested_completes + 1] = { id = id, progress = st.progress }
+            end,
+        }
+        nested_tracker = Condition.new({
+            player = fake_player,
+            target = nested_mod,
+            on_change = "on_change",
+            on_complete = "on_complete",
+        })
+        nested_tracker:add("q_nested", {
+            type = "threshold",
+            event = "nested_ev",
+            target = 2,
+            read_state = function()
+                return nested_state
+            end,
+        }, nil, { silent = true })
+        nested_tracker.entries["q_nested"].progress = 0
+        nested_tracker.entries["q_nested"].completed = false
+        bus:emit("nested_ev", { value = 1 })
+        assert.is_true(nested_tracker:is_completed("q_nested"))
+        assert.are.equal(2, nested_tracker:get("q_nested").progress)
+        assert.are.same({ { id = "q_nested", progress = 2 } }, nested_completes)
+        nested_tracker:destroy()
+
         -- evaluate 全量扫描中回调删除后续条目后不再对其求值
         local eval_victim_reads = 0
         re_completes = {}

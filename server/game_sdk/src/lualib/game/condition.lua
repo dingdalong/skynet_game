@@ -240,8 +240,8 @@ function Tracker:_apply_progress(entry, new_progress, silent)
             self.target[self.on_change](self.target, entry.id, snapshot_entry(entry))
         end
     end
-    -- on_change 回调可能删除、替换当前条目或销毁追踪器，触发 on_complete 前必须复核仍是同一条目实例。
-    if not was_completed and entry.completed and self.entries[entry.id] == entry then
+    -- on_change 回调可能删除、替换当前条目或嵌套更新至完成；使用本次计算的 now_completed 并复核同一条目实例，避免重复触发 on_complete。
+    if not was_completed and now_completed and self.entries[entry.id] == entry then
         if self.on_complete and type(self.target[self.on_complete]) == "function" then
             self.target[self.on_complete](self.target, entry.id, snapshot_entry(entry))
         end
