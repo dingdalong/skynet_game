@@ -3219,8 +3219,71 @@ describe("agent service", function()
         assert.are.equal(1, timer_fired)
     end)
 
-    it("shutdown_kick 同步置 closing 拦截新登录与重连，普通 GM kick_all 不受影响，且下线准备异常不吞错", function()
-        local env = setup_agent()
+    it("shutdown_kick 同步置 closing 拦截新登录与重连，普通 GM kick_all 不受影响，且区分 on_logout 业务异常与框架队列异常", function()
+        local calls = { a = 0, b = 0, c = 0 }
+        local ModA = setmetatable(class(), { __index = PlayerModule })
+        ModA.name = "mod_a"
+        function ModA:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.settled = 0
+        end
+
+        function ModA:load(data)
+            self.settled = data and data.settled or 0
+        end
+
+        function ModA:dump()
+            return { settled = self.settled }
+        end
+
+        function ModA:on_logout()
+            calls.a = calls.a + 1
+            self.settled = self.settled + 10
+            self:mark_dirty()
+        end
+
+        local ModB = setmetatable(class(), { __index = PlayerModule })
+        ModB.name = "mod_b"
+        function ModB:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function ModB:load() end
+
+        function ModB:dump()
+            return {}
+        end
+
+        function ModB:on_logout()
+            calls.b = calls.b + 1
+            error("mod_b_logout_boom", 0)
+        end
+
+        local ModC = setmetatable(class(), { __index = PlayerModule })
+        ModC.name = "mod_c"
+        function ModC:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+            self.done = 0
+        end
+
+        function ModC:load(data)
+            self.done = data and data.done or 0
+        end
+
+        function ModC:dump()
+            return { done = self.done }
+        end
+
+        function ModC:on_logout()
+            calls.c = calls.c + 1
+            self.done = self.done + 1
+            self:mark_dirty()
+        end
+
+        local demo_mod = require("player.modules.demo")
+        local env = setup_agent({
+            modules = { demo_mod, ModA, ModB, ModC },
+        })
         finally(function()
             env.scope:restore()
         end)
@@ -3265,17 +3328,27 @@ describe("agent service", function()
             seq = 1,
         }).ok)
         env.send_ready("500002", 3, 2)
-        env.service.players["500002"].modules.demo.echo_count = 7
-        env.service.players["500002"].modules.demo:mark_dirty()
+
+        assert.is_true(env.service:login({}, {
+            player_id = "500003",
+            account = "queue_fail_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 6,
+            seq = 1,
+        }).ok)
+        env.send_ready("500003", 6, 2)
 
         -- 2. 关服专用 shutdown_kick：置 self.closing=true 并踢人，拦截跨节点路由过来的新登录与重连。
         env.clear_events()
         local sk_res = env.service:shutdown_kick({}, "server shutting down")
-        assert.are.equal(2, sk_res.kicked)
+        assert.are.equal(3, sk_res.kicked)
         assert.is_true(env.service.closing)
 
         local late_login = env.service:login({}, {
-            player_id = "500003",
+            player_id = "500004",
             account = "late_user",
             gate_node = "gate",
             gate_service = "gate",
@@ -3301,24 +3374,49 @@ describe("agent service", function()
         assert.is_false(late_reconn.ok)
         assert.are.equal(game_error.SERVER_BUSY, late_reconn.code)
 
-        -- 3. 下线准备阶段（on_logout）抛错不得吞掉当作成功：保留异常玩家并返回 false，同时正常玩家仍完成落盘释放。
-        local fail_prepare = true
-        local orig_logout = env.service.players["500001"].modules.demo.on_logout
-        env.service.players["500001"].modules.demo.on_logout = function(self_mod)
-            if fail_prepare then
-                error("prepare_boom", 0)
+        -- 3. 场景组合：
+        --    - 500002：ModA 改数据，ModB on_logout 抛错，ModC 仍继续执行，且不影响 500002 正常存盘并释放；
+        --    - 500001：同样 ModB 抛错 + 首次 DB 存盘失败，保留脏档待重试，重试时 A/B/C 均不重跑 on_logout；
+        --    - 500003：框架 keyed_queue 在进入回调前抛错，不得提前释放 500003，返回 close 失败，恢复后重试完成。
+        env.fail_save_pids["500001"] = true
+        local fail_queue_500003 = true
+        local orig_queue_run = env.service.queue.run
+        env.service.queue.run = function(q, pid, fn)
+            if pid == "500003" and fail_queue_500003 then
+                error("queue_framework_boom", 0)
             end
-            return orig_logout(self_mod)
+            return orig_queue_run(q, pid, fn)
         end
 
         assert.is_false(env.service:close())
-        assert.is_not_nil(env.service.players["500001"])
+        -- 500002 虽然 ModB 抛错，但 ModA/ModC 已执行并成功落盘释放
         assert.is_nil(env.service.players["500002"])
-        assert.are.equal(7, env.db_players["500002"].modules.demo.echo_count)
+        assert.are.equal(10, env.db_players["500002"].modules.mod_a.settled)
+        assert.are.equal(1, env.db_players["500002"].modules.mod_c.done)
+        -- 500001 on_logout 已置 logged_out=true，仅因 DB 失败留在内存中
+        assert.is_not_nil(env.service.players["500001"])
+        assert.is_true(env.service.players["500001"].logged_out)
+        -- 500003 因队列框架异常未完成下线准备，绝不能被提前存盘释放
+        assert.is_not_nil(env.service.players["500003"])
+        assert.is_false(env.service.players["500003"].logged_out)
+        assert.are.equal(2, calls.a)
+        assert.are.equal(2, calls.b)
+        assert.are.equal(2, calls.c)
 
-        -- 修复异常原因后重试 Agent:close() 成功完成收尾。
-        fail_prepare = false
+        -- 4. 恢复 DB 与队列故障后人工重试 Agent:close()：
+        --    - 500001 不重复执行 on_logout，仅将 ModA/ModC 已产生的变更安全落库；
+        --    - 500003 补跑一次 on_logout 并落盘释放（最终计数各增加 1 次至 3）。
+        env.fail_save_pids["500001"] = nil
+        fail_queue_500003 = false
         assert.is_true(env.service:close())
         assert.is_nil(env.service.players["500001"])
+        assert.is_nil(env.service.players["500003"])
+        assert.are.equal(10, env.db_players["500001"].modules.mod_a.settled)
+        assert.are.equal(1, env.db_players["500001"].modules.mod_c.done)
+        assert.are.equal(10, env.db_players["500003"].modules.mod_a.settled)
+        assert.are.equal(1, env.db_players["500003"].modules.mod_c.done)
+        assert.are.equal(3, calls.a)
+        assert.are.equal(3, calls.b)
+        assert.are.equal(3, calls.c)
     end)
 end)

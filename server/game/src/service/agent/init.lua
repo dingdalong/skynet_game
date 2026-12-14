@@ -1683,24 +1683,27 @@ end
 ---并行覆盖一批玩家并等待全部完成：空闲玩家同步直跑，繁忙玩家并发 fork 避免串行队头叠加超时。
 ---@param pids string[]
 ---@param fn fun(pid: string)
----@param pids string[]
----@param fn fun(pid: string)
----@return boolean all_ok
 function Agent:_run_players_parallel(pids, fn)
-    local all_ok = true
     local busy_pids = {}
     for i = 1, #pids do
         local pid = pids[i]
         if self.queue:pending(pid) == 0 then
-            self.queue:run(pid, function()
+            local ok, err = xpcall(self.queue.run, debug.traceback, self.queue, pid, function()
                 fn(pid)
             end)
+            if not ok then
+                log.failure(
+                    self.service_name,
+                    "parallel_player",
+                    string.format("player_id=%s err=%s", pid, tostring(err))
+                )
+            end
         else
             busy_pids[#busy_pids + 1] = pid
         end
     end
     if #busy_pids == 0 then
-        return all_ok
+        return
     end
     local remaining = #busy_pids
     local done_co = coroutine.running()
@@ -1711,9 +1714,11 @@ function Agent:_run_players_parallel(pids, fn)
                 fn(pid)
             end)
             if not ok then
-                all_ok = false
-                log.failure(self.service_name, "parallel_player",
-                    string.format("player_id=%s err=%s", pid, tostring(err)))
+                log.failure(
+                    self.service_name,
+                    "parallel_player",
+                    string.format("player_id=%s err=%s", pid, tostring(err))
+                )
             end
             remaining = remaining - 1
             if remaining == 0 and done_co ~= nil then
@@ -1724,7 +1729,6 @@ function Agent:_run_players_parallel(pids, fn)
     if remaining > 0 then
         skynet.wait(done_co)
     end
-    return all_ok
 end
 
 ---@param _ base.CommandContext
@@ -2104,11 +2108,10 @@ function Agent:online(_)
 end
 
 ---@param pid string
----@return boolean
 function Agent:_prepare_shutdown_player(pid)
     local player = self.players[pid]
     if not player then
-        return true
+        return
     end
     local prev = player_call.set_current_player(pid)
     local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
@@ -2121,14 +2124,10 @@ function Agent:_prepare_shutdown_player(pid)
         self:_set_player_state(player, "unloading")
     end
     if not player.logged_out then
-        local hooks_ok = player:call_hook("on_logout")
-        player:cancel_all_timers()
-        if not hooks_ok then
-            return false
-        end
+        player:call_hook("on_logout")
         player.logged_out = true
+        player:cancel_all_timers()
     end
-    return true
 end
 
 ---@param pid string
@@ -2211,31 +2210,21 @@ function Agent:close()
     local all_ok = true
     if #pids > 0 then
         -- 第 1 阶段（纯内存 + 网关发包，不碰 DB）：先把本 Agent 全部在线玩家统一踢下线、执行一次 on_logout 并冲刷出站缓冲，
-        -- 避免前面玩家存盘慢或失败导致其余玩家迟迟无法下线；任何下线准备失败均记录失败并阻止当作成功释放。
-        local failed_prepare = {}
-        local parallel_ok = self:_run_players_parallel(pids, function(pid)
-            local ok_prep, prep_ok_or_err = xpcall(self._prepare_shutdown_player, debug.traceback, self, pid)
-            if not ok_prep or prep_ok_or_err ~= true then
-                failed_prepare[pid] = true
-                all_ok = false
-                if not ok_prep then
-                    log.failure(
-                        self.service_name,
-                        "close_prepare",
-                        string.format("player_id=%s err=%s", pid, tostring(prep_ok_or_err))
-                    )
-                end
-            end
+        -- 避免前面玩家存盘慢或失败导致其余玩家迟迟无法下线；直接正向收集明确完成下线准备的玩家进入存盘名单。
+        local prepared = {}
+        self:_run_players_parallel(pids, function(pid)
+            self:_prepare_shutdown_player(pid)
+            prepared[pid] = true
         end)
-        if not parallel_ok then
-            all_ok = false
-        end
         self:_flush_all_outboxes()
 
         local save_pids = {}
         for i = 1, #pids do
-            if not failed_prepare[pids[i]] then
-                save_pids[#save_pids + 1] = pids[i]
+            local pid = pids[i]
+            if prepared[pid] then
+                save_pids[#save_pids + 1] = pid
+            else
+                all_ok = false
             end
         end
 
