@@ -58,5 +58,5 @@
 
 ## 四、离线玩家名片缓存（`game.profile_cache`）
 
-- `ProfileCache.get_many(player_ids)` 先发一次 Redis `MGET` 读取命中项，仅对未命中 ID 按 `players.player_id` 唯一索引执行一次带投影的 `$in` 查询，随后异步 `MSETEX`（默认 TTL 300s）回填缓存；
-- Redis 不可用或清库时自动透明降级回源 MongoDB；玩家改名、升级或登录时可异步调用 `ProfileCache.set` / `ProfileCache.invalidate` 保持新鲜度。
+- `ProfileCache.get_many(player_ids)` 默认限制单次去重查询上限 `max_ids = 100`，并按 `batch_size = 50` 分片执行 Redis `MGET` 与 MongoDB `players.player_id` 唯一索引 `$in` 投影回源；单次异步 `MSETEX`（默认 TTL 300s）回填上限 `max_backfill = 50`，避免在 Redis 集群逐键路由下产生过大批次或冷缓存洪峰；
+- Redis 故障时向 `.alert` 上报去重告警，**立即停止后续分片读与 `MSETEX` 回写**，仅按 `max_db_fallback = 50` 限量降级回源 MongoDB（超出部分按 L3 展示容忍缺失并告警）；MongoDB 回源失败同样告警并保留已命中缓存结果，避免名片故障拖垮数据库；玩家改名、升级或登录时可异步调用 `ProfileCache.set` / `ProfileCache.invalidate` 保持新鲜度。

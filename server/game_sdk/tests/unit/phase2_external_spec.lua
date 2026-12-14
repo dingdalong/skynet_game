@@ -894,19 +894,32 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.are.equal(alerts_before + 1, #alerts_emitted)
     end)
 
-    it("game.profile_cache：Redis MGET 命中、未命中按索引回源 MongoDB 并 MSETEX 回填、Redis 故障透明降级", function()
+    it("game.profile_cache：分片限流、限量回填、Redis 故障告警不回写且限量降级回源、DB 失败保留部分缓存（S-12④）", function()
         local redis_kv = {
             ["profile:100001"] = cjson.encode({ player_id = "100001", name = "CachedAlice" }),
         }
         local db_players = {
             ["100001"] = { player_id = "100001", name = "DbAlice", created_at = 1, last_login_at = 2 },
             ["100002"] = { player_id = "100002", name = "DbBob", created_at = 3, last_login_at = 4 },
+            ["100003"] = { player_id = "100003", name = "DbCarol", created_at = 5, last_login_at = 6 },
+            ["100004"] = { player_id = "100004", name = "DbDave", created_at = 7, last_login_at = 8 },
+            ["100005"] = { player_id = "100005", name = "DbEve", created_at = 9, last_login_at = 10 },
         }
-        local db_find_calls = 0
+        local db_find_batches = {}
+        local mget_batches = {}
+        local msetex_calls = {}
+        local alerts = {}
         local redis_down = false
+        local db_down = false
+        local fake_alert = {
+            emit = function(tag, action, msg, meta)
+                alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
+            end,
+        }
         local fake_rpc = {
             call_timeout = function(addr, _ticks, cmd, arg1)
                 if addr == ".redis" and cmd == "mget" then
+                    mget_batches[#mget_batches + 1] = #arg1
                     if redis_down then
                         return base_error.timeout
                     end
@@ -920,20 +933,30 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             end,
             call = function(addr, cmd, col, filter)
                 if addr == ".database" and cmd == "find" and col == "players" then
-                    db_find_calls = db_find_calls + 1
+                    local ids = filter.player_id["$in"]
+                    db_find_batches[#db_find_batches + 1] = #ids
+                    if db_down then
+                        return base_error.timeout
+                    end
                     local want = {}
-                    for _, pid in ipairs(filter.player_id["$in"]) do want[pid] = true end
+                    for _, pid in ipairs(ids) do want[pid] = true end
                     local rows = {}
-                    for pid, doc in pairs(db_players) do
-                        if want[pid] then rows[#rows + 1] = table.deep_copy(doc) end
+                    for _, pid in ipairs(ids) do
+                        local doc = db_players[pid]
+                        if doc and want[pid] then rows[#rows + 1] = table.deep_copy(doc) end
                     end
                     return base_error.succ, rows
                 end
                 return base_error.succ, {}
             end,
-            send = function(addr, cmd, arg1, arg2, arg3)
+            send = function(addr, cmd, arg1, _arg2, arg3)
                 if addr == ".redis" and cmd == "msetex" then
-                    for k, v in pairs(arg1) do redis_kv[k] = v end
+                    local n = 0
+                    for k, v in pairs(arg1) do
+                        redis_kv[k] = v
+                        n = n + 1
+                    end
+                    msetex_calls[#msetex_calls + 1] = n
                 elseif addr == ".redis" and cmd == "setex" then
                     redis_kv[arg1] = arg3
                 elseif addr == ".redis" and cmd == "del" then
@@ -941,30 +964,91 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
                 end
             end,
         }
+        local base_opts = { rpc = fake_rpc, alert_mod = fake_alert }
 
-        -- 100001 命中 Redis，100002 回源 MongoDB 并通过 MSETEX 回填
-        local map = ProfileCache.get_many({ "100001", "100002", "100001" }, { rpc = fake_rpc })
+        -- 1. 100001 命中 Redis，100002 回源 MongoDB 并通过 MSETEX 回填
+        local map = ProfileCache.get_many({ "100001", "100002", "100001" }, base_opts)
         assert.are.equal("CachedAlice", map["100001"].name)
         assert.are.equal("DbBob", map["100002"].name)
-        assert.are.equal(1, db_find_calls)
+        assert.are.equal(1, #db_find_batches)
         assert.is_string(redis_kv["profile:100002"])
+        assert.are.equal(0, #alerts)
 
-        -- 再次批量查询全部命中 Redis，0 DB 查询
-        local map2 = ProfileCache.get_many({ "100001", "100002" }, { rpc = fake_rpc })
+        -- 2. 再次批量查询全部命中 Redis，0 DB 查询
+        local map2 = ProfileCache.get_many({ "100001", "100002" }, base_opts)
         assert.are.equal("DbBob", map2["100002"].name)
-        assert.are.equal(1, db_find_calls)
+        assert.are.equal(1, #db_find_batches)
 
-        -- set / invalidate 更新缓存
-        ProfileCache.set("100002", { player_id = "100002", name = "NewBob" }, { rpc = fake_rpc })
-        assert.are.equal("NewBob", ProfileCache.get("100002", { rpc = fake_rpc }).name)
-        ProfileCache.invalidate("100002", { rpc = fake_rpc })
+        -- 3. set / invalidate 更新缓存
+        ProfileCache.set("100002", { player_id = "100002", name = "NewBob" }, base_opts)
+        assert.are.equal("NewBob", ProfileCache.get("100002", base_opts).name)
+        ProfileCache.invalidate("100002", base_opts)
         assert.is_nil(redis_kv["profile:100002"])
 
-        -- Redis 不可用时无缝回源 MongoDB
+        -- 4. S-12④：单次查询超过 max_ids 直接拒绝；冷缓存按 batch_size 分片查库且回填不超过 max_backfill
+        assert.error_matches(function()
+            ProfileCache.get_many({ "100001", "100002", "100003" }, {
+                rpc = fake_rpc,
+                alert_mod = fake_alert,
+                max_ids = 2,
+            })
+        end, "超过上限")
+
+        redis_kv = {}
+        db_find_batches = {}
+        mget_batches = {}
+        msetex_calls = {}
+        local map_chunked = ProfileCache.get_many({ "100001", "100002", "100003", "100004", "100005" }, {
+            rpc = fake_rpc,
+            alert_mod = fake_alert,
+            batch_size = 2,
+            max_backfill = 3,
+        })
+        assert.are.same({ 2, 2, 1 }, mget_batches)
+        assert.are.same({ 2, 2, 1 }, db_find_batches)
+        assert.are.same({ 2, 1 }, msetex_calls) -- 累计回填严格受 max_backfill=3 约束
+        assert.are.equal("DbEve", map_chunked["100005"].name)
+
+        -- 5. S-12④：Redis 故障时上报去重告警、绝不继续发后续 MGET 或 MSETEX 回写，且回源受 max_db_fallback 限量保护
         redis_down = true
-        local map_fb = ProfileCache.get_many({ "100001", "100002" }, { rpc = fake_rpc })
+        db_find_batches = {}
+        mget_batches = {}
+        msetex_calls = {}
+        alerts = {}
+        local map_fb = ProfileCache.get_many({ "100001", "100002", "100003", "100004", "100005" }, {
+            rpc = fake_rpc,
+            alert_mod = fake_alert,
+            batch_size = 2,
+            max_db_fallback = 3,
+        })
+        assert.are.same({ 2 }, mget_batches)       -- 首个分片失败后立即中止后续 Redis 请求
+        assert.are.same({}, msetex_calls)          -- 故障 Redis 绝不盲目回写 MSETEX
+        assert.are.same({ 2, 1 }, db_find_batches) -- 降级回源受 max_db_fallback=3 限量
         assert.are.equal("DbAlice", map_fb["100001"].name)
-        assert.are.equal("DbBob", map_fb["100002"].name)
-        assert.are.equal(2, db_find_calls)
+        assert.are.equal("DbCarol", map_fb["100003"].name)
+        assert.is_nil(map_fb["100004"])
+        assert.are.equal(2, #alerts)
+        assert.are.equal("redis_mget_failed", alerts[1].action)
+        assert.are.equal("redis_degraded_truncated", alerts[2].action)
+
+        -- 6. S-12④：MongoDB 回源失败时告警并保留已命中缓存结果，不继续向故障 DB 发后续分片
+        redis_down = false
+        db_down = true
+        redis_kv = { ["profile:100001"] = cjson.encode({ player_id = "100001", name = "CachedAlice" }) }
+        db_find_batches = {}
+        msetex_calls = {}
+        alerts = {}
+        local map_partial, db_err = ProfileCache.get_many({ "100001", "100002", "100003", "100004" }, {
+            rpc = fake_rpc,
+            alert_mod = fake_alert,
+            batch_size = 2,
+        })
+        assert.are.equal("CachedAlice", map_partial["100001"].name)
+        assert.is_nil(map_partial["100002"])
+        assert.matches("db_find_failed", tostring(db_err))
+        assert.are.same({ 2 }, db_find_batches) -- 首批失败后不继续发下一批 $in
+        assert.are.same({}, msetex_calls)
+        assert.are.equal(1, #alerts)
+        assert.are.equal("db_find_failed", alerts[1].action)
     end)
 end)
