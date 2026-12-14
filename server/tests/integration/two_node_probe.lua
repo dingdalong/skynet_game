@@ -694,14 +694,25 @@ local function run_phase1(
             "agent_request_duration_seconds_sum",
             "agent_pushes_total",
             "agent_saves_total",
+            "uuid_allocated_total",
+            "uuid_rpc_calls_total",
+            "uuid_node_fix_id",
         }, "game")
         support.contains(game_metrics_body, 'code="FORBIDDEN"')
+        local phase1_fix_id_str = ("\n" .. game_metrics_body .. "\n"):match(
+            '\nuuid_node_fix_id%{service="%.uuid_mgr"%} (%d+)\n')
+        local phase1_fix_id = tonumber(phase1_fix_id_str)
+        assert(
+            phase1_fix_id ~= nil and phase1_fix_id >= 1,
+            "阶段 1 应解析出合法 uuid_node_fix_id: " .. tostring(phase1_fix_id_str)
+        )
 
         support.write(state_file, assert(cjson.encode({
             player_a_id = login_a.player_id,
             player_a_count = 43,
             player_b_id = login_b.player_id,
             player_b_count = 7,
+            uuid_fix_id = phase1_fix_id,
         })))
     end, debug.traceback)
 
@@ -775,6 +786,7 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
     local expected_a_count = assert(saved_state.player_a_count, "阶段 1 状态文件缺少 player_a_count")
     local expected_b_pid = assert(saved_state.player_b_id, "阶段 1 状态文件缺少 player_b_id")
     local expected_b_count = assert(saved_state.player_b_count, "阶段 1 状态文件缺少 player_b_count")
+    local expected_uuid_fix_id = assert(saved_state.uuid_fix_id, "阶段 1 状态文件缺少 uuid_fix_id")
 
     local client_a = GameClient:new({ url = ws_url })
     local client_b = GameClient:new({ url = ws_url })
@@ -866,6 +878,14 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(stuck2_status, 200, "阶段 2 POST /gm/inbox_stuck 应返回 200")
         support.equal(stuck2_body and stuck2_body.ok, true)
         support.equal(stuck2_body.result.count, 0, "阶段 2 消费后不应存在任何滞留 claimed 或 failed 条目")
+
+        -- 节点重启后必须精确复用阶段 1 的固定节点编号（避免字符串包含误判 10 为 1）
+        local restart_metrics_status, restart_metrics_body = httpc.get(game_admin_host, "/metrics")
+        support.equal(restart_metrics_status, 200, "重启后 game /metrics 应返回 200")
+        local phase2_fix_id_str = ("\n" .. restart_metrics_body .. "\n"):match(
+            '\nuuid_node_fix_id%{service="%.uuid_mgr"%} (%d+)\n')
+        local phase2_fix_id = tonumber(phase2_fix_id_str)
+        support.equal(phase2_fix_id, expected_uuid_fix_id, "重启后应精确复用同一节点固定编号")
     end, debug.traceback)
 
     client_b:close()

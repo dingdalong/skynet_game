@@ -10,7 +10,6 @@
 
 ## 接入正式游戏业务时
 
-- [ ] **按[节点固定编号与共享序列](server/game_sdk/docs/gameplay-core.md#uuid-lifetime)重构 UUID**。保留 30/16/17 位布局。节点内统一发号，支持单次 RPC 批量取号。验证新增服务及重启不消耗节点编号、并发取号不重复、编号越界不回绕。
 - [ ] **按[充值职责](server/game_sdk/docs/external-and-commerce.md#gm-payment)对接外部 GM 后台**（服内补发入口 `order_reissue` / `reissue_stuck` 已移除，待接入游戏服向外部 GM 后台申请订单与通知发货入口）。验证重复通知、超时和客服核账。
 - [ ] **实现 [Ready 就绪流程](server/game_sdk/docs/protocol-and-push.md#ready-flow)**。同步调整协议、客户端接入说明、网关、玩家模块和集成测试。验证 Ready 前无业务推送、重复全量同步无重复副作用、已就绪重连按序补帧。
 - [ ] **简化[登录与人数控制](server/game_sdk/docs/player-and-modules.md)**。去掉封号尾部复查，验证角色存档不覆盖账号封禁。令牌桶配合低频人数估算，容许短暂超员。

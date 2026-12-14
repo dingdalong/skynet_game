@@ -41,7 +41,7 @@
   - 继承底座 `database.base`（参见 [config-and-database.md](../../skynet_base/docs/config-and-database.md)），启动时预建全部 7 个集合及索引：
     - `players`：唯一索引 `player_id` 与部分唯一索引 `name`
     - `accounts`：唯一索引 `account` 与 `player_id`
-    - `counters`：对外短 ID 号段与当前实现的 `uuid_worker_id` 计数器（按 `_id` 主键）。后者需调整为[按节点固定编号](gameplay-core.md#uuid-lifetime)。
+    - `counters`：对外短 ID 号段与节点固定 UUID 编号映射（`uuid_node_seq` / `uuid_node:<node_name>`，按 `_id` 主键，详见 [UUID 容量与发号](gameplay-core.md#uuid-lifetime)）
     - `pending_ops`：复合索引 `(player_id, status, created_at, _id)`、滞留对账索引 `(status, claimed_at)` 与 TTL 索引 `expire_at`（`expireAfterSeconds = 0`）
     - `server_meta`：动态开服时间单文档（`_id = "server"`）
     - `mails`：个人邮件复合索引 `(player_id, created_at, _id)` 与 TTL 索引 `expire_at`（单次发信，无 `biz_key` 唯一索引）

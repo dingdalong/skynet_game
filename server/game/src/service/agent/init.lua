@@ -18,7 +18,6 @@ local datatable = require("game.datatable")
 local clock = require("game.clock")
 local server_meta = require("game.server_meta")
 local alert = require("game.alert")
-local uuid = require("game.uuid")
 local audit = require("game.audit")
 local inbox = require("game.inbox")
 local player_call = require("game.player_call")
@@ -276,9 +275,6 @@ function Agent:init(params)
     datatable.attach(function(names)
         self:_on_datatable_reload(names)
     end)
-    if type(self.config.database) == "table" then
-        uuid.init()
-    end
 
     local ok_ver, ver = pcall(node_version.read)
     if ok_ver and type(ver) == "string" and ver ~= "" then

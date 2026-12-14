@@ -261,6 +261,7 @@ describe("game config and main", function()
             { "alert.install" },
             { "launch",             "database.game", 1, nil,                       ".database" },
             { "launch",             "redis.base",    1, nil,                       ".redis" },
+            { "launch",             "uuid_mgr",      1, nil,                       ".uuid_mgr" },
             { "server_meta.init" },
             { "launch",             "mail",          1, nil,                       ".mail" },
             { "launch",             "http_client",   1, nil,                       ".http_client" },

@@ -43,81 +43,295 @@ describe("Phase 1 玩法核心基础包", function()
         Uuid.reset()
     end)
 
-    it("game.uuid：物理墙钟不受调表影响、时钟回拨单调不撞号、启动向 MongoDB 领 worker_id 快重启零冲突且运行期 0 DB", function()
+    it("game.uuid 与 .uuid_mgr：节点名永久固定编号、重启等下一秒零撞号、批取单次 RPC、耗尽等下一秒与解码越界拒绝", function()
         local wall = 1710000000
-        local counter_val = 0
-        local db_calls = 0
-        local fake_rpc = {
+        local counters_col = {}
+        local db_find_calls = 0
+        local db_inc_calls = 0
+        local alerts = {}
+
+        local fake_db_rpc = {
+            call = function(_addr, cmd, col, filter)
+                assert.are.equal("find_one", cmd)
+                assert.are.equal("counters", col)
+                db_find_calls = db_find_calls + 1
+                local doc = counters_col[filter._id]
+                return base_error.succ, doc and table.deep_copy(doc) or nil
+            end,
             call_no_timeout = function(_addr, cmd, col, req)
                 assert.are.equal("find_and_modify", cmd)
                 assert.are.equal("counters", col)
-                db_calls = db_calls + 1
-                counter_val = counter_val + req.update["$inc"].next_id
-                return base_error.succ, { _id = req.query._id, next_id = counter_val }
+                local id = req.query._id
+                if req.update["$inc"] then
+                    db_inc_calls = db_inc_calls + 1
+                    local doc = counters_col[id] or { _id = id, next_id = 0 }
+                    doc.next_id = doc.next_id + req.update["$inc"].next_id
+                    counters_col[id] = doc
+                    return base_error.succ, table.deep_copy(doc)
+                end
+                if req.update["$setOnInsert"] then
+                    if counters_col[id] ~= nil then
+                        return base_error.succ, table.deep_copy(counters_col[id]), { updatedExisting = true }
+                    end
+                    counters_col[id] = table.deep_copy(req.update["$setOnInsert"])
+                    return base_error.succ,
+                        table.deep_copy(counters_col[id]),
+                        { updatedExisting = false, upserted = id }
+                end
+                error("unexpected find_and_modify update")
+            end,
+        }
+        local fake_alert = {
+            emit = function(tag, action, msg, meta)
+                alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
             end,
         }
 
-        -- 即使测试把逻辑时钟拨快 10 年，UUID 仍严格使用物理墙钟
+        -- 即使测试把逻辑时钟拨快 10 年，UUID 仍严格使用真实物理墙钟
         clock.set_offset(10 * 365 * 86400, "dev")
 
-        local g1 = Uuid.new({
-            rpc = fake_rpc,
-            now_fn = function()
-                return wall
-            end,
+        local function make_coro_queue()
+            local locked = false
+            local waiters = {}
+            return function(fn, ...)
+                while locked do
+                    local co = coroutine.running()
+                    waiters[#waiters + 1] = co
+                    coroutine.yield("queued")
+                end
+                locked = true
+                local ok, r1, r2, r3 = xpcall(fn, debug.traceback, ...)
+                locked = false
+                if #waiters > 0 then
+                    local next_co = table.remove(waiters, 1)
+                    assert(coroutine.resume(next_co))
+                end
+                if not ok then
+                    error(r1, 0)
+                end
+                return r1, r2, r3
+            end
+        end
+
+        -- 0. 缺少 skynet.queue 且未注入 queue_factory 时必须直接失败，绝不无锁降级
+        local g_no_queue = Uuid.new({
+            node_name = "game_no_queue",
+            rpc = fake_db_rpc,
+            now_fn = function() return wall end,
+            sleep_fn = function() wall = wall + 1 end,
         })
-        assert.are.equal(0, g1:init())
-        assert.are.equal(1, db_calls)
+        assert.has_error(function()
+            g_no_queue:init()
+        end)
+
+        -- 1. 不同稳定节点名分配不同固定编号（1, 2）；初始化必须等待进入下一个真实自然秒
+        local init_sleeps = 0
+        local g_node1 = Uuid.new({
+            node_name = "game_1",
+            rpc = fake_db_rpc,
+            alert_mod = fake_alert,
+            now_fn = function() return wall end,
+            sleep_fn = function()
+                init_sleeps = init_sleeps + 1
+                wall = wall + 1
+            end,
+            queue_factory = make_coro_queue,
+        })
+        assert.are.equal(1, g_node1:init())
+        assert.are.equal(1, init_sleeps)
+        assert.are.equal(1710000001, wall) -- 已跨入下一自然秒
+        assert.are.equal(1, db_inc_calls)
+
+        local g_node2 = Uuid.new({
+            node_name = "game_2",
+            rpc = fake_db_rpc,
+            alert_mod = fake_alert,
+            now_fn = function() return wall end,
+            sleep_fn = function() wall = wall + 1 end,
+            queue_factory = make_coro_queue,
+        })
+        assert.are.equal(2, g_node2:init())
+        assert.are.equal(2, db_inc_calls)
+
+        -- 2. .uuid_mgr 节点单实例共享序列 + 单取/批取仅 1 次本地 RPC + 增加服务不耗新编号
+        local scope = Scope.new({
+            ["uuid_mgr"] = false,
+            ["skynet"] = { error = function() end },
+            log = { info = function() end, warn = function() end, failure = function() end },
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local UuidMgrService = require("uuid_mgr")
+        local mgr_sleeps = 0
+        local mgr_pause_on_sleep = false
+        local svc = UuidMgrService:new()
+        -- 重启同名节点 game_1：复用 fix_id = 1，不增加 uuid_node_seq 计数！
+        local inc_before_restart = db_inc_calls
+        local boot_sec_before = wall
+        svc:init({
+            node_name = "game_1",
+            rpc = fake_db_rpc,
+            alert_mod = fake_alert,
+            now_fn = function() return wall end,
+            sleep_fn = function()
+                mgr_sleeps = mgr_sleeps + 1
+                if mgr_pause_on_sleep then
+                    coroutine.yield("waiting_next_sec")
+                else
+                    wall = wall + 1
+                end
+            end,
+            queue_factory = make_coro_queue,
+        })
+        assert.are.equal(1, svc.fix_id)
+        assert.are.equal(inc_before_restart, db_inc_calls) -- 重启零消耗新编号
+        assert.are.equal(boot_sec_before + 1, wall)        -- 初始化等入下一秒，彻底消除同秒重启撞号
+
+        local mgr_rpc_calls = 0
+        local fake_mgr_rpc = {
+            call_no_timeout = function(addr, cmd, count)
+                assert.are.equal(".uuid_mgr", addr)
+                assert.are.equal("alloc_range", cmd)
+                mgr_rpc_calls = mgr_rpc_calls + 1
+                local ts, fid, start_seq = svc:alloc_range({}, count)
+                return base_error.succ, ts, fid, start_seq
+            end,
+            call = function(addr, cmd)
+                assert.are.equal(".uuid_mgr", addr)
+                assert.are.equal("info", cmd)
+                return base_error.succ, svc:info({})
+            end,
+        }
+        Uuid.configure({ rpc = fake_mgr_rpc })
 
         local seen = {}
-        local id1 = g1:gen()
+        local id1 = Uuid.gen()
         assert.are.equal(13, #id1)
+        assert.are.equal(1, mgr_rpc_calls)
         local p1 = Uuid.split(id1)
         assert.are.equal(wall, p1.timestamp)
-        assert.are.equal(0, p1.worker_id)
+        assert.are.equal(1, p1.fix_id)
         assert.are.equal(0, p1.seq)
         assert.are.equal(id1, Uuid.encode_base32(p1.raw))
         seen[id1] = true
 
-        -- 物理时钟回拨 10 秒：单调留在原 ts 并递增 seq，零撞号
-        wall = wall - 10
-        local id2 = g1:gen()
-        local p2 = Uuid.split(id2)
-        assert.are.equal(p1.timestamp, p2.timestamp)
-        assert.are.equal(1, p2.seq)
-        assert.is_true(id2 > id1)
-        seen[id2] = true
-
-        -- 批量生成 50 个，运行期全程 0 DB 调用
-        local batch = g1:gen(50)
+        -- 批取 50 个（Base32 与整数）：整批仅 1 次本地 RPC，运行期 0 DB 访问
+        local find_before_gen = db_find_calls
+        local batch = Uuid.gen(50)
         assert.are.equal(50, #batch)
+        assert.are.equal(2, mgr_rpc_calls)
         for i = 1, #batch do
             assert.is_nil(seen[batch[i]])
             seen[batch[i]] = true
+            assert.are.equal(1, Uuid.split(batch[i]).fix_id)
         end
-        assert.are.equal(1, db_calls)
+        local num_batch = Uuid.gen_numbers(20)
+        assert.are.equal(20, #num_batch)
+        assert.are.equal(3, mgr_rpc_calls)
+        for i = 1, #num_batch do
+            local s = Uuid.encode_base32(num_batch[i])
+            assert.is_nil(seen[s])
+            seen[s] = true
+        end
+        assert.are.equal(find_before_gen, db_find_calls)
+        assert.are.equal(inc_before_restart, db_inc_calls)
 
-        -- 1 秒内快重启模拟：新实例 g2 启动再领一次 worker_id (= 1)，同物理秒绝不与 g1 撞号
-        wall = 1710000000
-        local g2 = Uuid.new({
-            rpc = fake_rpc,
-            now_fn = function()
-                return wall
-            end,
+        -- 3. 当前秒序列耗尽 + 并发单取与批取：必须等待真实下一自然秒（严禁透支未来秒），并发排队零重号
+        svc.generator.seq = Uuid.MAX_SEQ - 1 -- 仅剩最后 1 个槽位（seq = 131071）
+        local last_slot = Uuid.gen()
+        assert.are.equal(Uuid.MAX_SEQ, Uuid.split(last_slot).seq)
+        assert.are.equal(wall, Uuid.split(last_slot).timestamp)
+        seen[last_slot] = true
+
+        local exhausted_sec = wall
+        mgr_pause_on_sleep = true
+        local co_batch_res, co_single_res = nil, nil
+        local co1 = coroutine.create(function()
+            co_batch_res = Uuid.gen(5)
+        end)
+        local co2 = coroutine.create(function()
+            co_single_res = Uuid.gen()
+        end)
+        local ok1, tag1 = coroutine.resume(co1)
+        assert.is_true(ok1)
+        assert.are.equal("waiting_next_sec", tag1) -- 仍在 exhausted_sec 时绝不透支未来秒
+        local ok2, tag2 = coroutine.resume(co2)
+        assert.is_true(ok2)
+        assert.are.equal("queued", tag2) -- 并发单取排入串行队列
+
+        -- 真实物理秒推进 +1 后恢复：co1 与 co2 依次获得下一秒不重复编号
+        wall = exhausted_sec + 1
+        mgr_pause_on_sleep = false
+        assert.is_true(coroutine.resume(co1))
+        assert.are.equal("dead", coroutine.status(co1))
+        assert.are.equal("dead", coroutine.status(co2))
+        assert.are.equal(5, #co_batch_res)
+        for i = 1, #co_batch_res do
+            local parts = Uuid.split(co_batch_res[i])
+            assert.are.equal(exhausted_sec + 1, parts.timestamp)
+            assert.are.equal(i - 1, parts.seq)
+            assert.is_nil(seen[co_batch_res[i]])
+            seen[co_batch_res[i]] = true
+        end
+        local single_parts = Uuid.split(co_single_res)
+        assert.are.equal(exhausted_sec + 1, single_parts.timestamp)
+        assert.are.equal(5, single_parts.seq)
+        assert.is_nil(seen[co_single_res])
+
+        -- 4. 真实时钟回拨：小幅回拨告警并等待追平；大幅回拨（> 5s）告警并直接拒绝发号
+        local alerts_before_rb = #alerts
+        wall = wall - 2
+        local id_after_small_rb = Uuid.gen()
+        assert.is_true(#alerts > alerts_before_rb)
+        assert.are.equal(exhausted_sec + 1, Uuid.split(id_after_small_rb).timestamp)
+
+        alerts_before_rb = #alerts
+        wall = wall - 30
+        assert.error_matches(function()
+            Uuid.gen()
+        end, "时钟回拨")
+        assert.is_true(#alerts > alerts_before_rb)
+        wall = exhausted_sec + 2
+
+        -- 5. 节点编号达到 65535 上限后再次登记新节点必须明确报错，绝不取模回绕为 0
+        counters_col["uuid_node_seq"] = { _id = "uuid_node_seq", next_id = Uuid.MAX_FIX_ID }
+        local g_overflow = Uuid.new({
+            node_name = "game_overflow",
+            rpc = fake_db_rpc,
+            now_fn = function() return wall end,
+            sleep_fn = function() wall = wall + 1 end,
+            queue_factory = make_coro_queue,
         })
-        assert.are.equal(1, g2:init())
-        local id_restart = g2:gen()
-        assert.is_nil(seen[id_restart])
-        assert.are.equal(1, Uuid.split(id_restart).worker_id)
+        assert.error_matches(function()
+            g_overflow:init()
+        end, "已耗尽")
 
-        -- 边界值：0 与 63 位最大值 math.maxinteger Crockford Base32 往返完全精确且保持字典序
+        -- 6. S-12③：Base32 往返边界与首字符 > '7' 的 64 位有符号溢出拒绝
         local b0 = Uuid.encode_base32(0)
         local bmax = Uuid.encode_base32(math.maxinteger)
-        assert.are.equal(13, #b0)
-        assert.are.equal(13, #bmax)
+        assert.are.equal("0000000000000", b0)
+        assert.are.equal("7ZZZZZZZZZZZZ", bmax)
         assert.are.equal(0, Uuid.decode_base32(b0))
         assert.are.equal(math.maxinteger, Uuid.decode_base32(bmax))
         assert.is_true(b0 < id1 and id1 < bmax)
+
+        for _, bad_b32 in ipairs({ "8000000000000", "F000000000000", "G000000000000", "ZZZZZZZZZZZZZ", "zzzzzzzzzzzzz" }) do
+            assert.error_matches(function()
+                Uuid.decode_base32(bad_b32)
+            end, "首字符超出")
+            assert.error_matches(function()
+                Uuid.split(bad_b32)
+            end, "首字符超出")
+        end
+
+        local info = Uuid.info()
+        assert.are.equal("game_1", info.node_name)
+        assert.are.equal(1, info.fix_id)
+        local families = svc:metrics("uuid_mgr")
+        assert.are.equal(3, #families)
+        assert.is_true(svc:close())
     end)
 
     it("game.quota 与 game.cooldown：日/周/月/永久惰性重置、安全防溢出、剪枝与 BSON 存档往返", function()

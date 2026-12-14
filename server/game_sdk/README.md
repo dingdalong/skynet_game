@@ -14,7 +14,7 @@
 | 玩家体系、模块与增量存盘 | `game.config` / `auth` / `id` / `clock` / `calendar` / `bson_util`、`database.game`、`login` + `agent×N`、`player` 模块与 `<close>` 忙守卫 | [player-and-modules.md](docs/player-and-modules.md) |
 | GM、管理 HTTP、审计与指标 | `admin` HTTP、`game.signed_request`、服级 GM、`GmReq` 隔离、`game.audit` 与 O(1) 指标 | [gm-admin-and-metrics.md](docs/gm-admin-and-metrics.md) |
 | 配表热载与离线收件箱 | `game.datatable`（两段式跨表 `datacheck` + `sharetable` + `multicast`）与 `game.inbox`（`pending_ops` 至多一次原子认领与滞留对账） | [datatable-and-inbox.md](docs/datatable-and-inbox.md) |
-| 玩法核心基础包 | `game.uuid` / `quota` / `cooldown` / `server_meta` / `condition` / `item_util` / `drop` / `mail` / `economy` / `alert` 与 `.mail` / `.alert` 服务 | [gameplay-core.md](docs/gameplay-core.md) |
+| 玩法核心基础包 | `game.uuid` / `quota` / `cooldown` / `server_meta` / `condition` / `item_util` / `drop` / `mail` / `economy` / `alert` 与 `.uuid_mgr` / `.mail` / `.alert` 服务 | [gameplay-core.md](docs/gameplay-core.md) |
 | 出站 HTTP、商业化与风控 | `.http_client`（SB-005 Sidecar 代理）、`game.payment`（验签与防重订单账本）、`game.text`（`lua-utf8` + 外部敏感词）、`game.name_registry` 与 `game.profile_cache` | [external-and-commerce.md](docs/external-and-commerce.md) |
 
 ## 能力与源码入口
@@ -30,7 +30,7 @@
 | 跨玩家同步/异步模块调用与同玩家死锁守卫 | `require("game.player_call")` | [player_call.lua](src/lualib/game/player_call.lua) |
 | 登录票据签发与校验（`hmac`/`dev`/自定义 verifier） | `require("game.auth")` | [auth.lua](src/lualib/game/auth.lua) |
 | MongoDB 大号段短数字 ID 分配器（对外展示 `player_id` 等） | `require("game.id")` | [id.lua](src/lualib/game/id.lua) |
-| 63 位 Snowflake/Base32 内部实体 UUID（物理墙钟 + 防回拨 + 运行期 0 DB） | `require("game.uuid")` | [uuid.lua](src/lualib/game/uuid.lua) |
+| 63 位 Snowflake/Base32 内部实体 UUID 门面（30/16/17 位、批取单次 RPC、物理墙钟 + 0 DB） | `require("game.uuid")` | [uuid.lua](src/lualib/game/uuid.lua) |
 | 日/周/月/永久惰性限购与配额计数 | `require("game.quota")` | [quota.lua](src/lualib/game/quota.lua) |
 | 零定时器惰性冷却管理 | `require("game.cooldown")` | [cooldown.lua](src/lualib/game/cooldown.lua) |
 | 动态开服时间（`server_meta` 单文档 + 全服务组播缓存） | `require("game.server_meta")` | [server_meta.lua](src/lualib/game/server_meta.lua) |
@@ -53,6 +53,7 @@
 | 结构化 JSON 审计日志门面 | `require("game.audit")` | [audit.lua](src/lualib/game/audit.lua) |
 | BSON 键转换与安全存档结构校验 | `require("game.bson_util")` | [bson_util.lua](src/lualib/game/bson_util.lua) |
 | MongoDB 游戏库子类（预建 `players`/`accounts`/`counters`/`pending_ops`/`server_meta`/`mails`/`orders` 索引与 dev 集合守卫） | `database.game` | [game.lua](src/service/database/game.lua) |
+| 节点统一 UUID 发号服务（`.uuid_mgr`，按稳定节点名固定 16 位编号与节点共享 17 位序列） | `uuid_mgr` | [init.lua](src/service/uuid_mgr/init.lua) |
 | 节点个人邮件服务（`.mail`） | `mail` | [init.lua](src/service/mail/init.lua) |
 | 节点去重限流告警服务（`.alert`） | `alert` | [init.lua](src/service/alert/init.lua) |
 | 节点出站 HTTP 服务（`.http_client`，限并发、幂等重试与 SB-005 Sidecar 代理） | `http_client` | [init.lua](src/service/http_client/init.lua) |

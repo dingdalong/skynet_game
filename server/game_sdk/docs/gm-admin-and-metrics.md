@@ -157,6 +157,7 @@ Lua 侧调用方（如管理脚本或测试探针）可直接调用 `SignedReque
 | `agent` | `agent_request_duration_seconds_sum` | counter | `service`, `msg` | 按消息名累计的请求处理耗时（秒） |
 | `agent` | `agent_pushes_total` | counter | `service` | 本 `agent` 累计下发推送帧数 |
 | `agent` | `agent_saves_total` | counter | `service`, `status` | 玩家存盘尝试次数（`status` 仅 `"ok"` / `"fail"`） |
+| `uuid_mgr` | `uuid_allocated_total` / `uuid_rpc_calls_total` / `uuid_node_fix_id` | counter / gauge | `service` | 节点累计发号数、`alloc_range` RPC 次数与当前节点 16 位固定编号 |
 | `mail` | `mail_sent_total` / `mail_claimed_total` | counter | `service` | 个人邮件累计创建数与原子领取数 |
 | `alert` | `alert_received_total` / `alert_sent_total` / `alert_suppressed_total` | counter | `service`, `reason` | 告警接收、去重发送与按 `dedup`/`rate` 抑制计数 |
 | `http_client` | `http_client_inflight` / `http_client_requests_total` / `http_client_errors_total` | gauge / counter | `service` | 出站 HTTP 当前并发在途数、累计请求数与失败数 |

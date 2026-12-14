@@ -2,7 +2,6 @@ local class = require("class")
 local log = require("log")
 local Metrics = require("helper.metrics")
 local mail = require("game.mail")
-local uuid = require("game.uuid")
 
 ---@class game_sdk.MailServiceDeps
 ---@field rpc table?
@@ -34,16 +33,6 @@ end
 ---@param params { deps: game_sdk.MailServiceDeps? }?
 function MailService:init(params)
     self._deps = type(params) == "table" and type(params.deps) == "table" and params.deps or {}
-    if self._deps.uuid_gen == nil then
-        local init_opts = {}
-        if self._deps.db_addr ~= nil then
-            init_opts.db_addr = self._deps.db_addr
-        end
-        if self._deps.rpc ~= nil then
-            init_opts.rpc = self._deps.rpc
-        end
-        uuid.init(next(init_opts) ~= nil and init_opts or nil)
-    end
     log.info("mail", "init", "个人邮件服务已就绪")
 end
 
