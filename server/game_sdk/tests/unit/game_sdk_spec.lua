@@ -8,7 +8,11 @@ describe("game_sdk", function()
         assert.are.equal("../../proto/", env.proto_root)
         assert.are.equal("../../data/", env.data_root)
         assert.are.equal("../skynet_base/", env.base_root)
+        assert.are.equal("../game_sdk/3rd/mongodb-orm/", env.orm_root)
         assert.are.equal("./;../game_sdk/;../skynet_base/", env.layer_roots)
+        local orm = require("orm")
+        assert.is_function(orm.commit_mongo)
+        assert.is_function(orm.export)
         local demo = assert(loadfile(env.data_root .. "demo.lua", "t", {}))()
         assert.are.equal("table", type(demo))
         assert.are.equal(1001, demo[1001].id)
@@ -329,7 +333,11 @@ describe("game_sdk", function()
         assert.are.equal("status_claimed_at", indexed_collections.orders[2].name)
 
         assert.is_nil(GameDB.commands.delete_many)
+        assert.is_nil(GameDB.commands.update_doc)
         assert.is_true(GameDB.commands.update_many_fields)
+        assert.is_true(GameDB.commands.load_player)
+        assert.is_true(GameDB.commands.save_player)
+        assert.is_true(GameDB.commands.flush_player)
 
         local ctx = { source = 0, session = 0 }
         -- 允许写入与批量更新已登记集合
