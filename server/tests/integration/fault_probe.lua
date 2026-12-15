@@ -743,24 +743,120 @@ local function run_gate_protections(ws_url)
     io.stderr:flush()
 end
 
----场景 7（B-02 真实 MongoDB 停服存盘失败保活 + 全体玩家先踢下线 + 人工重试补存恢复）：
----1. 两名玩家登录、Ready 并制造未落盘脏状态（Echo 计数分别为 3 与 4）；
----2. 外壳阻断 MongoDB 并触发真实 skynet-stop：验证两名玩家立即收到 KICK_SERVER_SHUTDOWN 下线，
----   game 因存盘失败保留内存脏档与 .database 存活不强退；
----3. 外壳恢复 MongoDB 并再次触发 skynet-stop：game 补存并 exit(0)；
----4. 重启 game 后两名玩家重新登录并再发一次 Echo，验证计数连续（4 与 5），未发生丢档或回档。
+---场景 7（真实 MongoDB 故障演练：运行期断库下线交接+重登 BUSY+恢复落库 + 关服断库 Database 暂停排空与恢复自动退出）：
+---Part A:
+---1. Charlie 登录、Ready 并完成 Echo×2；外壳切断 MongoDB；
+---2. 断库期间继续 Echo×2（count=4）并断线，宽限期到期后 Agent 交接 .database 立即释放玩家（loaded=0）；
+---3. 核验 /metrics 上报 database_pending_players=1；待进入 3s 退避窗口后恢复 MongoDB 连通性，
+---   立即重登命中 Database.load_player 待写保护返回 ErrorCode.BUSY；
+---4. 等待退避唤醒排空落库后重登成功且 Echo 续接为 5；
+---Part B:
+---5. 两名玩家登录、Ready 并制造未落盘脏状态（Echo 计数分别为 3 与 4）；
+---6. 外壳阻断 MongoDB 并触发真实 skynet-stop：验证两名玩家立即收到 KICK_SERVER_SHUTDOWN 下线，
+---   Agent 交接后关闭，.database 保持 closing 暂停退出、.alert 保持 ready；
+---7. 外壳恢复 MongoDB 后 .database 自动排空并 exit(0)；
+---8. 重启 game 后两名玩家重新登录并再发一次 Echo，验证计数连续（4 与 5），未发生丢档或回档。
 ---@param ws_url string
 ---@param auth_secret string
+---@param admin_secret string
+---@param game_admin_host string
 ---@param barrier_dir string
-local function run_shutdown_save_recover(ws_url, auth_secret, barrier_dir)
+local function run_shutdown_save_recover(ws_url, auth_secret, admin_secret, game_admin_host, barrier_dir)
+    local client_c = GameClient:new({ url = ws_url })
     local client_a = GameClient:new({ url = ws_url })
     local client_b = GameClient:new({ url = ws_url })
 
     local ok, err = xpcall(function()
+        httpc.timeout = HTTP_TIMEOUT_TICKS
         local expire = os.time() + 240
+        local token_c = auth.sign_hmac("fault_s5_charlie", expire, auth_secret)
         local token_a = auth.sign_hmac("fault_s5_alice", expire, auth_secret)
         local token_b = auth.sign_hmac("fault_s5_bob", expire, auth_secret)
 
+        -- ===== Part A：运行期 MongoDB 断开 -> 下线交接释放 -> 重登 BUSY -> 恢复按序落库 =====
+        client_c:connect()
+        local lf_c = assert(client_c:login(token_c, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "s5-c", channel = "fault" },
+        }))
+        support.equal(lf_c.code, game_error.OK, "S5 Part A Charlie 登录应成功")
+        support.equal(assert(client_c:ready()).code, game_error.OK, "S5 Part A Charlie Ready 应成功")
+        for i = 1, 2 do
+            local ef, er = assert(client_c:request("EchoReq", { message = "s5-c-" .. i }))
+            support.equal(ef.code, game_error.OK)
+            support.equal(er.count, i)
+        end
+
+        write_barrier(barrier_dir, "s5_block_runtime")
+        wait_barrier(barrier_dir, "s5_runtime_blocked", 1000)
+
+        -- 断库期间玩家继续操作并断线，宽限期结束后 Agent 交接 .database 应正常释放玩家
+        for i = 3, 4 do
+            local ef, er = assert(client_c:request("EchoReq", { message = "s5-c-" .. i }))
+            support.equal(ef.code, game_error.OK)
+            support.equal(er.count, i)
+        end
+        client_c:close()
+
+        wait_online_state(game_admin_host, admin_secret, 0, 0, 1000, "S5 Part A 断库期间宽限期到期交接释放玩家")
+
+        -- 校验 /metrics 暴露 database_pending_players 积压指标
+        local m_status, m_body = httpc.get(game_admin_host, "/metrics")
+        support.equal(m_status, 200, "S5 Part A GET /metrics 应返回 200")
+        assert(
+            type(m_body) == "string" and m_body:find('database_pending_players{service=".database"} 1', 1, true),
+            "S5 Part A /metrics 应上报 database_pending_players=1: " .. tostring(m_body)
+        )
+
+        -- 通知外壳等待第 5 次重试进入 3s 退避窗口后恢复 MongoDB，随后立即重登命中 BUSY
+        write_barrier(barrier_dir, "s5_wait_backoff_and_unblock")
+        wait_barrier(barrier_dir, "s5_runtime_unblocked", 2000)
+
+        local client_c2 = GameClient:new({ url = ws_url })
+        local ok_c2, err_c2 = xpcall(function()
+            client_c2:connect()
+            local busy_frame = assert(client_c2:login(token_c, {
+                client_version = "1.0.0",
+                client_info = { platform = "test", device_id = "s5-c-busy", channel = "fault" },
+            }))
+            support.equal(
+                busy_frame.code,
+                game_error.BUSY,
+                "S5 Part A 待写队列未排空期间重登必须返回 ErrorCode.BUSY"
+            )
+
+            -- 等待退避唤醒排空落库后，再次登录成功并保留断库前的全部 Echo 变更（4 -> 5）
+            local deadline = skynet.now() + 800
+            local relog_frame = nil
+            while true do
+                skynet.sleep(25)
+                if client_c2:is_closed() then
+                    client_c2:connect()
+                end
+                local f = assert(client_c2:login(token_c, {
+                    client_version = "1.0.0",
+                    client_info = { platform = "test", device_id = "s5-c-recover", channel = "fault" },
+                }))
+                if f.code == game_error.OK then
+                    relog_frame = f
+                    break
+                end
+                support.equal(f.code, game_error.BUSY, "S5 Part A 排空前仅允许返回 BUSY")
+                if skynet.now() >= deadline then
+                    error("S5 Part A 等待排空后重登超时")
+                end
+            end
+            support.equal(relog_frame.code, game_error.OK)
+            support.equal(assert(client_c2:ready()).code, game_error.OK)
+            local ef5, er5 = assert(client_c2:request("EchoReq", { message = "s5-c-5" }))
+            support.equal(ef5.code, game_error.OK)
+            support.equal(er5.count, 5, "S5 Part A 断库积压排空后 Echo 计数应从 4 续接至 5")
+        end, debug.traceback)
+        client_c2:close()
+        assert(ok_c2, err_c2)
+        wait_online_state(game_admin_host, admin_secret, 0, 0, 1000, "S5 Part A 清理 Charlie 卸载")
+
+        -- ===== Part B：关服断库 -> Agent 交接关闭 -> Database 暂停排空 -> 恢复自动退出 =====
         client_a:connect()
         local lf_a = assert(client_a:login(token_a, {
             client_version = "1.0.0",
@@ -836,6 +932,7 @@ local function run_shutdown_save_recover(ws_url, auth_secret, barrier_dir)
         assert(ok2, err2)
     end, debug.traceback)
 
+    client_c:close()
     client_a:close()
     client_b:close()
     assert(ok, err)
@@ -867,7 +964,7 @@ skynet.start(function()
             run_gate_protections(ws_url)
         elseif suite == "shutdown_save_recover" then
             assert(type(barrier_dir) == "string" and barrier_dir ~= "", "shutdown_save_recover 缺少 TEST_BARRIER_DIR")
-            run_shutdown_save_recover(ws_url, auth_secret, barrier_dir)
+            run_shutdown_save_recover(ws_url, auth_secret, admin_secret, game_admin_host, barrier_dir)
         else
             error("未知 TEST_FAULT_SUITE: " .. tostring(suite))
         end

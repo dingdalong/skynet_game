@@ -22,17 +22,21 @@ local function to_uint32(value)
     return int_val
 end
 
----示例玩法模块：展示客户端请求、配表读取、脏标记持久化、跨玩家通信、GM、跨天与收件箱的标准写法。
----@class game.DemoModule: game.PlayerModule
----@field new fun(self: game.DemoModule, player: game.Player, name?: string): game.DemoModule
+---@class game.DemoData
 ---@field echo_count integer 累计回声次数
 ---@field daily_echo_count integer 当日回声次数（跨天重置）
 ---@field last_message string 最近一次回声内容
 ---@field inbox_count integer 已处理的延迟投递收件箱次数
 ---@field last_new_day integer 最近一次触发跨天的逻辑日索引
+
+---示例玩法模块：展示客户端请求、配表读取、ORM 自动持久化、跨玩家通信、GM、跨天与收件箱的标准写法。
+---@class game.DemoModule: game.PlayerModule
+---@field new fun(self: game.DemoModule, player: game.Player, name?: string): game.DemoModule
+---@field data game.DemoData?
 local DemoModule = setmetatable(class(), { __index = PlayerModule })
 
 DemoModule.name = "demo"
+DemoModule.schema = "DemoData"
 
 DemoModule.requests = {
     EchoReq = "on_echo",
@@ -51,34 +55,15 @@ DemoModule.gm = {
 ---@param name string?
 function DemoModule:ctor(player, name)
     PlayerModule.ctor(self, player, name or DemoModule.name)
-    self.echo_count = 0
-    self.daily_echo_count = 0
-    self.last_message = ""
-    self.inbox_count = 0
-    self.last_new_day = 0
 end
 
----@param data table?
-function DemoModule:load(data)
-    if type(data) ~= "table" then
-        return
-    end
-    self.echo_count = data.echo_count or 0
-    self.daily_echo_count = data.daily_echo_count or 0
-    self.last_message = data.last_message or ""
-    self.inbox_count = data.inbox_count or 0
-    self.last_new_day = data.last_new_day or 0
-end
-
----@return table
-function DemoModule:dump()
-    return {
-        echo_count = self.echo_count,
-        daily_echo_count = self.daily_echo_count,
-        last_message = self.last_message,
-        inbox_count = self.inbox_count,
-        last_new_day = self.last_new_day,
-    }
+function DemoModule:on_create()
+    local data = assert(self.data, "demo 模块缺少 ORM 数据节点")
+    data.echo_count = 0
+    data.daily_echo_count = 0
+    data.last_message = ""
+    data.inbox_count = 0
+    data.last_new_day = 0
 end
 
 ---@param code string
@@ -110,7 +95,9 @@ function DemoModule:on_echo(req)
     then
         return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 valid UTF-8 bytes without NUL"
     end
-    if self.echo_count >= UINT32_MAX then
+    local data = assert(self.data, "demo 模块缺少 ORM 数据节点")
+    local cur_echo = data.echo_count or 0
+    if cur_echo >= UINT32_MAX then
         return nil, game_error.BAD_REQUEST, "echo_count overflow"
     end
 
@@ -118,14 +105,13 @@ function DemoModule:on_echo(req)
     local item = demo_table and demo_table[DEMO_ITEM_ID]
     local item_name = item and item.name or ""
 
-    self.echo_count = self.echo_count + 1
-    self.daily_echo_count = self.daily_echo_count + 1
-    self.last_message = message
-    self:mark_dirty()
+    data.echo_count = cur_echo + 1
+    data.daily_echo_count = (data.daily_echo_count or 0) + 1
+    data.last_message = message
 
     return {
         message = message,
-        count = self.echo_count,
+        count = data.echo_count,
         player_id = self.player.player_id,
         demo_item_name = item_name,
     }
@@ -180,17 +166,17 @@ function DemoModule:gm_set_count(args)
     if count == nil then
         return nil, game_error.BAD_REQUEST, "count must be an integer in 0..4294967295"
     end
-    self.echo_count = count
-    self:mark_dirty()
-    return { echo_count = self.echo_count }
+    local data = assert(self.data, "demo 模块缺少 ORM 数据节点")
+    data.echo_count = count
+    return { echo_count = data.echo_count }
 end
 
 ---@param _prev_day integer
 ---@param cur_day integer
 function DemoModule:on_new_day(_prev_day, cur_day)
-    self.daily_echo_count = 0
-    self.last_new_day = cur_day
-    self:mark_dirty()
+    local data = assert(self.data, "demo 模块缺少 ORM 数据节点")
+    data.daily_echo_count = 0
+    data.last_new_day = cur_day
 end
 
 ---@param op { _id: string?, id: string?, kind: string?, payload: table? }
@@ -198,15 +184,16 @@ end
 function DemoModule:on_inbox(op)
     local kind = op and op.kind
     local payload = (op and type(op.payload) == "table") and op.payload or {}
+    local data = assert(self.data, "demo 模块缺少 ORM 数据节点")
     if kind == "demo_grant" then
         local raw_count = payload.count
         local delta = raw_count == nil and 1 or to_uint32(raw_count)
-        if delta == nil or (self.echo_count + delta) > UINT32_MAX then
+        local cur_echo = data.echo_count or 0
+        if delta == nil or (cur_echo + delta) > UINT32_MAX then
             return false
         end
-        self.echo_count = self.echo_count + delta
-        self.inbox_count = self.inbox_count + 1
-        self:mark_dirty()
+        data.echo_count = cur_echo + delta
+        data.inbox_count = (data.inbox_count or 0) + 1
         return true
     end
     if kind == "demo_notice" then
@@ -218,13 +205,12 @@ function DemoModule:on_inbox(op)
         then
             return false
         end
-        -- 先发送通知推送再修改状态并标脏，避免编码抛错时状态已递增却被标记 failed 造成状态与通知不一致。
+        -- 先发送通知推送再修改状态，避免编码抛错时状态已递增却被标记 failed 造成状态与通知不一致。
         self:send("NoticePush", {
             from_player_id = from_id or "system",
             message = msg_text or "",
         })
-        self.inbox_count = self.inbox_count + 1
-        self:mark_dirty()
+        data.inbox_count = (data.inbox_count or 0) + 1
         return true
     end
     return false

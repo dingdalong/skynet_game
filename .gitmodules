@@ -1,3 +1,6 @@
 [submodule "server/skynet_base"]
 	path = server/skynet_base
 	url = https://github.com/dingdalong/skynet_base.git
+[submodule "server/game_sdk/3rd/mongodb-orm"]
+	path = server/game_sdk/3rd/mongodb-orm
+	url = https://github.com/dingdalong/mongodb-orm.git

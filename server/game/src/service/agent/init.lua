@@ -524,7 +524,8 @@ function Agent:send_kick(gate_node, gate_service, gate_boot, session_id, frame, 
 end
 
 ---@param player game.Player
-function Agent:_schedule_periodic_save(player)
+---@param is_first boolean?
+function Agent:_schedule_periodic_save(player, is_first)
     if self.closing or not self.timer or self.timer.closed then
         return
     end
@@ -532,8 +533,12 @@ function Agent:_schedule_periodic_save(player)
     local interval = self.config.game.save_interval_sec
     local jitter = self.config.game.save_jitter_sec or 0
     local delay = interval
-    if jitter > 0 then
-        delay = interval + math.random(0, jitter)
+    if is_first and jitter > 0 then
+        local min_delay = interval - jitter
+        if min_delay < 1 then
+            min_delay = 1
+        end
+        delay = math.random(min_delay, interval)
     end
     player.save_timer_id = self.timer:after(delay, self, "_on_periodic_save", player.player_id, player)
 end
@@ -543,7 +548,7 @@ end
 ---@param snapshot game.SaveSnapshot?
 function Agent:_commit_async_save_loop(pid, expected_player, snapshot)
     while snapshot ~= nil do
-        local ok_commit = expected_player:commit_save_snapshot(snapshot)
+        local ok_commit = expected_player:commit_save_snapshot(snapshot, { wait_commit = false })
         snapshot = nil
         if not ok_commit or self.closing then
             break
@@ -975,11 +980,11 @@ function Agent:_unload_expired_player(pid, expected_player)
         expected_player:cancel_all_timers()
     end
 
-    local ok_call, res_or_err, flush_err = xpcall(expected_player.flush_save, debug.traceback, expected_player)
+    local ok_call, res_or_err, flush_err = xpcall(expected_player.handoff_save, debug.traceback, expected_player)
     local ok_save = ok_call and res_or_err == true
     local save_err = ok_call and flush_err or res_or_err
     if not ok_save then
-        -- 落库失败或异常绝不驱逐内存玩家，保留脏数据并按固定间隔重试。
+        -- Database 未能接管数据时绝不驱逐内存玩家，保留待交接增量并按固定间隔重试。
         log.failure(
             self.service_name,
             "lease_save",
@@ -994,7 +999,6 @@ function Agent:_unload_expired_player(pid, expected_player)
         return
     end
 
-    expected_player:check_unsaved_mutations()
     self:_unregister_player(expected_player)
     expected_player:destroy()
 end
@@ -1067,19 +1071,32 @@ function Agent:login(_, req)
             if rem_db <= 0 then
                 return { ok = false, code = game_error.SERVER_BUSY, error = "login timeout" }
             end
-            local find_code, doc = network_rpc.call_timeout(
+            local find_code, load_res = network_rpc.call_timeout(
                 ".database",
                 math.min(DB_LOAD_TIMEOUT_TICKS, rem_db),
-                "find_one",
-                "players",
-                { player_id = pid }
+                "load_player",
+                pid
             )
             if find_code == base_error.timeout then
                 return { ok = false, code = game_error.SERVER_BUSY, error = "load player db timeout" }
             end
-            if find_code ~= base_error.succ then
+            if find_code ~= base_error.succ or type(load_res) ~= "table" then
                 return { ok = false, code = game_error.INTERNAL_ERROR, error = "load player db failed" }
             end
+            if not load_res.ok then
+                if load_res.status == "busy" then
+                    return { ok = false, code = game_error.BUSY, error = "player save pending" }
+                end
+                if load_res.status == "unavailable" then
+                    return { ok = false, code = game_error.SERVER_BUSY, error = "load player db unavailable" }
+                end
+                return {
+                    ok = false,
+                    code = game_error.INTERNAL_ERROR,
+                    error = tostring(load_res.error or "load player db failed"),
+                }
+            end
+            local doc = load_res.doc
             if self.closing then
                 return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
             end
@@ -1109,7 +1126,7 @@ function Agent:login(_, req)
             end
         end
 
-        local ok_mig, _, failed_mig = Migrations.apply(player)
+        local ok_mig, applied_mig, failed_mig = Migrations.apply(player)
         if not ok_mig then
             abort_new_player()
             return {
@@ -1117,6 +1134,9 @@ function Agent:login(_, req)
                 code = game_error.INTERNAL_ERROR,
                 error = "player migration failed: " .. tostring(failed_mig or "unknown"),
             }
+        end
+        if applied_mig > 0 then
+            player:save()
         end
 
         if self.closing then
@@ -1158,12 +1178,13 @@ function Agent:login(_, req)
             end
             player.logged_out = false
             player.next_save_retry_at = 0
-            player.account = req.account or player.account
+            if type(req.account) == "string" and req.account ~= "" then
+                player.data.account = req.account
+            end
             player.is_gm = req.is_gm == true
         end
 
-        player.last_login_at = clock.now()
-        player:mark_meta_dirty()
+        player.data.last_login_at = clock.now()
 
         player:bind_session(
             req.gate_node,
@@ -1194,7 +1215,7 @@ function Agent:login(_, req)
             end
         end
 
-        self:_schedule_periodic_save(player)
+        self:_schedule_periodic_save(player, is_new_loaded)
         local login_res_frame = protocol.encode_response("LoginRes", {
             player_id = pid,
             resume_token = player.resume_token,
@@ -2145,7 +2166,7 @@ function Agent:_save_shutdown_player(pid, max_retries)
 
         local ok_save, save_err = false, nil
         for attempt = 1, max_retries do
-            local ok_call, res_or_err, flush_err = xpcall(player.flush_save, debug.traceback, player)
+            local ok_call, res_or_err, flush_err = xpcall(player.handoff_save, debug.traceback, player)
             ok_save = ok_call and res_or_err == true
             save_err = ok_call and flush_err or res_or_err
             if ok_save then
@@ -2182,7 +2203,6 @@ function Agent:_save_shutdown_player(pid, max_retries)
             return false
         end
 
-        player:check_unsaved_mutations()
         self:_unregister_player(player)
         player:destroy()
         return true

@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package save;
+
+// 玩家顶层公共持久化元数据（_id、player_id、_save_seq 与唯一索引 name
+// 独立维护）。 各玩法模块在各自 .proto 中定义独立消息并通过 Mod.schema
+// 声明，无需在此集中登记。
+message PlayerSave {
+  string account = 1;
+  int64 created_at = 2;
+  int64 last_login_at = 3;
+  int64 last_day_index = 4;
+  int64 last_week_index = 5;
+  map<string, bool> flags = 6;
+  map<string, bool> applied_migrations = 7;
+}

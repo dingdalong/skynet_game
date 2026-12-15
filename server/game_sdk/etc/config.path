@@ -2,8 +2,10 @@ root = root or "./"
 proto_root = proto_root or "../../proto/"
 data_root = data_root or "../../data/"
 base_root = base_root or "../skynet_base/"
+orm_root = orm_root or "../game_sdk/3rd/mongodb-orm/"
 if extra_layers == nil then
     extra_layers = "../game_sdk/"
 end
+extra_lua_path = (extra_lua_path or "") .. orm_root .. "?.lua;" .. orm_root .. "?/init.lua;"
 
 include "../../skynet_base/etc/config.path"

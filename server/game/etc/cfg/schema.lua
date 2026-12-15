@@ -1,21 +1,5 @@
 local Schema = {}
 
----@param raw string?
----@return boolean|string|nil
-local function parse_bool_env(raw)
-    if raw == nil then
-        return nil
-    end
-    local lowered = string.lower(raw)
-    if lowered == "1" or lowered == "true" then
-        return true
-    end
-    if lowered == "0" or lowered == "false" then
-        return false
-    end
-    return raw
-end
-
 ---@param loader table
 ---@return table
 function Schema.env(loader)
@@ -54,7 +38,6 @@ function Schema.env(loader)
     local save_interval_sec = loader.env_number("GAME_SAVE_INTERVAL_SEC")
     local max_online = loader.env_number("GAME_MAX_ONLINE")
     local min_client_version = loader.env("GAME_MIN_CLIENT_VERSION")
-    local save_data_check = parse_bool_env(loader.env("GAME_SAVE_DATA_CHECK"))
     if
         session_timeout_sec ~= nil
         or replay_ring_size ~= nil
@@ -62,7 +45,6 @@ function Schema.env(loader)
         or save_interval_sec ~= nil
         or max_online ~= nil
         or min_client_version ~= nil
-        or save_data_check ~= nil
     then
         env.game = {
             session_timeout_sec = session_timeout_sec,
@@ -71,7 +53,6 @@ function Schema.env(loader)
             save_interval_sec = save_interval_sec,
             max_online = max_online,
             min_client_version = min_client_version,
-            save_data_check = save_data_check,
         }
     end
 
@@ -147,7 +128,6 @@ function Schema.validate(config, loader)
             "服务器配置 game.min_client_version 格式无效，应为数字版本号（如 1.2.0）: " .. game.min_client_version
         )
     end
-    loader.boolean_field(game.save_data_check, "game.save_data_check")
 end
 
 return Schema

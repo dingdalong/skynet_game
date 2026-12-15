@@ -1,6 +1,9 @@
 local skynet = require("skynet")
 local httpc = require("http.httpc")
+local mongo = require("skynet.db.mongo")
+local bson = require("bson")
 local cjson = require("cjson.safe")
+local orm = require("orm")
 local protobuf = require("helper.protobuf")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
@@ -785,6 +788,12 @@ local function run_phase1(
             "agent_request_duration_seconds_sum",
             "agent_pushes_total",
             "agent_saves_total",
+            "database_pending_players",
+            "database_pending_batches",
+            "database_pending_bytes",
+            "database_pending_oldest_wait_seconds",
+            "database_isolated_players",
+            "database_write_failures_total",
             "uuid_allocated_total",
             "uuid_rpc_calls_total",
             "uuid_node_fix_id",
@@ -863,6 +872,179 @@ local function wait_inbox_dedup_status(
         end
         skynet.sleep(5)
     end
+end
+
+---@param a any
+---@param b any
+---@return boolean
+local function deep_equal(a, b)
+    if a == b then
+        return true
+    end
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    for k, va in pairs(a) do
+        if not deep_equal(va, b[k]) then
+            return false
+        end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+---在真实 MongoDB 8.0 上验证 ORM 完整存档与多轮字段级增量（$set/$unset/整型键 Map/空容器/数组整替）往返一致性，
+---并核对真实 game 节点写入的 `players` 文档结构无任何 ORM 内部字段或残留脏键。
+---@param saved_player_id string
+local function verify_orm_mongo_roundtrip(saved_player_id)
+    local mongo_host = os.getenv("MONGO_HOST") or "127.0.0.1"
+    local mongo_port = tonumber(os.getenv("MONGO_PORT")) or 27017
+    local mongo_password = assert(os.getenv("MONGO_ROOT_PASSWORD"), "缺少 MONGO_ROOT_PASSWORD")
+    local client = mongo.client({
+        host = mongo_host,
+        port = mongo_port,
+        username = "root",
+        password = mongo_password,
+        authdb = "admin",
+    })
+    local ok, err = xpcall(function()
+        local db = client:getDB("skynet_game")
+        local wc = { w = 1, j = true }
+
+        -- 1. 核对真实 game 节点落盘的 players 文档结构干净且完整
+        local real_player = assert(
+            db:getCollection("players"):findOne({ player_id = saved_player_id }),
+            "MongoDB 缺少真实玩家存档: " .. tostring(saved_player_id)
+        )
+        support.equal(real_player.player_id, saved_player_id)
+        support.equal(real_player.account, "smoke_alice")
+        assert(type(real_player.modules) == "table" and type(real_player.modules.demo) == "table")
+        assert(type(real_player.modules.demo.echo_count) == "number" and real_player.modules.demo.echo_count >= 43)
+        assert(real_player.__dirty == nil and real_player.__stage == nil and real_player.outbox == nil)
+
+        -- 2. 使用 mongodb-orm 自带工具离线编译包含 struct/map<int32,msg>/map<string,bool>/repeated 的测试 Schema
+        local tmp_dir = os.tmpname()
+        os.remove(tmp_dir)
+        assert(os.execute(string.format('mkdir -p "%s"', tmp_dir)))
+        local out_file = tmp_dir .. "/rt_schema.lua"
+        local proto_file = assert(io.open(tmp_dir .. "/rt.proto", "w"))
+        proto_file:write([[
+syntax = "proto3";
+package rt;
+
+message RtItem {
+  int32 id = 1;
+  int64 count = 2;
+  string tag = 3;
+}
+
+message RtBag {
+  map<int32, RtItem> items = 1;
+  int32 capacity = 2;
+  repeated int32 slots = 3;
+  map<string, bool> flags = 4;
+}
+
+message RtPlayer {
+  string account = 1;
+  RtBag bag = 2;
+}
+]])
+        proto_file:close()
+        local gen_ok = os.execute(string.format('sh ../game/tools/gen_save_schema.sh "%s" "%s"', tmp_dir, out_file))
+        assert(gen_ok, "生成 ORM 往返测试 Schema 失败")
+        local rt_schema = assert(loadfile(out_file, "t"))()
+        os.execute(string.format('rm -rf "%s"', tmp_dir))
+
+        local col_name = "orm_roundtrip_smoke"
+        db:runCommand("drop", col_name)
+
+        local function apply_and_verify(doc, label)
+            local dirty, update = orm.commit_mongo(doc, { plain = true })
+            assert(dirty, label .. " 应产生增量")
+            local reply = db:runCommand("update", col_name, "updates", {
+                bson.encode({
+                    q = { player_id = "rt-1" },
+                    u = update,
+                    upsert = false,
+                    multi = false,
+                }),
+            }, "writeConcern", wc)
+            assert(reply.ok == 1 and reply.n == 1 and not reply.writeErrors, label .. " MongoDB 增量写入失败")
+
+            local fetched = assert(db:getCollection(col_name):findOne({ player_id = "rt-1" }), label .. " 回读失败")
+            fetched._id = nil
+            fetched.player_id = nil
+            local reloaded = rt_schema.RtPlayer.new(fetched)
+            local expected_b = orm.export(doc)
+            local reloaded_c = orm.export(reloaded)
+            assert(
+                deep_equal(expected_b, reloaded_c),
+                string.format("%s 增量回读 B != C\nB=%s\nC=%s", label, cjson.encode(expected_b), cjson.encode(reloaded_c))
+            )
+            return reloaded
+        end
+
+        -- 初始完整建档插入
+        local doc = rt_schema.RtPlayer.new({
+            account = "rt_user",
+            bag = {
+                capacity = 100,
+                items = {
+                    [1001] = { id = 1001, count = 10, tag = "sword" },
+                    [1002] = { id = 1002, count = 5, tag = "potion" },
+                },
+                slots = { 1001, 1002 },
+                flags = { starter = true, promo = true },
+            },
+        })
+        local init_doc = orm.export(doc)
+        init_doc.player_id = "rt-1"
+        local ins_reply = db:runCommand("insert", col_name, "documents", { bson.encode(init_doc) }, "writeConcern", wc)
+        assert(ins_reply.ok == 1 and ins_reply.n == 1, "ORM 往返初始插入失败")
+
+        -- 轮次 1：深层字段修改 + 整数键新增/删除($unset) + 数组变更 + 字符串 map 删除($unset)
+        doc.bag.items[1001].count = 25
+        doc.bag.items[1002] = nil
+        doc.bag.items[1003] = { id = 1003, count = 1, tag = "shield" }
+        orm.insert(doc.bag.slots, 1003)
+        orm.remove(doc.bag.slots, 2)
+        doc.bag.flags.promo = nil
+        doc.bag.flags.vip = true
+        apply_and_verify(doc, "round1-mixed-delta")
+
+        -- 轮次 2：清空 map、删光最后一个元素、清空数组，验证空容器明确落盘且 B == C
+        doc.bag.items = {}
+        doc.bag.flags.starter = nil
+        doc.bag.flags.vip = nil
+        doc.bag.slots = {}
+        apply_and_verify(doc, "round2-empty-containers")
+
+        -- 轮次 3：整体替换嵌套对象后再次字段级修改，验证无父子路径冲突且 B == C
+        doc.bag = {
+            capacity = 200,
+            items = { [2001] = { id = 2001, count = 9, tag = "gem" } },
+            slots = { 2001 },
+            flags = { upgraded = true },
+        }
+        apply_and_verify(doc, "round3-replace-struct")
+
+        doc.bag.capacity = 250
+        doc.bag.items[2001].count = 12
+        apply_and_verify(doc, "round4-post-replace-delta")
+
+        -- 无变化时 commit_mongo 返回 false
+        local clean_dirty, clean_update = orm.commit_mongo(doc, { plain = true })
+        assert(clean_dirty == false and next(clean_update) == nil, "无变化时不应产生增量")
+
+        db:runCommand("drop", col_name)
+    end, debug.traceback)
+    client:disconnect()
+    assert(ok, err)
 end
 
 ---@param ws_url string
@@ -981,6 +1163,9 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
             '\nuuid_node_fix_id%{service="%.uuid_mgr"%} (%d+)\n')
         local phase2_fix_id = tonumber(phase2_fix_id_str)
         support.equal(phase2_fix_id, expected_uuid_fix_id, "重启后应精确复用同一节点固定编号")
+
+        -- 真实 MongoDB 8.0 ORM 增量往返一致性校验（B == C）及 players 文档核查
+        verify_orm_mongo_roundtrip(expected_a_pid)
     end, debug.traceback)
 
     client_b:close()

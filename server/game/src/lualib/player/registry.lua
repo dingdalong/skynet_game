@@ -11,6 +11,7 @@ local SYSTEM_REQUESTS = {
 ---@class game.ModuleOrderEntry
 ---@field name string
 ---@field cls game.PlayerModule
+---@field schema string?
 
 ---@class game.RequestRoute
 ---@field module_name string
@@ -66,13 +67,19 @@ end
 ---根据有序模块列表校验并构建请求/命令/GM 路由表（须在 `protocol.attach()` 之后调用）。
 ---@param module_list game.PlayerModule[]
 ---@param protocol_mod table?
+---@param save_schema_mod table?
 ---@return game.PlayerRegistry
-function Registry.build(module_list, protocol_mod)
+function Registry.build(module_list, protocol_mod, save_schema_mod)
     assert(type(module_list) == "table", "module_list 必须是数组")
     local protocol = protocol_mod or require("game.protocol")
     if type(protocol.attach) == "function" then
         protocol.attach()
     end
+    local save_schema = save_schema_mod or require("player.save_schema")
+    assert(
+        type(save_schema) == "table" and type(save_schema.PlayerSave) == "table",
+        "save_schema 缺少 PlayerSave 定义"
+    )
 
     local reg = Registry:new()
     local seen_req_names = {}
@@ -83,13 +90,23 @@ function Registry.build(module_list, protocol_mod)
         assert_non_empty_string(cls.name, string.format("玩家模块 #%d 的 name", index))
         local name = cls.name
         assert(
-            not name:find(".", 1, true) and not name:find("$", 1, true),
-            "玩家模块名不能包含 '.' 或 '$': " .. name
+            not name:find(".", 1, true) and not name:find("$", 1, true) and name:sub(1, 2) ~= "__",
+            "玩家模块名不能包含 '.'/'$' 或以 '__' 开头: " .. name
         )
         assert(not reg.by_name[name], "重复的玩家模块名: " .. name)
         assert(type(cls.new) == "function", "玩家模块必须由 class() 定义: " .. name)
 
-        reg.order[#reg.order + 1] = { name = name, cls = cls }
+        local schema_name = cls.schema
+        if schema_name ~= nil then
+            assert_non_empty_string(schema_name, name .. ".schema")
+            local expected_schema = save_schema[schema_name]
+            assert(
+                type(expected_schema) == "table",
+                string.format("玩家模块 %s 声明的 Schema 未定义: %s", name, schema_name)
+            )
+        end
+
+        reg.order[#reg.order + 1] = { name = name, cls = cls, schema = schema_name }
         reg.by_name[name] = cls
         reg.commands[name] = {}
 

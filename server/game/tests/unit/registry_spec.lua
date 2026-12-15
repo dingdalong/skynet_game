@@ -17,6 +17,7 @@ describe("player.registry", function()
         local reg = Registry.build(Modules, protocol)
         assert.are.equal(1, #reg.order)
         assert.are.equal("demo", reg.order[1].name)
+        assert.are.equal("DemoData", reg.order[1].schema)
 
         local echo_id = assert(protocol.id_of("EchoReq"))
         local echo_route = assert(reg:get_request(echo_id))
@@ -65,13 +66,16 @@ describe("player.registry", function()
             Registry.build({ dup_a, dup_b }, protocol)
         end)
 
-        -- 模块名含非法字符 '.' 或 '$'
+        -- 模块名含非法字符 '.' / '$' 或 ORM 保留前缀 '__'
         assert.has_error(function()
             Registry.build({ make_mod("bad.name", {}) }, protocol)
         end)
         assert.has_error(function()
             Registry.build({ make_mod("$bad", {}) }, protocol)
         end)
+        assert.error_matches(function()
+            Registry.build({ make_mod("__reserved", {}) }, protocol)
+        end, "以 '__' 开头")
 
         -- 重复客户端请求
         local req_a = make_mod("mod_a", {
@@ -138,5 +142,17 @@ describe("player.registry", function()
         assert.has_error(function()
             Registry.build({ orphan }, fake_proto)
         end)
+
+        -- 模块声明未知 Schema 时 fail-fast；声明已有独立 Schema 时无需 PlayerModules 集中登记即可合法注册
+        local bad_schema_mod = make_mod("demo", {})
+        bad_schema_mod.schema = "NonExistentData"
+        assert.error_matches(function()
+            Registry.build({ bad_schema_mod }, protocol)
+        end, "Schema 未定义")
+
+        local other_mod = make_mod("other_mod", {})
+        other_mod.schema = "DemoData"
+        local other_reg = Registry.build({ other_mod }, protocol)
+        assert.are.equal("DemoData", other_reg.order[1].schema)
     end)
 end)

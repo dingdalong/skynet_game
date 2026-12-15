@@ -12,6 +12,89 @@ local player_call = require("game.player_call")
 local PlayerModule = require("player.module")
 local Scope = require("testkit.modules")
 
+---@param doc table
+---@param update table
+local function apply_mongo_update(doc, update)
+    for path, val in pairs(update["$set"] or {}) do
+        local cur = doc
+        local parts = {}
+        for seg in path:gmatch("[^%.]+") do
+            parts[#parts + 1] = seg
+        end
+        for i = 1, #parts - 1 do
+            local p = parts[i]
+            if type(cur[p]) ~= "table" then
+                cur[p] = {}
+            end
+            cur = cur[p]
+        end
+        cur[parts[#parts]] = type(val) == "table" and table.deep_copy(val) or val
+    end
+    for path in pairs(update["$unset"] or {}) do
+        local cur = doc
+        local parts = {}
+        for seg in path:gmatch("[^%.]+") do
+            parts[#parts + 1] = seg
+        end
+        for i = 1, #parts - 1 do
+            cur = cur[parts[i]]
+            if type(cur) ~= "table" then
+                break
+            end
+        end
+        if type(cur) == "table" then
+            cur[parts[#parts]] = nil
+        end
+    end
+end
+
+---@param extra_proto string?
+---@return table
+local function compile_test_save_schema(extra_proto)
+    local tmp_dir = os.tmpname()
+    os.remove(tmp_dir)
+    assert(os.execute(string.format('mkdir -p "%s"', tmp_dir)))
+    local out_file = tmp_dir .. "/schema.lua"
+    local f1 = assert(io.open(tmp_dir .. "/demo.proto", "w"))
+    f1:write([[
+syntax = "proto3";
+package save;
+message DemoData {
+  int64 echo_count = 1;
+  int64 daily_echo_count = 2;
+  string last_message = 3;
+  int64 inbox_count = 4;
+  int64 last_new_day = 5;
+}
+]])
+    f1:close()
+    local has_extra = type(extra_proto) == "string" and extra_proto ~= ""
+    if has_extra then
+        local f2 = assert(io.open(tmp_dir .. "/extra.proto", "w"))
+        f2:write(extra_proto)
+        f2:close()
+    end
+    local f3 = assert(io.open(tmp_dir .. "/player.proto", "w"))
+    f3:write([[
+syntax = "proto3";
+package save;
+message PlayerSave {
+  string account = 1;
+  int64 created_at = 2;
+  int64 last_login_at = 3;
+  int64 last_day_index = 4;
+  int64 last_week_index = 5;
+  map<string, bool> flags = 6;
+  map<string, bool> applied_migrations = 7;
+}
+]])
+    f3:close()
+    assert(os.execute(string.format('sh tools/gen_save_schema.sh "%s" "%s"', tmp_dir, out_file)))
+    local compiled = assert(loadfile(out_file, "t"))()
+    os.execute(string.format('rm -rf "%s"', tmp_dir))
+    return compiled
+end
+
 ---@param on_advance fun(sec: number)?
 ---@return table
 local function make_fake_timer_class(on_advance)
@@ -116,6 +199,8 @@ local function setup_agent(opts)
     local forked_tasks = {}
     local defer_fork = opts.defer_fork == true
     local fail_save_pids = opts.fail_save_pids or {}
+    local load_player_status = opts.load_player_status or {}
+    local save_player_calls = {}
     local fail_done_ids = opts.fail_done_ids or {}
     local fail_mail_sends = opts.fail_mail_sends or {}
     local mail_sends = {}
@@ -144,7 +229,6 @@ local function setup_agent(opts)
             login_rate_capacity = 200,
             login_rate_per_sec = 100,
             min_client_version = "",
-            save_data_check = opts.save_data_check == true,
         },
     }
 
@@ -262,6 +346,26 @@ local function setup_agent(opts)
                     arg1 = col,
                     arg2 = filter,
                 }
+                if target == ".database" and cmd == "load_player" then
+                    local pid = col
+                    if db_find_hook then
+                        db_find_hook(pid)
+                    end
+                    local override_status = load_player_status[pid]
+                    if override_status ~= nil then
+                        return base_error.succ, {
+                            ok = false,
+                            status = override_status,
+                            reason = override_status == "busy" and "pending_write" or "db_unavailable",
+                        }
+                    end
+                    local doc = db_players[pid]
+                    return base_error.succ, {
+                        ok = true,
+                        status = "ok",
+                        doc = doc and table.deep_copy(doc) or nil,
+                    }
+                end
                 if target == ".database" and cmd == "find_one" and col == "players" then
                     if db_find_hook then
                         db_find_hook(filter.player_id)
@@ -273,6 +377,26 @@ local function setup_agent(opts)
             end,
             call = function(target, cmd, col, filter)
                 rpc_calls[#rpc_calls + 1] = { target = target, cmd = cmd, arg1 = col, arg2 = filter }
+                if target == ".database" and cmd == "load_player" then
+                    local pid = col
+                    if db_find_hook then
+                        db_find_hook(pid)
+                    end
+                    local override_status = load_player_status[pid]
+                    if override_status ~= nil then
+                        return base_error.succ, {
+                            ok = false,
+                            status = override_status,
+                            reason = override_status == "busy" and "pending_write" or "db_unavailable",
+                        }
+                    end
+                    local doc = db_players[pid]
+                    return base_error.succ, {
+                        ok = true,
+                        status = "ok",
+                        doc = doc and table.deep_copy(doc) or nil,
+                    }
+                end
                 if target == ".database" and cmd == "find_one" and col == "players" then
                     if db_find_hook then
                         db_find_hook(filter.player_id)
@@ -282,7 +406,7 @@ local function setup_agent(opts)
                 end
                 return base_error.succ, { ok = true }
             end,
-            call_no_timeout = function(target, cmd, col, arg1, arg2)
+            call_no_timeout = function(target, cmd, col, arg1, arg2, arg3, arg4)
                 if target == ".mail" and cmd == "send" then
                     local pid, mail_spec = col, arg1
                     local key = mail_spec.biz_id or mail_spec.title
@@ -296,26 +420,60 @@ local function setup_agent(opts)
                     db_players[arg1.player_id] = table.deep_copy(arg1)
                     return base_error.succ, 1
                 end
-                if target == ".database" and cmd == "update_fields" and col == "players" then
-                    db_update_calls = db_update_calls + 1
-                    local pid = arg1.player_id
+                if target == ".database" and cmd == "flush_player" then
+                    local pid = col
                     if fail_save_pids[pid] then
-                        return base_error.call_fail, 0
+                        return base_error.succ, {
+                            ok = false,
+                            status = "unknown",
+                            accepted = true,
+                            committed = false,
+                            reason = "commit_timeout",
+                        }
+                    end
+                    return base_error.succ, {
+                        ok = true,
+                        status = "committed",
+                        accepted = true,
+                        committed = true,
+                    }
+                end
+                if target == ".database" and cmd == "save_player" then
+                    db_update_calls = db_update_calls + 1
+                    local pid, seq, update, wait_commit = col, arg1, arg2, arg3
+                    save_player_calls[#save_player_calls + 1] = {
+                        player_id = pid,
+                        seq = seq,
+                        update = table.deep_copy(update),
+                        wait_commit = wait_commit,
+                        opts = arg4 and table.deep_copy(arg4) or nil,
+                    }
+                    if fail_save_pids[pid] then
+                        return base_error.succ, {
+                            ok = false,
+                            status = "rejected",
+                            accepted = false,
+                            committed = false,
+                            reason = "capacity_limit",
+                        }
                     end
                     local doc = db_players[pid]
                     if not doc then
-                        return base_error.succ, 0
+                        return base_error.succ, {
+                            ok = false,
+                            status = "failed",
+                            accepted = true,
+                            committed = false,
+                            reason = "deterministic_error",
+                        }
                     end
-                    for k, v in pairs(arg2) do
-                        local mod_name = k:match("^modules%.(.+)$")
-                        if mod_name then
-                            doc.modules = doc.modules or {}
-                            doc.modules[mod_name] = table.deep_copy(v)
-                        else
-                            doc[k] = table.deep_copy(v)
-                        end
-                    end
-                    return base_error.succ, 1
+                    apply_mongo_update(doc, update)
+                    return base_error.succ, {
+                        ok = true,
+                        status = wait_commit and "committed" or "accepted",
+                        accepted = true,
+                        committed = wait_commit == true,
+                    }
                 end
                 if target == ".database" and cmd == "find_and_modify" and col == "pending_ops" then
                     local pid = arg1.query.player_id
@@ -409,6 +567,9 @@ local function setup_agent(opts)
     if opts.modules then
         overrides["player.modules"] = opts.modules
     end
+    if opts.save_schema then
+        overrides["player.save_schema"] = opts.save_schema
+    end
 
     if opts.skip_boot_id ~= true and server_meta.get_boot_id() == nil then
         server_meta._state.boot_id = opts.boot_id or "test-agent-boot"
@@ -465,6 +626,8 @@ local function setup_agent(opts)
         rpc_calls = rpc_calls,
         audits = audits,
         fail_save_pids = fail_save_pids,
+        load_player_status = load_player_status,
+        save_player_calls = save_player_calls,
         fail_done_ids = fail_done_ids,
         fail_mail_sends = fail_mail_sends,
         mail_sends = mail_sends,
@@ -556,7 +719,7 @@ describe("agent service", function()
             ready_hook_calls = ready_hook_calls + 1
             self:send("NoticePush", {
                 from_player_id = "system",
-                message = "sync#" .. ready_hook_calls .. ":daily=" .. self.player.modules.demo.daily_echo_count,
+                message = "sync#" .. ready_hook_calls .. ":daily=" .. self.player.modules.demo.data.daily_echo_count,
             })
         end
 
@@ -616,7 +779,7 @@ describe("agent service", function()
         assert.are.equal(0, env.service:online({}).online)
         assert.are.equal(1, env.service:online({}).loaded)
         assert.are.equal(0, p.head_sid)
-        assert.are.equal(0, p.modules.demo.daily_echo_count)
+        assert.are.equal(0, p.modules.demo.data.daily_echo_count)
         assert.are.equal(0, login_hook_calls)
         assert.are.equal(0, ready_hook_calls)
 
@@ -744,7 +907,7 @@ describe("agent service", function()
             PlayerModule.ctor(self, player, name)
         end
 
-        function FailLoadMod:load()
+        function FailLoadMod:on_load()
             error("bad save")
         end
 
@@ -969,8 +1132,7 @@ describe("agent service", function()
         assert.are.equal(game_error.SESSION_EXPIRED, gap_rec.code)
 
         -- 断线到期存盘失败时不驱逐玩家，重试成功后驱逐且 on_logout 只调用一次
-        p.modules.demo.echo_count = 88
-        p.modules.demo:mark_dirty()
+        p.modules.demo.data.echo_count = 88
         env.service:disconnect({}, "100001", "gate", "gate", "boot-1", 13)
         env.fail_save_pids["100001"] = true
 
@@ -1098,10 +1260,8 @@ describe("agent service", function()
             session_id = 3,
             seq = 1,
         }).ok)
-        env.service.players["100001"].modules.demo.echo_count = 11
-        env.service.players["100001"].modules.demo:mark_dirty()
-        env.service.players["100002"].modules.demo.echo_count = 22
-        env.service.players["100002"].modules.demo:mark_dirty()
+        env.service.players["100001"].modules.demo.data.echo_count = 11
+        env.service.players["100002"].modules.demo.data.echo_count = 22
 
         -- 指标检查
         local families = env.service:metrics(".agent_1")
@@ -1232,10 +1392,10 @@ describe("agent service", function()
         assert.are.equal(1, #f_forbid)
         assert.are.equal(game_error.FORBIDDEN, f_forbid[1].frame.code)
         assert.are.equal("GmRes", f_forbid[1].name)
-        assert.are.equal(0, env.service.players["100001"].modules.demo.echo_count)
+        assert.are.equal(0, env.service.players["100001"].modules.demo.data.echo_count)
 
-        -- 2. 赋予 player.flags.is_gm = true -> 即使 client_enabled=false 也放行自身 module.gm
-        env.service.players["100001"].flags.is_gm = true
+        -- 2. 赋予 player.data.flags.is_gm = true -> 即使 client_enabled=false 也放行自身 module.gm
+        env.service.players["100001"].data.flags.is_gm = true
         local f_ok = send_gm("100001", 1, 11, "set_count", '{"count":42,"player_id":"100002"}')
         assert.are.equal(1, #f_ok)
         assert.are.equal(0, f_ok[1].frame.code)
@@ -1243,8 +1403,8 @@ describe("agent service", function()
         local gm_body = protocol.decode_payload("GmRes", f_ok[1].frame.payload)
         assert.are.same({ echo_count = 42 }, cjson.decode(gm_body.result_json))
         -- 仅修改发起者自身，绝不影响 100002
-        assert.are.equal(42, env.service.players["100001"].modules.demo.echo_count)
-        assert.are.equal(0, env.service.players["100002"].modules.demo.echo_count)
+        assert.are.equal(42, env.service.players["100001"].modules.demo.data.echo_count)
+        assert.are.equal(0, env.service.players["100002"].modules.demo.data.echo_count)
 
         -- 3. 尝试经客户端 GmReq 调用服级命令（kick_all / ban / reload_data / maintenance）-> 404 且绝不转发 .login
         local rpc_count_before = #env.rpc_calls
@@ -1265,7 +1425,7 @@ describe("agent service", function()
         local f_dev_ok = send_gm("100002", 2, 14, "demo.set_count", '{"count":7}')
         assert.are.equal(1, #f_dev_ok)
         assert.are.equal(0, f_dev_ok[1].frame.code)
-        assert.are.equal(7, env.service.players["100002"].modules.demo.echo_count)
+        assert.are.equal(7, env.service.players["100002"].modules.demo.data.echo_count)
 
         -- 审计事件记录完整
         local gm_client_audits = 0
@@ -1366,19 +1526,19 @@ describe("agent service", function()
         env.cfg.runtime.env = "dev"
 
         -- dev 推进 +86400s -> 100001 立刻收到 NewDayPush，daily_echo_count 归零
-        assert.are.equal(1, env.service.players["100001"].modules.demo.daily_echo_count)
+        assert.are.equal(1, env.service.players["100001"].modules.demo.data.daily_echo_count)
         local r_clk = env.service:set_clock_offset({}, 86400, true)
         assert.is_true(r_clk.ok)
         assert.are.equal(86400, clock.get_offset())
         assert.are.equal(1, r_clk.rolled_day)
-        assert.are.equal(0, env.service.players["100001"].modules.demo.daily_echo_count)
+        assert.are.equal(0, env.service.players["100001"].modules.demo.data.daily_echo_count)
         local day_frames = env.collect_delivered_frames()
         assert.are.equal(1, #day_frames)
         assert.are.equal("NewDayPush", day_frames[1].name)
 
         -- 触发一次成功存盘与一次失败存盘
         assert.is_true(env.service.players["100001"]:flush_save())
-        env.service.players["100001"].modules.demo:mark_dirty()
+        env.service.players["100001"].modules.demo.data.echo_count = 99
         env.fail_save_pids["100001"] = true
         assert.is_false(env.service.players["100001"]:flush_save())
         env.fail_save_pids["100001"] = nil
@@ -1567,8 +1727,8 @@ describe("agent service", function()
         }).ok)
         local p2 = env.service.players["100051"]
         env.service:disconnect({}, "100051", "gate", "gate", "boot-1", 3)
-        local orig_check = p2.check_unsaved_mutations
-        p2.check_unsaved_mutations = function()
+        local orig_destroy = p2.destroy
+        p2.destroy = function()
             error("simulated post-save crash")
         end
         local ok_grace = pcall(env.service.timer.advance, env.service.timer, 10)
@@ -1576,7 +1736,7 @@ describe("agent service", function()
         assert.is_nil(env.service.busy["100051"])
         assert.is_nil(env.service.unload_pending["100051"])
         assert.are.equal(0, env.service.unload_active)
-        p2.check_unsaved_mutations = orig_check
+        p2.destroy = orig_destroy
     end)
 
     it("宽限期存盘失败滞留内存(logged_out=true)期间拒绝重连/推送/命令，全新登录可无损恢复脏数据", function()
@@ -1599,18 +1759,17 @@ describe("agent service", function()
         env.send_ready("100060", 1, 2)
         local p = env.service.players["100060"]
         local tok = p.resume_token
-        p.modules.demo.echo_count = 55
-        p.modules.demo:mark_dirty()
+        p.modules.demo.data.echo_count = 55
 
         env.service:disconnect({}, "100060", "gate", "gate", "boot-1", 1)
         env.fail_save_pids["100060"] = true
         env.service.timer:advance(5)
 
-        -- 存盘失败后玩家滞留内存、logged_out=true、dirty_rev > saved_rev
+        -- 存盘失败后玩家滞留内存、logged_out=true、保留未落盘脏数据
         assert.are.equal(p, env.service.players["100060"])
         assert.is_true(p.logged_out)
         assert.are.equal("grace", p.state)
-        assert.is_true(p.module_dirty_rev.demo > p.module_saved_rev.demo)
+        assert.is_true(p:has_dirty())
 
         -- logged_out 期间必须拒绝 ReconnectReq、player_cmd 并静默忽略 push
         local rec_res = env.service:reconnect({}, {
@@ -1658,8 +1817,8 @@ describe("agent service", function()
         assert.are.equal("authed", p.state)
         env.send_ready("100060", 3, 4)
         assert.are.equal("online", p.state)
-        assert.are.equal(55, p.modules.demo.echo_count)
-        assert.is_true(p.module_dirty_rev.demo > p.module_saved_rev.demo)
+        assert.are.equal(55, p.modules.demo.data.echo_count)
+        assert.is_true(p:has_dirty())
 
         -- DB 恢复后落盘写入 55
         env.fail_save_pids["100060"] = nil
@@ -1728,7 +1887,7 @@ describe("agent service", function()
         assert.are.equal(0, frames[1].frame.sid)
         local p = assert(env.service.players["100070"])
         assert.are.equal("authed", p.state)
-        assert.are.equal(1, p.modules.demo.inbox_count)
+        assert.are.equal(1, p.modules.demo.data.inbox_count)
         assert.are.equal(0, p.head_sid)
         assert.are.equal("claimed", env.get_pending_op("100070", "op-login-1").status)
         env.flush_forks()
@@ -1746,7 +1905,7 @@ describe("agent service", function()
         env.clear_events()
         env.service:wake_inbox({}, "100070")
         env.flush_forks()
-        assert.are.equal(6, p.modules.demo.echo_count)
+        assert.are.equal(6, p.modules.demo.data.echo_count)
         assert.are.equal("done", env.get_pending_op("100070", "op-while-authed").status)
         assert.are.equal(0, p.head_sid)
         assert.are.equal(0, #env.collect_delivered_frames())
@@ -1867,7 +2026,7 @@ describe("agent service", function()
                     if should_fail then
                         error("migration boom")
                     end
-                    p.flags.migrated = true
+                    p.data.flags.migrated = true
                 end,
             },
         }
@@ -1877,12 +2036,10 @@ describe("agent service", function()
                 ["100071"] = {
                     player_id = "100071",
                     account = "mig_user",
-                    schema_version = 1,
                     created_at = 1704500000,
-                    updated_at = 1704500000,
                     last_login_at = 1704500000,
-                    last_logout_at = 1704500000,
-                    last_daily_reset = 20240106,
+                    last_day_index = 19728,
+                    last_week_index = 2818,
                     flags = {},
                     applied_migrations = {},
                     modules = {},
@@ -1925,8 +2082,8 @@ describe("agent service", function()
             seq = 2,
         })
         assert.is_true(r_ok.ok)
-        assert.is_true(env.service.players["100071"].flags.migrated)
-        assert.is_true(env.service.players["100071"].applied_migrations["20260101_fail_once"])
+        assert.is_true(env.service.players["100071"].data.flags.migrated)
+        assert.is_true(env.service.players["100071"].data.applied_migrations["20260101_fail_once"])
     end)
 
     it("生命周期钩子与 wake_inbox 均受 PLAYER_CALL_GUARD 保护，wake_inbox 先跨天再消费收件箱，停机先 on_logout 再 datatable.detach", function()
@@ -1952,29 +2109,36 @@ describe("agent service", function()
             },
         }
 
+        local guard_schema = compile_test_save_schema([[
+syntax = "proto3";
+package save;
+message GuardData {
+  int64 daily_grants = 1;
+}
+]])
+
         local GuardMod = setmetatable(class(), { __index = PlayerModule })
         GuardMod.name = "guard_mod"
+        GuardMod.schema = "GuardData"
         function GuardMod:ctor(player, name)
             PlayerModule.ctor(self, player, name)
-            self.daily_grants = 0
         end
 
         function GuardMod:on_create()
             record_guard("on_create", self.player.player_id)
+            self.data.daily_grants = 0
         end
 
         function GuardMod:on_new_day()
             trace[#trace + 1] = "on_new_day"
-            self.daily_grants = 0
-            self:mark_dirty()
+            self.data.daily_grants = 0
         end
 
         function GuardMod:on_inbox(op)
             if op.kind == "daily_grant" then
                 record_guard("wake_inbox", self.player.player_id)
                 trace[#trace + 1] = "on_inbox"
-                self.daily_grants = self.daily_grants + (op.payload.amount or 1)
-                self:mark_dirty()
+                self.data.daily_grants = (self.data.daily_grants or 0) + (op.payload.amount or 1)
                 return true
             end
             return false
@@ -1994,27 +2158,22 @@ describe("agent service", function()
             end
         end
 
-        function GuardMod:dump()
-            return { daily_grants = self.daily_grants }
-        end
-
         local demo_mod = require("player.modules.demo")
         local env = setup_agent({
             modules = { demo_mod, GuardMod },
+            save_schema = guard_schema,
             session_timeout_sec = 10,
             db_players = {
                 ["100081"] = {
                     player_id = "100081",
                     account = "g2",
-                    schema_version = 1,
                     created_at = 1704500000,
-                    updated_at = 1704500000,
                     last_login_at = 1704500000,
-                    last_logout_at = 1704500000,
-                    last_daily_reset = 20240107,
+                    last_day_index = 19728,
+                    last_week_index = 2818,
                     flags = {},
                     applied_migrations = {},
-                    modules = {},
+                    modules = { demo = {}, guard_mod = { daily_grants = 0 } },
                 },
             },
         })
@@ -2045,7 +2204,7 @@ describe("agent service", function()
         assert.is_true(self_call_blocked.on_create)
         assert.is_nil(guard_observed.migration)
         local p1 = env.service.players["100080"]
-        p1.modules.guard_mod.daily_grants = 99
+        p1.modules.guard_mod.data.daily_grants = 99
 
         -- 2. 跨入次日后由 wake_inbox 唤醒：必须先执行 on_new_day 清零昨日，再消费今日收件箱
         env.set_now(1704600000 + 86400)
@@ -2053,7 +2212,7 @@ describe("agent service", function()
             { _id = "op-daily-1", player_id = "100080", kind = "daily_grant", payload = { amount = 7 } },
         }
         env.service:wake_inbox({}, "100080")
-        assert.are.equal(7, p1.modules.guard_mod.daily_grants)
+        assert.are.equal(7, p1.modules.guard_mod.data.daily_grants)
         assert.are.same({ "on_new_day", "on_inbox" }, trace)
 
         -- 3. 断线与宽限期超时触发 on_disconnect 与 grace_logout
@@ -2163,7 +2322,7 @@ describe("agent service", function()
         env.send_ready("100090", 1, 2)
         env.flush_forks()
         local p = env.service.players["100090"]
-        assert.are.equal(3, p.modules.demo.echo_count)
+        assert.are.equal(3, p.modules.demo.data.echo_count)
         assert.are.equal(0, p.head_sid)
         assert.are.equal("done", env.get_pending_op("100090", "op-race-1").status)
 
@@ -2197,7 +2356,7 @@ describe("agent service", function()
             created_at = 2,
         }
         env.service:wake_inbox({}, "100090")
-        assert.are.equal(5, p.modules.demo.echo_count)
+        assert.are.equal(5, p.modules.demo.data.echo_count)
 
         pause_done = true
         local save_co = coroutine.create(function()
@@ -2234,7 +2393,7 @@ describe("agent service", function()
             created_at = 5,
         }
         env.service:wake_inbox({}, "100090")
-        assert.are.equal(9, p.modules.demo.echo_count)
+        assert.are.equal(9, p.modules.demo.data.echo_count)
 
         -- 恢复在途存盘协程（触发 resave_after_flight 自动落盘并完成 op-race-2 翻 done 与毒消息翻 failed）
         assert.is_true(coroutine.resume(save_co))
@@ -2257,7 +2416,7 @@ describe("agent service", function()
         env.fail_done_ids["op-done-fail"] = true
         env.service:wake_inbox({}, "100090")
         env.flush_forks()
-        assert.are.equal(10, p.modules.demo.echo_count)
+        assert.are.equal(10, p.modules.demo.data.echo_count)
         assert.are.equal(10, shared_db_players["100090"].modules.demo.echo_count)
         assert.are.equal("claimed", env.get_pending_op("100090", "op-done-fail").status)
         assert.is_false(p:has_dirty())
@@ -2315,7 +2474,7 @@ describe("agent service", function()
             session_id = 3,
             seq = 1,
         }).ok)
-        assert.are.equal(10, env.service.players["100090"].modules.demo.echo_count)
+        assert.are.equal(10, env.service.players["100090"].modules.demo.data.echo_count)
         assert.are.equal("claimed", env.get_pending_op("100090", "op-crash-before-save").status)
     end)
 
@@ -2453,7 +2612,7 @@ describe("agent service", function()
         -- 3. 租约到期即使 flush_save 失败，logged_out=true 时立刻清理业务定时器且不执行 Redis del
         p:timer_every(1, "demo", "queued_cb")
         assert.is_not_nil(next(p.timer_handles))
-        p.modules.demo:mark_dirty()
+        p.modules.demo.data.echo_count = 1
         env.fail_save_pids["100201"] = true
         env.clear_events()
         env.service.timer:advance(10)
@@ -2520,12 +2679,12 @@ describe("agent service", function()
             can_grant = function(_id, count) return 0, count end, -- 模拟背包已满，全部溢出
             apply_cost = function(id, count)
                 bal[id] = (bal[id] or 0) - count
-                p.modules.demo:mark_dirty()
+                p.modules.demo.data.echo_count = (p.modules.demo.data.echo_count or 0) + 1
                 return true
             end,
             apply_grant = function(id, count)
                 bal[id] = (bal[id] or 0) + count
-                p.modules.demo:mark_dirty()
+                p.modules.demo.data.echo_count = (p.modules.demo.data.echo_count or 0) + 1
                 return true
             end,
         }
@@ -2641,8 +2800,7 @@ describe("agent service", function()
         -- 场景 4：通过正常增量存档改名，遇冲突失败后仍可正常存盘与卸载重登
         env.fail_save_pids["100301"] = true
         local ok_ren_fail = p2:rename("ConflictName", function()
-            p2.modules.demo.echo_count = 42
-            p2.modules.demo:mark_dirty()
+            p2.modules.demo.data.echo_count = 42
             return true
         end)
         assert.is_false(ok_ren_fail)
@@ -3070,7 +3228,7 @@ describe("agent service", function()
             state_during_on_ready = self.player.state
             self:send("NoticePush", {
                 from_player_id = "full_sync",
-                message = "echo=" .. self.player.modules.demo.echo_count .. ";tag=" .. self.init_tag,
+                message = "echo=" .. self.player.modules.demo.data.echo_count .. ";tag=" .. self.init_tag,
             })
         end
 
@@ -3221,37 +3379,37 @@ describe("agent service", function()
 
     it("shutdown_kick 同步置 closing 拦截新登录与重连，普通 GM kick_all 不受影响，且区分 on_logout 业务异常与框架队列异常", function()
         local calls = { a = 0, b = 0, c = 0 }
+        local shutdown_schema = compile_test_save_schema([[
+syntax = "proto3";
+package save;
+message ModAData {
+  int64 settled = 1;
+}
+message ModCData {
+  int64 done = 1;
+}
+]])
+
         local ModA = setmetatable(class(), { __index = PlayerModule })
         ModA.name = "mod_a"
+        ModA.schema = "ModAData"
         function ModA:ctor(player, name)
             PlayerModule.ctor(self, player, name)
-            self.settled = 0
         end
 
-        function ModA:load(data)
-            self.settled = data and data.settled or 0
-        end
-
-        function ModA:dump()
-            return { settled = self.settled }
+        function ModA:on_create()
+            self.data.settled = 0
         end
 
         function ModA:on_logout()
             calls.a = calls.a + 1
-            self.settled = self.settled + 10
-            self:mark_dirty()
+            self.data.settled = (self.data.settled or 0) + 10
         end
 
         local ModB = setmetatable(class(), { __index = PlayerModule })
         ModB.name = "mod_b"
         function ModB:ctor(player, name)
             PlayerModule.ctor(self, player, name)
-        end
-
-        function ModB:load() end
-
-        function ModB:dump()
-            return {}
         end
 
         function ModB:on_logout()
@@ -3261,28 +3419,24 @@ describe("agent service", function()
 
         local ModC = setmetatable(class(), { __index = PlayerModule })
         ModC.name = "mod_c"
+        ModC.schema = "ModCData"
         function ModC:ctor(player, name)
             PlayerModule.ctor(self, player, name)
-            self.done = 0
         end
 
-        function ModC:load(data)
-            self.done = data and data.done or 0
-        end
-
-        function ModC:dump()
-            return { done = self.done }
+        function ModC:on_create()
+            self.data.done = 0
         end
 
         function ModC:on_logout()
             calls.c = calls.c + 1
-            self.done = self.done + 1
-            self:mark_dirty()
+            self.data.done = (self.data.done or 0) + 1
         end
 
         local demo_mod = require("player.modules.demo")
         local env = setup_agent({
             modules = { demo_mod, ModA, ModB, ModC },
+            save_schema = shutdown_schema,
         })
         finally(function()
             env.scope:restore()
@@ -3418,5 +3572,135 @@ describe("agent service", function()
         assert.are.equal(3, calls.a)
         assert.are.equal(3, calls.b)
         assert.are.equal(3, calls.c)
+    end)
+
+    it("Agent:login 正确映射 Database load_player 的 busy/unavailable 状态；下线与关服以 wait_commit=false 交接释放", function()
+        local env = setup_agent({ session_timeout_sec = 5 })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        -- 1. Database 存在待写数据时返回 busy -> Agent:login 透传 ErrorCode.BUSY
+        env.load_player_status["600001"] = "busy"
+        local res_busy = env.service:login({}, {
+            player_id = "600001",
+            account = "busy_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 1,
+            seq = 1,
+        })
+        assert.is_false(res_busy.ok)
+        assert.are.equal(game_error.BUSY, res_busy.code)
+        assert.is_nil(env.service.players["600001"])
+
+        -- 2. Database 读盘不可用返回 unavailable -> Agent:login 映射为 ErrorCode.SERVER_BUSY
+        env.load_player_status["600001"] = "unavailable"
+        local res_unavail = env.service:login({}, {
+            player_id = "600001",
+            account = "busy_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 1,
+            seq = 2,
+        })
+        assert.is_false(res_unavail.ok)
+        assert.are.equal(game_error.SERVER_BUSY, res_unavail.code)
+
+        -- 3. 恢复后正常登录，宽限期到期下线调用 save_player(..., wait_commit=false) 交接并释放玩家
+        env.load_player_status["600001"] = nil
+        assert.is_true(env.service:login({}, {
+            player_id = "600001",
+            account = "busy_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 1,
+            seq = 3,
+        }).ok)
+        env.send_ready("600001", 1, 4)
+        env.service.players["600001"].modules.demo.data.echo_count = 7
+        env.service:disconnect({}, "600001", "gate", "gate", "boot-1", 1)
+
+        env.service.timer:advance(10)
+        assert.is_nil(env.service.players["600001"])
+        assert.are.equal(1, #env.save_player_calls)
+        assert.is_false(env.save_player_calls[1].wait_commit)
+
+        -- 4. 关服同样以 wait_commit = false 交接释放玩家
+        assert.is_true(env.service:login({}, {
+            player_id = "600001",
+            account = "busy_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 2,
+            seq = 5,
+        }).ok)
+        env.send_ready("600001", 2, 6)
+        env.service.players["600001"].modules.demo.data.echo_count = 9
+        assert.is_true(env.service:close())
+        assert.is_nil(env.service.players["600001"])
+        assert.are.equal(2, #env.save_player_calls)
+        assert.is_false(env.save_player_calls[2].wait_commit)
+    end)
+
+    it("单模块 ORM 采集异常时 Agent:close() 仍保存其余正常模块并顺利释放玩家，不阻塞服务器关闭", function()
+        local broken_schema = compile_test_save_schema([[
+syntax = "proto3";
+package save;
+message BrokenModData {
+  repeated int64 slots = 1;
+}
+]])
+        local BrokenMod = setmetatable(class(), { __index = PlayerModule })
+        BrokenMod.name = "broken"
+        BrokenMod.schema = "BrokenModData"
+        function BrokenMod:ctor(player, name)
+            PlayerModule.ctor(self, player, name)
+        end
+
+        function BrokenMod:on_create()
+            self.data.slots = {}
+        end
+
+        local env = setup_agent({
+            modules = { require("player.modules.demo"), BrokenMod },
+            save_schema = broken_schema,
+        })
+        finally(function()
+            env.service:close()
+            env.scope:restore()
+        end)
+
+        assert.is_true(env.service:login({}, {
+            player_id = "600009",
+            account = "broken_mod_user",
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "boot-1",
+            budget_ticks = 1000,
+            session_id = 1,
+            seq = 1,
+        }).ok)
+        env.send_ready("600009", 1, 2)
+
+        local p = env.service.players["600009"]
+        p.modules.demo.data.echo_count = 42
+        -- 制造稀疏数组空洞触发 broken 模块 commit_mongo 抛错
+        p.modules.broken.data.slots = { 10, 20 }
+        p.modules.broken.data.slots[1] = nil
+
+        -- 关服必须保存正常模块 demo 并顺利释放玩家，绝不因单模块异常阻断关服
+        assert.is_true(env.service:close())
+        assert.is_nil(env.service.players["600009"])
+        assert.are.equal(42, env.db_players["600009"].modules.demo.echo_count)
     end)
 end)

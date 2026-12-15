@@ -1,7 +1,9 @@
+local orm = require("orm")
 local protobuf = require("helper.protobuf")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
 local datatable = require("game.datatable")
+local save_schema = require("player.save_schema")
 local Scope = require("testkit.modules")
 
 describe("player.modules.demo", function()
@@ -15,7 +17,7 @@ describe("player.modules.demo", function()
         datatable.reset()
     end)
 
-    it("处理 EchoReq、读取真实 demo 配表、NoticeReq 跨玩家非阻塞发送、GM、跨天与收件箱", function()
+    it("处理 EchoReq、读取真实 demo 配表、NoticeReq 跨玩家非阻塞发送、GM、跨天与收件箱并通过 ORM 自动追踪增量", function()
         -- 使用真实 data/demo.lua 与 injectable sharetable mock 验证配表读取
         local shared = {}
         local fake_deps = {
@@ -70,23 +72,22 @@ describe("player.modules.demo", function()
         end)
 
         local DemoModule = require("player.modules.demo")
-        local dirty_calls = 0
+        assert.are.equal("DemoData", DemoModule.schema)
+
         local pushed = {}
         local fake_player = {
             player_id = "100001",
-            mark_dirty = function(_, mod_name)
-                assert.are.equal("demo", mod_name)
-                dirty_calls = dirty_calls + 1
-            end,
             send_push = function(_, push_name, body)
                 pushed[#pushed + 1] = { name = push_name, body = body }
             end,
         }
 
         local mod = DemoModule:new(fake_player, "demo")
-        -- 容忍旧档 nil
-        mod:load(nil)
-        assert.are.equal(0, mod.echo_count)
+        mod.data = save_schema.DemoData.new({})
+        mod:on_create()
+        orm.clear_dirty(mod.data)
+        assert.are.equal(0, mod.data.echo_count)
+        assert.is_false(orm.is_dirty(mod.data))
 
         -- EchoReq 正常路径（同时验证 datacheck.demo 构建的 by_code 二级索引）
         assert.are.equal("Demo Alpha", assert(mod:find_item_by_code("demo_alpha")).name)
@@ -100,13 +101,23 @@ describe("player.modules.demo", function()
             player_id = "100001",
             demo_item_name = "Demo Alpha",
         }, res1)
-        assert.are.equal(1, dirty_calls)
-        assert.are.equal(1, mod.daily_echo_count)
+        assert.is_true(orm.is_dirty(mod.data))
+        assert.are.equal(1, mod.data.daily_echo_count)
+        local dirty1, patch1 = orm.commit_mongo(mod.data, { plain = true })
+        assert.is_true(dirty1)
+        assert.are.same({
+            ["$set"] = {
+                echo_count = 1,
+                daily_echo_count = 1,
+                last_message = "hello",
+            },
+        }, patch1)
 
-        -- EchoReq 空消息返回业务错误 DEMO_INVALID_TEXT
+        -- EchoReq 空消息返回业务错误 DEMO_INVALID_TEXT，不产生脏状态
         local bad_res, bad_code = mod:on_echo({ message = "" })
         assert.is_nil(bad_res)
         assert.are.equal(game_error.DEMO_INVALID_TEXT, bad_code)
+        assert.is_false(orm.is_dirty(mod.data))
 
         -- NoticeReq 走非阻塞 player_call.send
         local notice_res = mod:on_notice({ target_player_id = "100002", message = "hi bob" })
@@ -128,20 +139,21 @@ describe("player.modules.demo", function()
         -- GM set_count
         local gm_res = mod:gm_set_count({ count = 42 })
         assert.are.same({ echo_count = 42 }, gm_res)
-        assert.are.equal(42, mod.echo_count)
+        assert.are.equal(42, mod.data.echo_count)
+        assert.is_true(orm.is_dirty(mod.data))
         local gm_bad, gm_bad_code = mod:gm_set_count({ count = -1 })
         assert.is_nil(gm_bad)
         assert.are.equal(game_error.BAD_REQUEST, gm_bad_code)
 
         -- 跨天重置 daily_echo_count
         mod:on_new_day(10, 11)
-        assert.are.equal(0, mod.daily_echo_count)
-        assert.are.equal(11, mod.last_new_day)
+        assert.are.equal(0, mod.data.daily_echo_count)
+        assert.are.equal(11, mod.data.last_new_day)
 
         -- 收件箱处理
         assert.is_true(mod:on_inbox({ _id = "op-1", kind = "demo_grant", payload = { count = 5 } }))
-        assert.are.equal(47, mod.echo_count)
-        assert.are.equal(1, mod.inbox_count)
+        assert.are.equal(47, mod.data.echo_count)
+        assert.are.equal(1, mod.data.inbox_count)
 
         assert.is_true(mod:on_inbox({
             _id = "op-2",
@@ -152,11 +164,10 @@ describe("player.modules.demo", function()
         assert.are.same({ from_player_id = "gm", message = "welcome" }, pushed[2].body)
         assert.is_false(mod:on_inbox({ _id = "op-3", kind = "unknown_op", payload = {} }))
 
-        -- dump / load 往返一致
-        local dumped = mod:dump()
-        local mod2 = DemoModule:new(fake_player, "demo")
-        mod2:load(dumped)
-        assert.are.same(dumped, mod2:dump())
+        -- orm.export / DemoData.new 往返一致
+        local exported = orm.export(mod.data)
+        local reloaded_data = save_schema.DemoData.new(table.deep_copy(exported))
+        assert.are.same(exported, orm.export(reloaded_data))
     end)
 
     it("拒绝含 NUL 字节的文本消息，并在 gm_set_count 与 demo_grant 严格校验 uint32 整数边界", function()
@@ -179,15 +190,14 @@ describe("player.modules.demo", function()
         end)
 
         local DemoModule = require("player.modules.demo")
-        local dirty_calls = 0
         local fake_player = {
             player_id = "100001",
-            mark_dirty = function()
-                dirty_calls = dirty_calls + 1
-            end,
             send_push = function() end,
         }
         local mod = DemoModule:new(fake_player, "demo")
+        mod.data = save_schema.DemoData.new({})
+        mod:on_create()
+        orm.clear_dirty(mod.data)
 
         -- on_echo 与 on_notice 必须拒绝任何 NUL 字节与非法 UTF-8（防 lua-bson 编码永久砖档）
         for _, bad_msg in ipairs({ "\0A", "\0\n", "hello\0world", "\xff\xfe", "\xc3\x28" }) do
@@ -199,37 +209,38 @@ describe("player.modules.demo", function()
             assert.is_nil(r2)
             assert.are.equal(game_error.DEMO_INVALID_TEXT, c2)
         end
-        assert.are.equal(0, dirty_calls)
+        assert.is_false(orm.is_dirty(mod.data))
         assert.are.equal(0, #sent_player_calls)
 
         -- demo_notice 参数非字符串或非法 UTF-8 时拒绝，绝不提前递增 inbox_count
         assert.is_false(mod:on_inbox({ _id = "op-bad-notice", kind = "demo_notice", payload = { message = 12345 } }))
         assert.is_false(mod:on_inbox({ _id = "op-bad-utf8", kind = "demo_notice", payload = { message = "\xff\xfe" } }))
-        assert.are.equal(0, mod.inbox_count)
-        assert.are.equal(0, dirty_calls)
+        assert.are.equal(0, mod.data.inbox_count)
+        assert.is_false(orm.is_dirty(mod.data))
 
         -- gm_set_count 接受 0..0xFFFFFFFF，拒绝越界、浮点、NaN 与 Inf
         local ok_zero = mod:gm_set_count({ count = 0 })
         assert.are.same({ echo_count = 0 }, ok_zero)
         local ok_max = mod:gm_set_count({ count = 0xFFFFFFFF })
         assert.are.same({ echo_count = 0xFFFFFFFF }, ok_max)
+        orm.clear_dirty(mod.data)
 
         for _, bad_val in ipairs({ -1, 1.5, 0x100000000, 1e20, math.huge, -math.huge, 0 / 0, "inf", "nan", "abc" }) do
             local res, code = mod:gm_set_count({ count = bad_val })
             assert.is_nil(res)
             assert.are.equal(game_error.BAD_REQUEST, code)
         end
-        assert.are.equal(0xFFFFFFFF, mod.echo_count)
+        assert.are.equal(0xFFFFFFFF, mod.data.echo_count)
+        assert.is_false(orm.is_dirty(mod.data))
 
         -- demo_grant：溢出 uint32 上限时拒绝；重置后拒绝非法数字，允许合法整数与缺省 count=1
-        local dirty_before_bad = dirty_calls
         assert.is_false(mod:on_inbox({ _id = "op-overflow", kind = "demo_grant", payload = { count = 1 } }))
-        assert.are.equal(0xFFFFFFFF, mod.echo_count)
-        assert.are.equal(0, mod.inbox_count)
-        assert.are.equal(dirty_before_bad, dirty_calls)
+        assert.are.equal(0xFFFFFFFF, mod.data.echo_count)
+        assert.are.equal(0, mod.data.inbox_count)
+        assert.is_false(orm.is_dirty(mod.data))
 
         assert.are.same({ echo_count = 10 }, mod:gm_set_count({ count = 10 }))
-        dirty_before_bad = dirty_calls
+        orm.clear_dirty(mod.data)
         for _, bad_delta in ipairs({ -1, 1.5, 0x100000000, 1e20, math.huge, -math.huge, 0 / 0, "inf", "nan", "bad" }) do
             assert.is_false(mod:on_inbox({
                 _id = "op-bad",
@@ -237,14 +248,15 @@ describe("player.modules.demo", function()
                 payload = { count = bad_delta },
             }))
         end
-        assert.are.equal(10, mod.echo_count)
-        assert.are.equal(0, mod.inbox_count)
-        assert.are.equal(dirty_before_bad, dirty_calls)
+        assert.are.equal(10, mod.data.echo_count)
+        assert.are.equal(0, mod.data.inbox_count)
+        assert.is_false(orm.is_dirty(mod.data))
 
         assert.is_true(mod:on_inbox({ _id = "op-default", kind = "demo_grant", payload = {} }))
-        assert.are.equal(11, mod.echo_count)
+        assert.are.equal(11, mod.data.echo_count)
         assert.is_true(mod:on_inbox({ _id = "op-str", kind = "demo_grant", payload = { count = "9" } }))
-        assert.are.equal(20, mod.echo_count)
-        assert.are.equal(2, mod.inbox_count)
+        assert.are.equal(20, mod.data.echo_count)
+        assert.are.equal(2, mod.data.inbox_count)
+        assert.is_true(orm.is_dirty(mod.data))
     end)
 end)

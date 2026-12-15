@@ -32,14 +32,13 @@ defaults.game = {
     replay_ring_size = 128,
     replay_ring_max_bytes = 262144,
     save_interval_sec = 300,
-    save_jitter_sec = 30,
+    save_jitter_sec = 120,
     shutdown_save_concurrency = 16,
     shutdown_save_retries = 3,
     max_online = 10000,
     login_rate_capacity = 200,
     login_rate_per_sec = 100,
     min_client_version = "",
-    save_data_check = false,
 }
 
 return defaults

@@ -2,14 +2,17 @@ local class = require("class")
 
 ---@class game.PlayerModule
 ---@field name string 模块唯一名称（用于存档字段 `modules.<name>` 与跨玩家命令路由）
+---@field schema string? 持久化 Schema 消息名（如 `"DemoData"`）；纯运行时模块留空
 ---@field requests table<string, string> 客户端请求映射 `{ ReqName = "method_name" }`
 ---@field commands table<string, string> 内部跨玩家命令映射 `{ cmd_name = "method_name" }`
 ---@field gm table<string, string> 玩家级 GM 命令映射 `{ gm_name = "method_name" }`
 ---@field new fun(self: game.PlayerModule, player: game.Player, name?: string): game.PlayerModule
 ---@field player game.Player 所属玩家对象
+---@field data table? 由框架创建的独立 ORM 持久化根对象（按模块独立采集并隔离异常），纯运行时模块为 `nil`
 local PlayerModule = class()
 
 PlayerModule.name = ""
+PlayerModule.schema = nil
 PlayerModule.requests = {}
 PlayerModule.commands = {}
 PlayerModule.gm = {}
@@ -18,14 +21,10 @@ PlayerModule.gm = {}
 ---@param name string?
 function PlayerModule:ctor(player, name)
     self.player = player
+    self.data = nil
     if name ~= nil then
         self.name = name
     end
-end
-
----标记本模块数据已变更，下次落盘时增量写入。
-function PlayerModule:mark_dirty()
-    self.player:mark_dirty(self.name)
 end
 
 ---向所属玩家推送下行消息（会分配 `sid` 并进入断线重连回放环）。
@@ -97,18 +96,11 @@ function PlayerModule:cancel_timer(handle)
     return self.player:cancel_timer(handle)
 end
 
----从存档加载本模块数据；新模块上线时旧档可能为 `nil`，实现须容忍缺省。
----@param _data table?
-function PlayerModule:load(_data) end
-
----导出可安全写入 MongoDB BSON 的纯表快照；无持久化状态的模块可返回 `nil`。
----@return table?
-function PlayerModule:dump()
-    return nil
-end
-
----首次创角时调用（在写入初始存档之前）。
+---首次创角或老档新增本持久化模块时调用，用于初始化 `self.data` 默认值。
 function PlayerModule:on_create() end
+
+---从已有存档加载并绑定 `self.data` 后调用（可选），用于构建纯运行时缓存或校验状态；抛错将中止本次登录。
+function PlayerModule:on_load() end
 
 ---首次 `ReadyReq` 时在 `authed` 态触发一次，用于一次性上线初始化（定时器、监听、上线状态等；期间业务推送会被丢弃，防止增量抢在全量前；不随重复 `ReadyReq` 重跑）。
 function PlayerModule:on_login() end

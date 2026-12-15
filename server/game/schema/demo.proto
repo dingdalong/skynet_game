@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package save;
+
+message DemoData {
+  int64 echo_count = 1;
+  int64 daily_echo_count = 2;
+  string last_message = 3;
+  int64 inbox_count = 4;
+  int64 last_new_day = 5;
+}

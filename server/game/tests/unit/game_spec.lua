@@ -59,7 +59,7 @@ describe("game config and main", function()
         assert.are.equal("game", cfg.node.name)
         assert.are.equal(19202, cfg.admin.port)
         assert.are.equal(2, cfg.topology.agents_per_game)
-        assert.is_false(cfg.game.save_data_check)
+        assert.are.equal(120, cfg.game.save_jitter_sec)
 
         -- node.name 不在 topology.game_nodes 中时 fail-fast
         assert.has_error(function()
@@ -152,7 +152,6 @@ describe("game config and main", function()
             GAME_SAVE_INTERVAL_SEC = "120",
             GAME_MAX_ONLINE = "5000",
             GAME_MIN_CLIENT_VERSION = "1.2.0",
-            GAME_SAVE_DATA_CHECK = "true",
         }
         local fake_loader = {
             mongo_database_env = function()
@@ -182,7 +181,6 @@ describe("game config and main", function()
         assert.are.equal(120, env.game.save_interval_sec)
         assert.are.equal(5000, env.game.max_online)
         assert.are.equal("1.2.0", env.game.min_client_version)
-        assert.is_true(env.game.save_data_check)
         assert.are.same({ host = "10.0.0.9", port = 6380 }, env.redis)
     end)
 

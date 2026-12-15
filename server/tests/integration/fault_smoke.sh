@@ -299,7 +299,7 @@ start_gate "$temp_dir/ctrl-gate-4" "$log_dir/gate-4.log" 5 3 4 256 3 0 2
 run_probe_sync "gate_protections" "FAULT_SUITE_GATE_PROTECT_OK" "$log_dir/probe-gate-protect.log"
 stop_nodes "$temp_dir/ctrl-game-4" "$temp_dir/ctrl-gate-4" "网关实时防护演练"
 
-# Suite 5: 场景 7（B-02 真实 MongoDB 断连下停服存盘失败保活 + 全体玩家先踢下线 + 人工重试补存恢复）
+# Suite 5: 场景 7（真实 MongoDB 故障演练：运行期断库下线交接+重登 BUSY+恢复落库 + 关服断库 Database 暂停排空与恢复自动退出）
 proxy_block="$barrier_dir/s5_block_mongo"
 proxy_ready="$barrier_dir/s5_proxy_ready"
 python3 "$tests_dir/integration/mongo_fault_proxy.py" 27018 "${MONGO_PORT:-27017}" "$proxy_block" "$proxy_ready" \
@@ -307,7 +307,7 @@ python3 "$tests_dir/integration/mongo_fault_proxy.py" 27018 "${MONGO_PORT:-27017
 proxy_pid=$!
 wait_ready "$proxy_pid" "$proxy_ready"
 
-start_game "$temp_dir/ctrl-game-5a" "$log_dir/game-5a.log" 30 128 27018 19212 300
+start_game "$temp_dir/ctrl-game-5a" "$log_dir/game-5a.log" 3 128 27018 19212 300
 start_gate "$temp_dir/ctrl-gate-5" "$log_dir/gate-5.log" 1 2
 
 (
@@ -322,38 +322,50 @@ start_gate "$temp_dir/ctrl-gate-5" "$log_dir/gate-5.log" 1 2
 ) >"$log_dir/probe-shutdown-recover.log" 2>&1 &
 probe_pid=$!
 
+# Part A：运行期切断 MongoDB -> 玩家下线交接释放 -> 等待进入 3s 退避窗口后恢复连通 -> 探针校验重登 BUSY 与排空续接
+wait_barrier "$probe_pid" "$barrier_dir/s5_block_runtime"
+touch "$proxy_block"
+sleep 0.2
+printf 'ready\n' >"$barrier_dir/s5_runtime_blocked.tmp"
+mv "$barrier_dir/s5_runtime_blocked.tmp" "$barrier_dir/s5_runtime_blocked"
+
+wait_barrier "$probe_pid" "$barrier_dir/s5_wait_backoff_and_unblock"
+wait_log_pattern "$game_pid" "$log_dir/game-5a.log" "save_player_retry.*attempts=5"
+rm -f "$proxy_block"
+printf 'ready\n' >"$barrier_dir/s5_runtime_unblocked.tmp"
+mv "$barrier_dir/s5_runtime_unblocked.tmp" "$barrier_dir/s5_runtime_unblocked"
+
+# Part B：关服期间切断 MongoDB -> Agent 下线交接后关闭 -> Database 暂停退出并持续告警（.alert 保持 ready）-> 恢复后自动排空退出
 wait_barrier "$probe_pid" "$barrier_dir/s5_trigger_fault_shutdown"
 touch "$proxy_block"
 sleep 0.2
 touch "$temp_dir/ctrl-game-5a/skynet-stop"
 
-wait_log_pattern "$game_pid" "$log_dir/game-5a.log" "shutdown_save_failed"
-wait_log_pattern "$game_pid" "$log_dir/game-5a.log" "优雅关服失败"
+wait_log_pattern "$game_pid" "$log_dir/game-5a.log" "shutdown_drain_waiting"
 
 if [ -f "$temp_dir/ctrl-game-5a/skynet-ready" ]; then
     printf 'Suite 5 关服开始后未删除 skynet-ready\n' >&2
     exit 1
 fi
 if ! kill -0 "$game_pid" 2>/dev/null; then
-    printf 'Suite 5 存盘失败后 game 进程提前退出，未保活等待人工重试\n' >&2
+    printf 'Suite 5 数据库故障关服时 game 进程提前退出，未暂停等待排空\n' >&2
     exit 1
 fi
 
 "$server_dir/skynet_base/deploy/console.sh" status 19212 >"$log_dir/game-5a-status.log"
 grep -q '\.admin .* closed' "$log_dir/game-5a-status.log"
 grep -q '\.login .* closed' "$log_dir/game-5a-status.log"
-grep -q '\.agent_[0-9]* .* failed' "$log_dir/game-5a-status.log"
-grep -q '\.database .* ready' "$log_dir/game-5a-status.log"
+grep -q '\.agent_[0-9]* .* closed' "$log_dir/game-5a-status.log"
+grep -q '\.database .* closing' "$log_dir/game-5a-status.log"
+grep -q '\.alert .* ready' "$log_dir/game-5a-status.log"
 
-# 恢复 MongoDB 连通性，再次写入 skynet-stop 人工重试关服，有限等待退出并断言补存成功以 0 退出。
+# 恢复 MongoDB 连通性，无需二次触发 skynet-stop，Database 自动按序排空并正常以 0 退出。
 rm -f "$proxy_block"
-sleep 0.2
-touch "$temp_dir/ctrl-game-5a/skynet-stop"
-game_retry_status=0
-wait_exit "$game_pid" 150 "game(Suite 5 人工重试关服)" || game_retry_status=$?
+game_drain_status=0
+wait_exit "$game_pid" 150 "game(Suite 5 恢复后自动排空关服)" || game_drain_status=$?
 game_pid=
-if [ "$game_retry_status" -ne 0 ]; then
-    printf 'Suite 5 人工重试关服退出码异常: %s\n' "$game_retry_status" >&2
+if [ "$game_drain_status" -ne 0 ]; then
+    printf 'Suite 5 恢复后排空关服退出码异常: %s\n' "$game_drain_status" >&2
     exit 1
 fi
 grep -q '清理完成 succeeded=true' "$log_dir/game-5a.log"
@@ -374,6 +386,6 @@ if [ "$probe_status" -ne 0 ] || ! grep -q "FAULT_SUITE_SHUTDOWN_RECOVER_OK" "$lo
     cat "$log_dir/probe-shutdown-recover.log" >&2
     exit 1
 fi
-stop_nodes "$temp_dir/ctrl-game-5b" "$temp_dir/ctrl-gate-5" "停服存盘失败保活与重试演练"
+stop_nodes "$temp_dir/ctrl-game-5b" "$temp_dir/ctrl-gate-5" "数据库故障恢复与关服排空演练"
 
-printf '%s\n' '双节点故障与边界演练通过（gate/game 硬杀重启隔离接管 + 租约到期与静默超时卸载落盘 + 回放环断档与令牌轮换 + 网关超长帧/限流/超时/连接上限 + 真实 MongoDB 并发建号竞态 + B-02 停服存盘失败保活与人工重试补存）'
+printf '%s\n' '双节点故障与边界演练通过（gate/game 硬杀重启隔离接管 + 租约到期与静默超时卸载落盘 + 回放环断档与令牌轮换 + 网关超长帧/限流/超时/连接上限 + 真实 MongoDB 并发建号竞态 + Database 运行期断库交接/重登 BUSY/恢复落库与关服排空保活退出）'

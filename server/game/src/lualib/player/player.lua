@@ -2,6 +2,7 @@ local skynet = require("skynet")
 local class = require("class")
 local base_error = require("base_error")
 local log = require("log")
+local orm = require("orm")
 local EventBus = require("helper.event_bus")
 local network_rpc = require("network.rpc")
 local protocol = require("game.protocol")
@@ -14,31 +15,47 @@ local alert = require("game.alert")
 local audit = require("game.audit")
 local bson_util = require("game.bson_util")
 local Migrations = require("player.migrations")
+local default_save_schema = require("player.save_schema")
 
 local DEFAULT_REPLAY_RING_SIZE = 128
 local DEFAULT_REPLAY_RING_MAX_BYTES = 262144
 local UINT32_MAX = 0xFFFFFFFF
+local PLAIN_COMMIT_OPTS = { plain = true }
 
 ---@class game.ReplayEntry
 ---@field sid integer
 ---@field frame string
 ---@field bytes integer
 
+---@class game.PendingSave
+---@field seq integer 单玩家单调递增持久化序号
+---@field update table MongoDB `$set`/`$unset` 增量表
+---@field done_ids string[] 本批待翻 done 的收件箱 op_id
+---@field pending_mails game.MailSpec[] 本批待落盘后单次发送的普通邮件
+
 ---@class game.SaveSnapshot
----@field fields table<string, any>
----@field meta_rev integer?
----@field mod_revs table<string, integer>
----@field mod_copies table<string, table>?
+---@field seq integer? 本次提交的持久化序号
+---@field pending game.PendingSave? 对应的待交接增量引用
+---@field update table? 实际发送给数据库的更新表（可能附带单次改名 `name`）
+---@field pending_name string? 本次单次提交的目标角色名
 ---@field done_ids string[]
----@field pending_name string?
 ---@field pending_mails game.MailSpec[]
----@field dump_failed boolean
----@field dump_error string?
+---@field failed_modules string[] 本次采集发生异常被隔离跳过的模块名列表
+---@field partial_error string? 存在模块采集异常时的错误摘要
 
 ---@class game.FailedInboxOp
 ---@field op_id string
 ---@field kind string
 ---@field error string
+
+---@class game.PlayerSaveData
+---@field account string
+---@field created_at integer
+---@field last_login_at integer
+---@field last_day_index integer
+---@field last_week_index integer
+---@field flags table<string, boolean>
+---@field applied_migrations table<string, boolean>
 
 ---@class game.PlayerOptions
 ---@field player_id string
@@ -46,6 +63,7 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field name string?
 ---@field is_gm boolean?
 ---@field registry game.PlayerRegistry
+---@field save_schema table?
 ---@field agent table?
 ---@field config table
 ---@field db_addr string?
@@ -57,21 +75,16 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@class game.Player
 ---@field new fun(self: game.Player, opts: game.PlayerOptions): game.Player
 ---@field player_id string
----@field account string
 ---@field name string?
 ---@field is_gm boolean
 ---@field registry game.PlayerRegistry
+---@field save_schema table
 ---@field agent table?
 ---@field config table
 ---@field db_addr string
 ---@field state "loading"|"authed"|"online"|"grace"|"unloading"|"unloaded"
 ---@field logged_out boolean
----@field created_at integer
----@field last_login_at integer
----@field last_day_index integer
----@field last_week_index integer
----@field flags table<string, any>
----@field applied_migrations table<string, boolean>
+---@field data game.PlayerSaveData 单根 ORM 持久化数据对象
 ---@field modules game.PlayerModules
 ---@field events helper.EventBus
 ---@field gate_node string?
@@ -93,11 +106,11 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field next_save_retry_at number 租约到期存盘失败后的下次重试单调秒级时间戳
 ---@field save_timer_id integer?
 ---@field timer_handles table<integer, true>
----@field meta_dirty_rev integer
----@field meta_saved_rev integer
----@field module_dirty_rev table<string, integer>
----@field module_saved_rev table<string, integer>
 ---@field saving boolean
+---@field save_seq integer 单玩家单调持久化序号（由 Player 持有，随每批增量递增）
+---@field db_write_unconfirmed boolean 是否存在已交接 Database 但尚未确认落库的普通增量
+---@field pending_save game.PendingSave? 已提取但尚未确认交接的增量
+---@field pending_unsets table<string, true> 原始迁移删除的顶层或模块顶层字段路径，随下一批存档 `$unset`
 ---@field resave_after_flight boolean
 ---@field save_waiters thread[]
 ---@field pending_name string? 本次改名待随正常增量存档提交的目标角色名（仅单次提交生效，不持久化）
@@ -105,7 +118,6 @@ local UINT32_MAX = 0xFFFFFFFF
 ---@field pending_mails game.MailSpec[] 仅存于内存的待发普通邮件（随对应存档批次成功后取走并发一次，失败或崩溃不重投）
 ---@field need_immediate_save boolean
 ---@field mail_addr string
----@field last_saved_snapshots table<string, table>
 ---@field _auth_frame_collector { frames: string[], bytes: integer, max_bytes: integer, overflowed: boolean }?
 local Player = class()
 
@@ -136,27 +148,37 @@ local function remove_claimed_ids(claimed_ids, done_ids)
     return remaining
 end
 
----@param a any
----@param b any
----@return boolean
-local function deep_equal(a, b)
-    if a == b then
-        return true
-    end
-    if type(a) ~= "table" or type(b) ~= "table" then
-        return false
-    end
-    for k, va in pairs(a) do
-        if not deep_equal(va, b[k]) then
-            return false
+---@return table<string, boolean>
+local function premarked_migrations()
+    local applied = {}
+    for i = 1, #Migrations.list do
+        local entry = Migrations.list[i]
+        if type(entry) == "table" and type(entry.id) == "string" and entry.id ~= "" then
+            applied[entry.id] = true
         end
     end
-    for k in pairs(b) do
-        if a[k] == nil then
-            return false
+    return applied
+end
+
+---@param base_update table?
+---@param target_name string
+---@return table
+local function attach_pending_name(base_update, target_name)
+    local merged = {}
+    local set_map = {}
+    if base_update ~= nil then
+        if base_update["$set"] ~= nil then
+            for k, v in pairs(base_update["$set"]) do
+                set_map[k] = v
+            end
+        end
+        if base_update["$unset"] ~= nil then
+            merged["$unset"] = base_update["$unset"]
         end
     end
-    return true
+    set_map.name = target_name
+    merged["$set"] = set_map
+    return merged
 end
 
 ---@param opts game.PlayerOptions
@@ -169,10 +191,10 @@ function Player:ctor(opts)
     local game_cfg = opts.config.game or {}
 
     self.player_id = opts.player_id
-    self.account = opts.account or ""
     self.name = type(opts.name) == "string" and opts.name ~= "" and opts.name or nil
     self.is_gm = opts.is_gm == true
     self.registry = opts.registry
+    self.save_schema = opts.save_schema or default_save_schema
     self.agent = opts.agent
     self.config = opts.config
     self.db_addr = opts.db_addr or ".database"
@@ -180,19 +202,6 @@ function Player:ctor(opts)
 
     self.state = "loading"
     self.logged_out = false
-    self.created_at = 0
-    self.last_login_at = 0
-    self.last_day_index = 0
-    self.last_week_index = 0
-    self.flags = {}
-    self.applied_migrations = {}
-    -- 新建角色本身已是最新格式，预标记当前全部迁移 ID 为已应用，避免误跑历史老档迁移/补偿。
-    for i = 1, #Migrations.list do
-        local entry = Migrations.list[i]
-        if type(entry) == "table" and type(entry.id) == "string" and entry.id ~= "" then
-            self.applied_migrations[entry.id] = true
-        end
-    end
 
     local modules = {}
     ---@cast modules game.PlayerModules
@@ -221,11 +230,11 @@ function Player:ctor(opts)
     self.save_timer_id = nil
     self.timer_handles = {}
 
-    self.meta_dirty_rev = 0
-    self.meta_saved_rev = 0
-    self.module_dirty_rev = {}
-    self.module_saved_rev = {}
     self.saving = false
+    self.save_seq = 0
+    self.db_write_unconfirmed = false
+    self.pending_save = nil
+    self.pending_unsets = {}
     self.resave_after_flight = false
     self.save_waiters = {}
     self.pending_name = nil
@@ -233,25 +242,65 @@ function Player:ctor(opts)
     self.claimed_inbox_ids = {}
     self.pending_mails = {}
     self.need_immediate_save = false
-    self.last_saved_snapshots = {}
     self._auth_frame_collector = nil
 
     for i = 1, #self.registry.order do
         local entry = self.registry.order[i]
-        self.modules[entry.name] = entry.cls:new(self, entry.name)
-        self.module_dirty_rev[entry.name] = 0
-        self.module_saved_rev[entry.name] = 0
+        local mod = entry.cls:new(self, entry.name)
+        if entry.schema ~= nil then
+            mod.data = self.save_schema[entry.schema].new({})
+        else
+            mod.data = nil
+        end
+        self.modules[entry.name] = mod
+    end
+
+    self.data = self.save_schema.PlayerSave.new({
+        account = opts.account or "",
+        created_at = 0,
+        last_login_at = 0,
+        last_day_index = 0,
+        last_week_index = 0,
+        flags = {},
+        applied_migrations = premarked_migrations(),
+    })
+end
+
+---@param schema_cls table
+---@param raw_tbl table
+---@param mark_all_dirty boolean
+---@return table
+local function load_orm_doc(schema_cls, raw_tbl, mark_all_dirty)
+    if not mark_all_dirty then
+        return schema_cls.new(raw_tbl)
+    end
+    local d = schema_cls.new({})
+    for k, v in pairs(raw_tbl) do
+        d[k] = v
+    end
+    return d
+end
+
+---@param target_set table
+---@param target_unset table
+---@param prefix string
+---@param patch table
+local function merge_orm_patch(target_set, target_unset, prefix, patch)
+    if type(patch["$set"]) == "table" then
+        for k, v in pairs(patch["$set"]) do
+            target_set[prefix .. k] = v
+        end
+    end
+    if type(patch["$unset"]) == "table" then
+        for k in pairs(patch["$unset"]) do
+            target_unset[prefix .. k] = true
+        end
     end
 end
 
 ---@return boolean
 function Player:has_gm_privilege()
-    return self.is_gm == true or (type(self.flags) == "table" and self.flags.is_gm == true)
-end
-
----@return boolean
-function Player:_save_check_enabled()
-    return self.config.game ~= nil and self.config.game.save_data_check == true
+    return self.is_gm == true or (self.data ~= nil and self.data.flags ~= nil and self.data.flags.is_gm == true)
 end
 
 function Player:_finish_save()
@@ -265,25 +314,26 @@ function Player:_finish_save()
     end
 end
 
-function Player:mark_meta_dirty()
-    self.meta_dirty_rev = self.meta_dirty_rev + 1
-end
-
----@param module_name string
-function Player:mark_dirty(module_name)
-    assert(self.modules[module_name] ~= nil, "未知的玩家模块: " .. tostring(module_name))
-    self.module_dirty_rev[module_name] = (self.module_dirty_rev[module_name] or 0) + 1
+---请求在当前玩家串行队列处理结束后立即发起一次非阻塞存盘（重要业务主动触发，不让出当前队列）。
+function Player:save()
+    self.need_immediate_save = true
 end
 
 ---@return boolean
 function Player:has_dirty()
-    if self.meta_dirty_rev > self.meta_saved_rev or self.pending_name ~= nil then
+    if self.pending_save ~= nil or self.pending_name ~= nil or next(self.pending_unsets) ~= nil then
+        return true
+    end
+    if self.data ~= nil and orm.is_dirty(self.data) then
         return true
     end
     for i = 1, #self.registry.order do
-        local name = self.registry.order[i].name
-        if (self.module_dirty_rev[name] or 0) > (self.module_saved_rev[name] or 0) then
-            return true
+        local entry = self.registry.order[i]
+        if entry.schema ~= nil then
+            local mod = self.modules[entry.name]
+            if mod and mod.data ~= nil and orm.is_dirty(mod.data) then
+                return true
+            end
         end
     end
     return #self.claimed_inbox_ids > 0 or #self.pending_mails > 0
@@ -292,17 +342,26 @@ end
 ---@return string[]
 function Player:dirty_module_names()
     local names = {}
-    if self.meta_dirty_rev > self.meta_saved_rev then
-        names[#names + 1] = "_meta"
+    if self.pending_save ~= nil then
+        names[#names + 1] = "_pending_save"
+    end
+    if next(self.pending_unsets) ~= nil then
+        names[#names + 1] = "_pending_unsets"
+    end
+    if self.data ~= nil and orm.is_dirty(self.data) then
+        names[#names + 1] = "_player"
+    end
+    for i = 1, #self.registry.order do
+        local entry = self.registry.order[i]
+        if entry.schema ~= nil then
+            local mod = self.modules[entry.name]
+            if mod and mod.data ~= nil and orm.is_dirty(mod.data) then
+                names[#names + 1] = entry.name
+            end
+        end
     end
     if self.pending_name ~= nil then
         names[#names + 1] = "_name"
-    end
-    for i = 1, #self.registry.order do
-        local name = self.registry.order[i].name
-        if (self.module_dirty_rev[name] or 0) > (self.module_saved_rev[name] or 0) then
-            names[#names + 1] = name
-        end
     end
     if #self.claimed_inbox_ids > 0 then
         names[#names + 1] = "_inbox"
@@ -334,7 +393,7 @@ function Player:queue_pending_mail(mail_spec)
     return normalized
 end
 
----在玩家串行队列内执行改名：复检目标名、执行可选扣卡回调，将新名称与扣卡及已有脏模块通过同一份正常增量存档提交；
+---在玩家串行队列内执行改名：复检目标名、执行可选扣卡回调，将新名称与扣卡及已有脏数据通过同一份正常增量存档提交；
 ---仅当本次存档明确成功后更新 `self.name` 并派发 `player_renamed` 事件；若因重名冲突或数据库故障落盘失败，
 ---冲突名称不会混入后续普通存档，也不阻断正常存盘或重登（不自动退卡，留痕供客服核实）。
 ---@param new_name string
@@ -357,6 +416,21 @@ function Player:rename(new_name, apply_cost_fn)
 
     if self.state == "unloaded" then
         return false, "player_unloaded", { cost_applied = false, old_name = self.name }
+    end
+
+    -- 扣卡前先确认前序待交接或 Database 待写数据已落库：避免数据库不可用或待写积压期间误扣改名卡，
+    -- 也保证改名提交时队列为空（无需在长队中排队等待取消）。
+    if self.pending_save ~= nil or self.db_write_unconfirmed then
+        local ok_pre, pre_err = self:flush_save()
+        if not ok_pre then
+            return false, tostring(pre_err or "rename_pre_save_failed"), {
+                cost_applied = false,
+                old_name = self.name,
+            }
+        end
+        if self.state == "unloaded" then
+            return false, "player_unloaded", { cost_applied = false, old_name = self.name }
+        end
     end
 
     old_name = self.name
@@ -392,13 +466,14 @@ function Player:rename(new_name, apply_cost_fn)
     end
 
     self.pending_name = new_name
-    local ok_save, save_err = self:flush_save()
+    local ok_save, save_err, save_detail = self:flush_save()
     if self.pending_name == new_name then
         self.pending_name = nil
     end
     if not ok_save then
         return false, tostring(save_err or "rename_save_failed"), {
             cost_applied = cost_applied,
+            unknown = type(save_detail) == "table" and save_detail.unknown == true or nil,
             old_name = old_name,
         }
     end
@@ -408,22 +483,29 @@ function Player:rename(new_name, apply_cost_fn)
     }
 end
 
----首次创角：按模块顺序执行 `on_create`，生成初始文档并写入 MongoDB（fail-closed）。
+---首次创角：按模块顺序执行 `on_create`，通过各模块独立 ORM 导出完整初始文档并同步写入 MongoDB（fail-closed）。
 ---@return boolean ok
 ---@return any? err
 function Player:create_initial_doc()
     local now = clock.now()
-    self.created_at = now
-    self.last_login_at = now
-    self.last_day_index = calendar.day_index(now, self.config.calendar)
-    self.last_week_index = calendar.week_index(now, self.config.calendar)
-    self.flags = {}
-    self.applied_migrations = {}
-    -- 新建角色本身已是最新格式，预标记当前全部迁移 ID 为已应用，避免误跑历史老档迁移/补偿。
-    for i = 1, #Migrations.list do
-        local entry = Migrations.list[i]
-        if type(entry) == "table" and type(entry.id) == "string" and entry.id ~= "" then
-            self.applied_migrations[entry.id] = true
+    local account = self.data and self.data.account or ""
+    self.data = self.save_schema.PlayerSave.new({
+        account = account,
+        created_at = now,
+        last_login_at = now,
+        last_day_index = calendar.day_index(now, self.config.calendar),
+        last_week_index = calendar.week_index(now, self.config.calendar),
+        flags = {},
+        applied_migrations = premarked_migrations(),
+    })
+
+    for i = 1, #self.registry.order do
+        local entry = self.registry.order[i]
+        local mod = self.modules[entry.name]
+        if entry.schema ~= nil then
+            mod.data = self.save_schema[entry.schema].new({})
+        else
+            mod.data = nil
         end
     end
 
@@ -441,60 +523,30 @@ function Player:create_initial_doc()
         end
     end
 
-    local modules_doc = {}
-    local check_snapshots = self:_save_check_enabled() and {} or nil
-
-    for i = 1, #self.registry.order do
-        local name = self.registry.order[i].name
-        local mod = self.modules[name]
-        local ok_dump, dumped = xpcall(mod.dump, debug.traceback, mod)
-        if not ok_dump then
-            log.failure(
-                "player",
-                "create_dump",
-                string.format("player_id=%s module=%s err=%s", self.player_id, name, tostring(dumped))
-            )
-            return false, dumped
-        end
-        if dumped ~= nil then
-            local ok_bson, bson_err = pcall(bson_util.assert_bson_safe, dumped)
-            if not ok_bson then
-                log.failure(
-                    "player",
-                    "create_bson",
-                    string.format("player_id=%s module=%s err=%s", self.player_id, name, tostring(bson_err))
-                )
-                return false, bson_err
-            end
-            local copy = table.deep_copy(dumped)
-            modules_doc[name] = copy
-            if check_snapshots then
-                check_snapshots[name] = table.deep_copy(copy)
+    local ok_export, doc = xpcall(function()
+        local root = orm.export(self.data)
+        local mods_out = {}
+        for i = 1, #self.registry.order do
+            local entry = self.registry.order[i]
+            if entry.schema ~= nil then
+                local mod = self.modules[entry.name]
+                mods_out[entry.name] = orm.export(mod.data)
             end
         end
-    end
-
-    local ok_flags_bson, flags_bson_err = pcall(bson_util.assert_bson_safe, self.flags, "flags")
-    if not ok_flags_bson then
+        root.modules = mods_out
+        return root
+    end, debug.traceback)
+    if not ok_export then
         log.failure(
             "player",
-            "create_bson",
-            string.format("player_id=%s module=_meta err=%s", self.player_id, tostring(flags_bson_err))
+            "create_export",
+            string.format("player_id=%s err=%s", self.player_id, tostring(doc))
         )
-        return false, flags_bson_err
+        return false, doc
     end
 
-    local doc = {
-        player_id = self.player_id,
-        account = self.account,
-        created_at = self.created_at,
-        last_login_at = self.last_login_at,
-        last_day_index = self.last_day_index,
-        last_week_index = self.last_week_index,
-        flags = table.deep_copy(self.flags),
-        applied_migrations = table.deep_copy(self.applied_migrations),
-        modules = modules_doc,
-    }
+    doc.player_id = self.player_id
+    doc._save_seq = 0
     if self.name ~= nil then
         doc.name = self.name
     end
@@ -509,149 +561,415 @@ function Player:create_initial_doc()
         return false, "insert player document failed"
     end
 
-    self.meta_saved_rev = self.meta_dirty_rev
+    orm.clear_dirty(self.data)
     for i = 1, #self.registry.order do
-        local name = self.registry.order[i].name
-        self.module_saved_rev[name] = self.module_dirty_rev[name]
+        local entry = self.registry.order[i]
+        if entry.schema ~= nil then
+            orm.clear_dirty(self.modules[entry.name].data)
+        end
     end
-    if check_snapshots then
-        self.last_saved_snapshots = check_snapshots
-    end
+    self.save_seq = 0
+    self.db_write_unconfirmed = false
+    self.pending_save = nil
+    self.pending_unsets = {}
     return true
 end
 
----从已有 MongoDB 文档加载玩家（fail-closed：任意模块 `load` 失败立即返回 `false`）。
+---从已有 MongoDB 文档加载玩家（fail-closed：结构校验、原始迁移或任意模块初始化/加载异常均拒绝登录，绝不覆盖原档）。
 ---@param doc table
 ---@return boolean ok
 ---@return any? err
 function Player:load(doc)
     assert(type(doc) == "table", "玩家存档文档必须是 table")
     local now = clock.now()
-    self.account = doc.account or self.account
-    self.name = type(doc.name) == "string" and doc.name or nil
-    self.pending_name = nil
-    self.created_at = doc.created_at or now
-    self.last_login_at = doc.last_login_at or 0
-    self.last_day_index = doc.last_day_index or calendar.day_index(self.created_at, self.config.calendar)
-    self.last_week_index = doc.last_week_index or calendar.week_index(self.created_at, self.config.calendar)
-    self.flags = type(doc.flags) == "table" and table.deep_copy(doc.flags) or {}
-    self.applied_migrations = type(doc.applied_migrations) == "table" and table.deep_copy(doc.applied_migrations) or {}
-    self.pending_mails = {}
 
-    local modules_doc = type(doc.modules) == "table" and doc.modules or {}
-    for i = 1, #self.registry.order do
-        local name = self.registry.order[i].name
-        local mod = self.modules[name]
-        local ok, err = xpcall(mod.load, debug.traceback, mod, modules_doc[name])
-        if not ok then
-            log.failure(
-                "player",
-                "load",
-                string.format("player_id=%s module=%s err=%s", self.player_id, name, tostring(err))
-            )
-            return false, err
+    local save_doc = {}
+    local before_top_keys = {}
+    local before_mod_keys = {}
+    for k, v in pairs(doc) do
+        if k ~= "_id" and k ~= "player_id" and k ~= "name" and k ~= "_save_seq" then
+            save_doc[k] = type(v) == "table" and table.deep_copy(v) or v
+            if k ~= "modules" then
+                before_top_keys[k] = true
+            end
         end
     end
-
-    if self:_save_check_enabled() then
-        self.last_saved_snapshots = {}
-        for i = 1, #self.registry.order do
-            local name = self.registry.order[i].name
-            local mod = self.modules[name]
-            local ok_dump, dumped = xpcall(mod.dump, debug.traceback, mod)
-            if ok_dump and dumped ~= nil then
-                self.last_saved_snapshots[name] = table.deep_copy(dumped)
+    if type(save_doc.modules) == "table" then
+        for mod_name, mod_raw in pairs(save_doc.modules) do
+            if type(mod_name) == "string" and type(mod_raw) == "table" then
+                local mkeys = {}
+                for mk in pairs(mod_raw) do
+                    if type(mk) == "string" then
+                        mkeys[mk] = true
+                    end
+                end
+                before_mod_keys[mod_name] = mkeys
             end
         end
     end
 
+    if save_doc.account == nil then
+        save_doc.account = self.data and self.data.account or ""
+    end
+    if save_doc.created_at == nil then
+        save_doc.created_at = now
+    end
+    if save_doc.last_login_at == nil then
+        save_doc.last_login_at = 0
+    end
+    if save_doc.last_day_index == nil then
+        local base_ts = type(save_doc.created_at) == "number" and save_doc.created_at or now
+        save_doc.last_day_index = calendar.day_index(base_ts, self.config.calendar)
+    end
+    if save_doc.last_week_index == nil then
+        local base_ts = type(save_doc.created_at) == "number" and save_doc.created_at or now
+        save_doc.last_week_index = calendar.week_index(base_ts, self.config.calendar)
+    end
+    if save_doc.flags == nil then
+        save_doc.flags = {}
+    end
+    if save_doc.applied_migrations == nil then
+        save_doc.applied_migrations = {}
+    end
+    if save_doc.modules == nil then
+        save_doc.modules = {}
+    end
+
+    local ok_raw, raw_applied_ids, failed_raw_id, raw_err =
+        Migrations.apply_raw(self.player_id, save_doc, Migrations.list)
+    if not ok_raw then
+        local err_msg = string.format(
+            "raw migration failed player_id=%s id=%s err=%s",
+            self.player_id,
+            tostring(failed_raw_id),
+            tostring(raw_err)
+        )
+        log.failure("player", "load_raw_migration", err_msg)
+        alert.emit("player", "load_failed", err_msg, { player_id = self.player_id })
+        return false, raw_err
+    end
+
+    -- 记录原始迁移删除的顶层与模块顶层字段，首次落盘时显式 $unset，避免下次登录因残余未知字段被 ORM 拒载。
+    local raw_deleted_unsets = {}
+    if #raw_applied_ids > 0 then
+        for k in pairs(before_top_keys) do
+            if save_doc[k] == nil then
+                raw_deleted_unsets[k] = true
+            end
+        end
+        local after_mods = type(save_doc.modules) == "table" and save_doc.modules or {}
+        for mod_name, mkeys in pairs(before_mod_keys) do
+            local mod_after = after_mods[mod_name]
+            if mod_after == nil then
+                raw_deleted_unsets["modules." .. mod_name] = true
+            elseif type(mod_after) == "table" then
+                for mk in pairs(mkeys) do
+                    if mod_after[mk] == nil then
+                        raw_deleted_unsets["modules." .. mod_name .. "." .. mk] = true
+                    end
+                end
+            end
+        end
+    end
+
+    local top_doc = {}
+    for k, v in pairs(save_doc) do
+        if k ~= "modules" then
+            top_doc[k] = v
+        end
+    end
+    local raw_modules = type(save_doc.modules) == "table" and save_doc.modules or {}
+    local raw_migrated = #raw_applied_ids > 0
+
+    local ok_top, new_top_data = xpcall(load_orm_doc, debug.traceback, self.save_schema.PlayerSave, top_doc, raw_migrated)
+    if not ok_top then
+        local err_msg = string.format("orm load failed player_id=%s module=_player err=%s", self.player_id,
+            tostring(new_top_data))
+        log.failure("player", "load", err_msg)
+        alert.emit("player", "load_failed", err_msg, { player_id = self.player_id, module = "_player" })
+        return false, new_top_data
+    end
+
+    local new_mod_data = {}
+    local created_modules = {}
+    for i = 1, #self.registry.order do
+        local entry = self.registry.order[i]
+        if entry.schema ~= nil then
+            local mod_schema = self.save_schema[entry.schema]
+            local mod_raw = raw_modules[entry.name]
+            if mod_raw == nil then
+                new_mod_data[entry.name] = mod_schema.new({})
+                created_modules[entry.name] = true
+            else
+                if type(mod_raw) ~= "table" then
+                    local err_msg = string.format(
+                        "orm load failed player_id=%s module=%s err=module payload must be table",
+                        self.player_id,
+                        entry.name
+                    )
+                    log.failure("player", "load", err_msg)
+                    alert.emit("player", "load_failed", err_msg, {
+                        player_id = self.player_id,
+                        module = entry.name,
+                    })
+                    return false, "module payload must be table"
+                end
+                local ok_m, loaded_m = xpcall(load_orm_doc, debug.traceback, mod_schema, mod_raw, raw_migrated)
+                if not ok_m then
+                    local err_msg = string.format(
+                        "orm load failed player_id=%s module=%s err=%s",
+                        self.player_id,
+                        entry.name,
+                        tostring(loaded_m)
+                    )
+                    log.failure("player", "load", err_msg)
+                    alert.emit("player", "load_failed", err_msg, {
+                        player_id = self.player_id,
+                        module = entry.name,
+                    })
+                    return false, loaded_m
+                end
+                new_mod_data[entry.name] = loaded_m
+            end
+        end
+    end
+
+    local prev_data = self.data
+    local prev_mod_data = {}
+    self.data = new_top_data
+    for i = 1, #self.registry.order do
+        local entry = self.registry.order[i]
+        local mod = self.modules[entry.name]
+        prev_mod_data[entry.name] = mod.data
+        mod.data = entry.schema ~= nil and new_mod_data[entry.name] or nil
+    end
+
+    for i = 1, #self.registry.order do
+        local entry = self.registry.order[i]
+        local name = entry.name
+        local mod = self.modules[name]
+        local hook = created_modules[name] and "on_create" or "on_load"
+        local fn = mod[hook]
+        if type(fn) == "function" then
+            local ok_hook, hook_err = xpcall(fn, debug.traceback, mod)
+            if not ok_hook then
+                self.data = prev_data
+                for j = 1, #self.registry.order do
+                    local e = self.registry.order[j]
+                    self.modules[e.name].data = prev_mod_data[e.name]
+                end
+                local err_msg = string.format(
+                    "player_id=%s module=%s hook=%s err=%s",
+                    self.player_id,
+                    name,
+                    hook,
+                    tostring(hook_err)
+                )
+                log.failure("player", "load", err_msg)
+                alert.emit("player", "load_failed", err_msg, {
+                    player_id = self.player_id,
+                    module = name,
+                    hook = hook,
+                })
+                return false, hook_err
+            end
+        end
+    end
+
+    self.name = type(doc.name) == "string" and doc.name ~= "" and doc.name or nil
+    self.save_seq = (type(doc._save_seq) == "number" and math.tointeger(doc._save_seq)) or 0
+    self.db_write_unconfirmed = false
+    self.pending_name = nil
+    self.pending_save = nil
+    self.pending_unsets = raw_deleted_unsets
+    self.pending_mails = {}
+    if raw_migrated or next(raw_deleted_unsets) ~= nil then
+        self.need_immediate_save = true
+    end
     return true
 end
 
----在玩家串行队列内同步采集脏模块与元信息快照，不产生任何让出。
+---@return boolean
+function Player:_has_orm_dirty()
+    if self.data ~= nil and orm.is_dirty(self.data) then
+        return true
+    end
+    for i = 1, #self.registry.order do
+        local entry = self.registry.order[i]
+        if entry.schema ~= nil then
+            local mod = self.modules[entry.name]
+            if mod and mod.data ~= nil and orm.is_dirty(mod.data) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+---在玩家串行队列内同步采集各独立 ORM 根对象增量与附属提交状态，单模块异常经 `xpcall` 隔离，不产生任何让出。
 ---@return game.SaveSnapshot
 function Player:_build_save_snapshot()
-    ---@type game.SaveSnapshot
-    local snapshot = {
-        fields = {},
-        meta_rev = nil,
-        mod_revs = {},
-        mod_copies = self:_save_check_enabled() and {} or nil,
-        done_ids = {},
-        pending_name = nil,
-        pending_mails = {},
-        dump_failed = false,
-        dump_error = nil,
-    }
     self.resave_after_flight = false
     self.need_immediate_save = false
 
-    if self.meta_dirty_rev > self.meta_saved_rev then
-        local ok_flags, flags_err = pcall(bson_util.assert_bson_safe, self.flags, "flags")
-        local ok_migs, migs_err = pcall(bson_util.assert_bson_safe, self.applied_migrations, "applied_migrations")
-        if not ok_flags then
-            snapshot.dump_failed = true
-            snapshot.dump_error = string.format("module=_meta flags bson unsafe: %s", tostring(flags_err))
-            log.failure("player", "dump", string.format("player_id=%s %s", self.player_id, snapshot.dump_error))
-        elseif not ok_migs then
-            snapshot.dump_failed = true
-            snapshot.dump_error = string.format("module=_meta applied_migrations bson unsafe: %s", tostring(migs_err))
-            log.failure("player", "dump", string.format("player_id=%s %s", self.player_id, snapshot.dump_error))
+    -- 存在前序未确认交接的待交接增量时优先续传（保留原 seq，绝不跨批合并或丢弃未交接数据）。
+    if self.pending_save ~= nil then
+        local pending = self.pending_save
+        if
+            self:_has_orm_dirty()
+            or self.pending_name ~= nil
+            or next(self.pending_unsets) ~= nil
+            or #self.claimed_inbox_ids > #pending.done_ids
+            or #self.pending_mails > #pending.pending_mails
+        then
+            self.resave_after_flight = true
+        end
+        return {
+            seq = pending.seq,
+            pending = pending,
+            update = pending.update,
+            pending_name = nil,
+            done_ids = pending.done_ids,
+            pending_mails = pending.pending_mails,
+            failed_modules = {},
+            partial_error = nil,
+        }
+    end
+
+    local merged_set = {}
+    local merged_unset = {}
+    local failed_modules = {}
+    local failed_set = {}
+
+    if self.data ~= nil and orm.is_dirty(self.data) then
+        local ok_top, dirty_or_err, patch = xpcall(orm.commit_mongo, debug.traceback, self.data, PLAIN_COMMIT_OPTS)
+        if ok_top then
+            if dirty_or_err == true and type(patch) == "table" then
+                merge_orm_patch(merged_set, merged_unset, "", patch)
+            end
         else
-            snapshot.meta_rev = self.meta_dirty_rev
-            snapshot.fields.last_login_at = self.last_login_at
-            snapshot.fields.last_day_index = self.last_day_index
-            snapshot.fields.last_week_index = self.last_week_index
-            snapshot.fields.flags = table.deep_copy(self.flags)
-            snapshot.fields.applied_migrations = table.deep_copy(self.applied_migrations)
+            failed_modules[#failed_modules + 1] = "_player"
+            failed_set["_player"] = true
+            local err_msg = string.format(
+                "module commit_mongo failed player_id=%s module=_player err=%s",
+                self.player_id,
+                tostring(dirty_or_err)
+            )
+            log.failure("player", "commit_mongo", err_msg)
+            alert.emit("player", "module_save_failed", err_msg, {
+                player_id = self.player_id,
+                module = "_player",
+            })
         end
     end
 
     for i = 1, #self.registry.order do
-        local name = self.registry.order[i].name
-        local dirty_rev = self.module_dirty_rev[name] or 0
-        local saved_rev = self.module_saved_rev[name] or 0
-        if dirty_rev > saved_rev then
+        local entry = self.registry.order[i]
+        if entry.schema ~= nil then
+            local name = entry.name
             local mod = self.modules[name]
-            local ok_dump, dumped = xpcall(mod.dump, debug.traceback, mod)
-            if not ok_dump then
-                snapshot.dump_failed = true
-                snapshot.dump_error = string.format("module=%s dump failed: %s", name, tostring(dumped))
-                log.failure("player", "dump", string.format("player_id=%s %s", self.player_id, snapshot.dump_error))
-            elseif dumped ~= nil then
-                local ok_bson, bson_err = pcall(bson_util.assert_bson_safe, dumped)
-                if not ok_bson then
-                    snapshot.dump_failed = true
-                    snapshot.dump_error = string.format("module=%s bson unsafe: %s", name, tostring(bson_err))
-                    log.failure("player", "dump", string.format("player_id=%s %s", self.player_id, snapshot.dump_error))
-                else
-                    local copy = table.deep_copy(dumped)
-                    snapshot.fields["modules." .. name] = copy
-                    snapshot.mod_revs[name] = dirty_rev
-                    if snapshot.mod_copies then
-                        snapshot.mod_copies[name] = table.deep_copy(copy)
+            if mod and mod.data ~= nil and orm.is_dirty(mod.data) then
+                local ok_m, dirty_or_err, patch = xpcall(orm.commit_mongo, debug.traceback, mod.data, PLAIN_COMMIT_OPTS)
+                if ok_m then
+                    if dirty_or_err == true and type(patch) == "table" then
+                        merge_orm_patch(merged_set, merged_unset, "modules." .. name .. ".", patch)
                     end
+                else
+                    failed_modules[#failed_modules + 1] = name
+                    failed_set[name] = true
+                    local err_msg = string.format(
+                        "module commit_mongo failed player_id=%s module=%s err=%s",
+                        self.player_id,
+                        name,
+                        tostring(dirty_or_err)
+                    )
+                    log.failure("player", "commit_mongo", err_msg)
+                    alert.emit("player", "module_save_failed", err_msg, {
+                        player_id = self.player_id,
+                        module = name,
+                    })
                 end
-            else
-                snapshot.mod_revs[name] = dirty_rev
             end
         end
     end
 
-    if self.pending_name ~= nil then
-        snapshot.fields.name = self.pending_name
-        snapshot.pending_name = self.pending_name
-        self.pending_name = nil
+    -- 合并原始迁移待删除路径（若对应顶层或模块本次采集失败则留在 pending_unsets）。
+    for path in pairs(self.pending_unsets) do
+        local mod_owner = path:match("^modules%.([^%.]+)")
+        local blocked = (mod_owner ~= nil and failed_set[mod_owner]) or (mod_owner == nil and failed_set["_player"])
+        if not blocked then
+            if merged_set[path] == nil then
+                merged_unset[path] = true
+            end
+            self.pending_unsets[path] = nil
+        end
     end
 
-    for i = 1, #self.claimed_inbox_ids do
-        snapshot.done_ids[i] = self.claimed_inbox_ids[i]
+    local update = {}
+    if next(merged_set) ~= nil then
+        update["$set"] = merged_set
     end
-    for i = 1, #self.pending_mails do
-        snapshot.pending_mails[i] = self.pending_mails[i]
+    if next(merged_unset) ~= nil then
+        update["$unset"] = merged_unset
+    end
+    if next(update) == nil then
+        update = nil
     end
 
-    return snapshot
+    local partial_error = nil
+    if #failed_modules > 0 then
+        partial_error = "module commit_mongo failed: " .. table.concat(failed_modules, ",")
+    end
+
+    -- 存在任意模块采集异常时：正常模块仍合并为一次存档继续落盘，但保守阻断本批需要完整确认的特殊业务（改名/收件箱翻 done/待发邮件）。
+    local done_ids = {}
+    local pending_mails = {}
+    local target_name = self.pending_name
+    self.pending_name = nil
+    if partial_error == nil then
+        for i = 1, #self.claimed_inbox_ids do
+            done_ids[i] = self.claimed_inbox_ids[i]
+        end
+        for i = 1, #self.pending_mails do
+            pending_mails[i] = self.pending_mails[i]
+        end
+    else
+        target_name = nil
+    end
+
+    local seq = nil
+    local pending = nil
+    if update ~= nil then
+        self.save_seq = self.save_seq + 1
+        seq = self.save_seq
+        pending = {
+            seq = seq,
+            update = update,
+            done_ids = done_ids,
+            pending_mails = pending_mails,
+        }
+        self.pending_save = pending
+    end
+
+    local send_update = pending and pending.update or nil
+    if target_name ~= nil then
+        send_update = attach_pending_name(send_update, target_name)
+        if seq == nil then
+            self.save_seq = self.save_seq + 1
+            seq = self.save_seq
+        end
+    end
+
+    return {
+        seq = seq,
+        pending = pending,
+        update = send_update,
+        pending_name = target_name,
+        done_ids = done_ids,
+        pending_mails = pending_mails,
+        failed_modules = failed_modules,
+        partial_error = partial_error,
+    }
 end
 
 ---尝试启动一次非阻塞周期存盘：若已有在途存盘或无脏数据则返回 `nil`。
@@ -666,43 +984,145 @@ function Player:begin_async_save()
     return snapshot
 end
 
----提交一份已采集的存盘快照（执行 `$set` 落盘，仅成功后推进 `saved_rev`、更新改名结果、翻收件箱 `"done"` 并尝试发送本批待发邮件一次）。
 ---@param snapshot game.SaveSnapshot
+---@param status string?
+---@param reason any
+function Player:_record_unconfirmed_special_ops(snapshot, status, reason)
+    if #snapshot.done_ids > 0 then
+        self.claimed_inbox_ids = remove_claimed_ids(self.claimed_inbox_ids, snapshot.done_ids)
+        local msg = string.format(
+            "存档确认结果未知或失败，收件箱暂保留 claimed 待核实 player_id=%s op_ids=%s status=%s",
+            self.player_id,
+            table.concat(snapshot.done_ids, ","),
+            tostring(status)
+        )
+        audit.emit("inbox_save_unknown", {
+            player_id = self.player_id,
+            op_ids = snapshot.done_ids,
+            status = status,
+            reason = reason,
+        })
+        log.failure("player", "inbox_save_unknown", msg)
+        alert.emit("player", "inbox_save_unknown", msg, {
+            player_id = self.player_id,
+            status = status,
+        })
+    end
+    if #snapshot.pending_mails > 0 then
+        local taken_set = {}
+        local biz_ids = {}
+        for i = 1, #snapshot.pending_mails do
+            local m = snapshot.pending_mails[i]
+            taken_set[m] = true
+            if m.biz_id ~= nil then
+                biz_ids[#biz_ids + 1] = m.biz_id
+            end
+        end
+        local remaining = {}
+        for i = 1, #self.pending_mails do
+            local item = self.pending_mails[i]
+            if not taken_set[item] then
+                remaining[#remaining + 1] = item
+            end
+        end
+        self.pending_mails = remaining
+        local msg = string.format(
+            "存档确认结果未知或失败，本批待发邮件未发送待人工核实 player_id=%s biz_ids=%s status=%s",
+            self.player_id,
+            table.concat(biz_ids, ","),
+            tostring(status)
+        )
+        audit.emit("mail_save_unknown", {
+            player_id = self.player_id,
+            pending_mail_count = #snapshot.pending_mails,
+            pending_mail_biz_ids = biz_ids,
+            status = status,
+            reason = reason,
+        })
+        log.failure("player", "mail_save_unknown", msg)
+        alert.emit("player", "mail_save_unknown", msg, {
+            player_id = self.player_id,
+            biz_ids = biz_ids,
+            status = status,
+        })
+    end
+end
+
+---提交一份已采集的存盘快照（通过 `Database:save_player` / `flush_player` 落盘或交接）：
+---普通存档（`wait_commit = false`）在 Database 确认接管后即释放 `pending_save`；
+---涉及改名、收件箱翻 `done` 或待发邮件的批次强制确认落库（含无新 ORM 增量时同步等待前序批次落库）。
+---@param snapshot game.SaveSnapshot
+---@param opts { wait_commit?: boolean }?
 ---@return boolean ok
 ---@return any? err
-function Player:commit_save_snapshot(snapshot)
+---@return { status?: string, accepted?: boolean, committed?: boolean, unknown?: boolean, partial_error?: string }? detail
+function Player:commit_save_snapshot(snapshot, opts)
     local _guard <close> = setmetatable({ player = self }, SAVE_GUARD_MT)
     local _ = _guard
 
-    -- 任一模块或元信息 dump/BSON 校验失败时整次拒绝落盘，防止跨模块撕裂写入及误标收件箱完成。
-    if snapshot.dump_failed then
-        if self.agent and self.agent._record_save then
-            self.agent:_record_save(false)
-        end
-        return false, snapshot.dump_error
-    end
+    local need_confirm = snapshot.pending_name ~= nil
+        or #snapshot.done_ids > 0
+        or #snapshot.pending_mails > 0
+    local wait_commit = need_confirm or (type(opts) == "table" and opts.wait_commit == true)
+    local save_opts = snapshot.pending_name ~= nil and { conflict_reject = true, no_retry = true } or nil
 
-    local wrote_fields = next(snapshot.fields) ~= nil
+    local wrote_fields = snapshot.update ~= nil
+    local save_status = "committed"
+    local committed = true
+    local accepted = true
+
     if wrote_fields then
-        local code, matched = network_rpc.call_no_timeout(
+        local code, res = network_rpc.call_no_timeout(
             self.db_addr,
-            "update_fields",
-            "players",
-            { player_id = self.player_id },
-            snapshot.fields,
-            { upsert = false }
+            "save_player",
+            self.player_id,
+            snapshot.seq,
+            snapshot.update,
+            wait_commit,
+            save_opts
         )
-        if code ~= base_error.succ or matched ~= 1 then
+        local res_tbl = type(res) == "table" and res or nil
+        local status = res_tbl and res_tbl.status or nil
+        accepted = code == base_error.succ and res_tbl ~= nil and res_tbl.accepted == true
+        committed = code == base_error.succ and res_tbl ~= nil and res_tbl.committed == true
+
+        if accepted and snapshot.pending ~= nil and self.pending_save == snapshot.pending then
+            -- Database 已接管该批 ORM 增量（含后续确定性隔离或确认超时场景），释放 Agent 侧副本避免双层重复持有。
+            self.pending_save = nil
+        end
+
+        if committed then
+            self.db_write_unconfirmed = false
+        elseif accepted then
+            self.db_write_unconfirmed = true
+        end
+
+        local ok_handoff = wait_commit and committed or (not wait_commit and accepted)
+        if not ok_handoff then
             if self.agent and self.agent._record_save then
                 self.agent:_record_save(false)
             end
+            local reason = (res_tbl and (res_tbl.reason or res_tbl.error)) or tostring(res)
             local err = string.format(
-                "update_fields failed player_id=%s code=%s matched=%s",
+                "save_player failed player_id=%s code=%s status=%s reason=%s",
                 self.player_id,
                 tostring(code),
-                tostring(matched)
+                tostring(status),
+                tostring(reason)
             )
             log.failure("player", "save", err)
+
+            if accepted then
+                self:_record_unconfirmed_special_ops(snapshot, status, reason)
+                return false, err, {
+                    status = status,
+                    accepted = true,
+                    committed = false,
+                    unknown = status == "unknown" or nil,
+                    partial_error = snapshot.partial_error,
+                }
+            end
+
             if type(snapshot.pending_mails) == "table" and #snapshot.pending_mails > 0 then
                 local biz_ids = {}
                 for i = 1, #snapshot.pending_mails do
@@ -714,28 +1134,70 @@ function Player:commit_save_snapshot(snapshot)
                 audit.emit("player_save_failed", {
                     player_id = self.player_id,
                     code = code,
-                    matched = matched,
+                    status = status,
+                    reason = reason,
                     pending_mail_count = #snapshot.pending_mails,
                     pending_mail_biz_ids = biz_ids,
                 })
             end
-            return false, err
+            return false, err, {
+                status = status,
+                accepted = false,
+                committed = false,
+                unknown = status == "unknown" or nil,
+                partial_error = snapshot.partial_error,
+            }
+        end
+        save_status = status or (committed and "committed" or "accepted")
+    elseif wait_commit and self.db_write_unconfirmed and snapshot.partial_error == nil then
+        -- 无新 ORM 增量但存在已交接未确认落库的普通批次：确认前必须等待 Database 排空前序批次。
+        local f_code, f_res = network_rpc.call_no_timeout(self.db_addr, "flush_player", self.player_id)
+        local f_tbl = type(f_res) == "table" and f_res or nil
+        local f_status = f_tbl and f_tbl.status or nil
+        committed = f_code == base_error.succ and f_tbl ~= nil and f_tbl.committed == true
+        if committed then
+            self.db_write_unconfirmed = false
+            save_status = f_status or "committed"
+        else
+            if self.agent and self.agent._record_save then
+                self.agent:_record_save(false)
+            end
+            local reason = (f_tbl and (f_tbl.reason or f_tbl.error)) or tostring(f_res)
+            local err = string.format(
+                "flush_player failed player_id=%s code=%s status=%s reason=%s",
+                self.player_id,
+                tostring(f_code),
+                tostring(f_status),
+                tostring(reason)
+            )
+            log.failure("player", "save", err)
+            self:_record_unconfirmed_special_ops(snapshot, f_status, reason)
+            return false, err, {
+                status = f_status,
+                accepted = true,
+                committed = false,
+                unknown = f_status == "unknown" or nil,
+            }
         end
     end
 
-    if snapshot.meta_rev ~= nil and snapshot.meta_rev > self.meta_saved_rev then
-        self.meta_saved_rev = snapshot.meta_rev
+    if snapshot.pending ~= nil and self.pending_save == snapshot.pending then
+        self.pending_save = nil
     end
-    for name, rev in pairs(snapshot.mod_revs) do
-        if rev > (self.module_saved_rev[name] or 0) then
-            self.module_saved_rev[name] = rev
+
+    if snapshot.partial_error ~= nil then
+        -- 正常模块已按本次快照落盘或交接，但不确认需要完整一致的特殊业务。
+        if self.agent and self.agent._record_save then
+            self.agent:_record_save(false)
         end
+        return false, snapshot.partial_error, {
+            status = save_status,
+            accepted = accepted,
+            committed = committed,
+            partial_error = snapshot.partial_error,
+        }
     end
-    if snapshot.mod_copies then
-        for name, copy in pairs(snapshot.mod_copies) do
-            self.last_saved_snapshots[name] = copy
-        end
-    end
+
     if snapshot.pending_name ~= nil then
         local old_name = self.name
         self.name = snapshot.pending_name
@@ -864,52 +1326,103 @@ function Player:commit_save_snapshot(snapshot)
         self.agent:_record_save(true)
     end
 
-    return true
+    return true, nil, { status = save_status, accepted = true, committed = committed }
 end
 
----同步等待在途存盘完成后将当前全部脏数据落库（用于改名提交、宽限期卸载与关服停机）。
+---同步等待在途存盘完成后将当前全部脏数据落库（默认 `wait_commit = true`，要求确认落库，含等待前序已交接批次；
+---下线与关服场景可经 `handoff_save()` 传 `wait_commit = false`，由 Database 接管后即返回，且单模块采集异常不阻塞释放）。
+---@param opts { wait_commit?: boolean }?
 ---@return boolean ok
 ---@return any? err
-function Player:flush_save()
+---@return { status?: string, accepted?: boolean, committed?: boolean, unknown?: boolean, partial_error?: string }? detail
+function Player:flush_save(opts)
+    local wait_commit = opts == nil or opts.wait_commit ~= false
     while self.saving do
         local co = coroutine.running()
         self.save_waiters[#self.save_waiters + 1] = co
         skynet.wait(co)
     end
-    if not self:has_dirty() then
-        return true
-    end
-    local snapshot = self:_build_save_snapshot()
-    self.saving = true
-    return self:commit_save_snapshot(snapshot)
-end
-
----开发环境自检：在卸载前比对当前模块快照与最近一次落库快照，定位漏调 `mark_dirty()` 的模块。
----@return string[] mismatched
-function Player:check_unsaved_mutations()
-    local mismatched = {}
-    if not self:_save_check_enabled() then
-        return mismatched
-    end
-    for i = 1, #self.registry.order do
-        local name = self.registry.order[i].name
-        local mod = self.modules[name]
-        local ok_dump, current = xpcall(mod.dump, debug.traceback, mod)
-        if ok_dump and current ~= nil then
-            local saved = self.last_saved_snapshots[name]
-            if not deep_equal(current, saved) then
-                mismatched[#mismatched + 1] = name
-                log.warn(
-                    "player",
-                    "save_data_check",
-                    "检测到未标记脏的数据变更 player_id=%s module=%s",
+    local confirmed_db = false
+    while self:has_dirty() do
+        local snapshot = self:_build_save_snapshot()
+        self.saving = true
+        local ok, err, detail = self:commit_save_snapshot(snapshot, { wait_commit = wait_commit })
+        if snapshot.partial_error ~= nil then
+            -- 单模块采集异常：下线/关服交接模式只要正常模块已交接成功（或无正常增量），跳过异常模块并告警，绝不阻塞玩家释放与关服；
+            -- 特殊业务确认模式必须返回失败，禁止误确认改名/收件箱/待发邮件。
+            if not wait_commit and (snapshot.update == nil or (type(detail) == "table" and detail.accepted == true)) then
+                if #self.claimed_inbox_ids > 0 or #self.pending_mails > 0 then
+                    local leftover_ids = {}
+                    for i = 1, #self.claimed_inbox_ids do
+                        leftover_ids[i] = self.claimed_inbox_ids[i]
+                    end
+                    local leftover_mails = {}
+                    for i = 1, #self.pending_mails do
+                        leftover_mails[i] = self.pending_mails[i]
+                    end
+                    self:_record_unconfirmed_special_ops({
+                        done_ids = leftover_ids,
+                        pending_mails = leftover_mails,
+                    }, "partial_error", snapshot.partial_error)
+                end
+                local msg = string.format(
+                    "下线或关服交接跳过采集异常模块，正常模块已安全交接 player_id=%s err=%s",
                     self.player_id,
-                    name
+                    tostring(snapshot.partial_error)
                 )
+                log.failure("player", "handoff_partial_save", msg)
+                alert.emit("player", "handoff_partial_save", msg, {
+                    player_id = self.player_id,
+                    failed_modules = snapshot.failed_modules,
+                })
+                return true
             end
+            return false, err, detail
+        end
+        if not ok then
+            if not wait_commit and type(detail) == "table" and detail.accepted == true then
+                -- 下线/关服交接模式下，Database 已接管 ORM 增量（仅特殊业务确认超时未知并已留痕清队），继续排空剩余变更。
+            else
+                return false, err, detail
+            end
+        elseif wait_commit and type(detail) == "table" and detail.committed == true then
+            confirmed_db = true
         end
     end
-    return mismatched
+
+    if wait_commit and not confirmed_db and self.db_write_unconfirmed then
+        local f_code, f_res = network_rpc.call_no_timeout(self.db_addr, "flush_player", self.player_id)
+        local f_tbl = type(f_res) == "table" and f_res or nil
+        local f_status = f_tbl and f_tbl.status or nil
+        local committed = f_code == base_error.succ and f_tbl ~= nil and f_tbl.committed == true
+        if not committed then
+            local reason = (f_tbl and (f_tbl.reason or f_tbl.error)) or tostring(f_res)
+            local err = string.format(
+                "flush_player failed player_id=%s code=%s status=%s reason=%s",
+                self.player_id,
+                tostring(f_code),
+                tostring(f_status),
+                tostring(reason)
+            )
+            log.failure("player", "save", err)
+            return false, err, {
+                status = f_status,
+                accepted = true,
+                committed = false,
+                unknown = f_status == "unknown" or nil,
+            }
+        end
+        self.db_write_unconfirmed = false
+    end
+
+    return true
+end
+
+---下线与关服专用存盘交接：普通变更由 Database 确认接管即完成，允许数据库暂不可用时安全释放玩家对象。
+---@return boolean ok
+---@return any? err
+function Player:handoff_save()
+    return self:flush_save({ wait_commit = false })
 end
 
 ---按注册顺序调用所有模块的生命周期钩子（单模块异常隔离，不中断其余模块）。
@@ -940,17 +1453,18 @@ function Player:check_rollover()
     local now = clock.now()
     local cur_day = calendar.day_index(now, self.config.calendar)
     local cur_week = calendar.week_index(now, self.config.calendar)
-    if cur_day <= self.last_day_index and cur_week <= self.last_week_index then
+    local last_day = self.data.last_day_index or 0
+    local last_week = self.data.last_week_index or 0
+    if cur_day <= last_day and cur_week <= last_week then
         return false, false
     end
 
     local rolled_day = false
     local rolled_week = false
 
-    if cur_day > self.last_day_index then
-        local prev_day = self.last_day_index
-        self.last_day_index = cur_day
-        self:mark_meta_dirty()
+    if cur_day > last_day then
+        local prev_day = last_day
+        self.data.last_day_index = cur_day
         rolled_day = true
         self:call_hook("on_new_day", prev_day, cur_day)
         self.events:emit("new_day", { prev_day = prev_day, cur_day = cur_day, delta = 1 })
@@ -962,10 +1476,9 @@ function Player:check_rollover()
         end
     end
 
-    if cur_week > self.last_week_index then
-        local prev_week = self.last_week_index
-        self.last_week_index = cur_week
-        self:mark_meta_dirty()
+    if cur_week > last_week then
+        local prev_week = last_week
+        self.data.last_week_index = cur_week
         rolled_week = true
         self:call_hook("on_new_week", prev_week, cur_week)
         self.events:emit("new_week", { prev_week = prev_week, cur_week = cur_week, delta = 1 })

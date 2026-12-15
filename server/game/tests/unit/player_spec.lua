@@ -1,5 +1,6 @@
 local class = require("class")
 local base_error = require("base_error")
+local orm = require("orm")
 local protobuf = require("helper.protobuf")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
@@ -8,6 +9,89 @@ local PlayerModule = require("player.module")
 local Registry = require("player.registry")
 local Modules = require("player.modules")
 local Scope = require("testkit.modules")
+
+---@param doc table
+---@param update table
+local function apply_mongo_update(doc, update)
+    for path, val in pairs(update["$set"] or {}) do
+        local cur = doc
+        local parts = {}
+        for seg in path:gmatch("[^%.]+") do
+            parts[#parts + 1] = seg
+        end
+        for i = 1, #parts - 1 do
+            local p = parts[i]
+            if type(cur[p]) ~= "table" then
+                cur[p] = {}
+            end
+            cur = cur[p]
+        end
+        cur[parts[#parts]] = type(val) == "table" and table.deep_copy(val) or val
+    end
+    for path in pairs(update["$unset"] or {}) do
+        local cur = doc
+        local parts = {}
+        for seg in path:gmatch("[^%.]+") do
+            parts[#parts + 1] = seg
+        end
+        for i = 1, #parts - 1 do
+            cur = cur[parts[i]]
+            if type(cur) ~= "table" then
+                break
+            end
+        end
+        if type(cur) == "table" then
+            cur[parts[#parts]] = nil
+        end
+    end
+end
+
+---@param extra_proto string?
+---@return table
+local function compile_test_save_schema(extra_proto)
+    local tmp_dir = os.tmpname()
+    os.remove(tmp_dir)
+    assert(os.execute(string.format('mkdir -p "%s"', tmp_dir)))
+    local out_file = tmp_dir .. "/schema.lua"
+    local f1 = assert(io.open(tmp_dir .. "/demo.proto", "w"))
+    f1:write([[
+syntax = "proto3";
+package save;
+message DemoData {
+  int64 echo_count = 1;
+  int64 daily_echo_count = 2;
+  string last_message = 3;
+  int64 inbox_count = 4;
+  int64 last_new_day = 5;
+}
+]])
+    f1:close()
+    local has_extra = type(extra_proto) == "string" and extra_proto ~= ""
+    if has_extra then
+        local f2 = assert(io.open(tmp_dir .. "/extra.proto", "w"))
+        f2:write(extra_proto)
+        f2:close()
+    end
+    local f3 = assert(io.open(tmp_dir .. "/player.proto", "w"))
+    f3:write([[
+syntax = "proto3";
+package save;
+message PlayerSave {
+  string account = 1;
+  int64 created_at = 2;
+  int64 last_login_at = 3;
+  int64 last_day_index = 4;
+  int64 last_week_index = 5;
+  map<string, bool> flags = 6;
+  map<string, bool> applied_migrations = 7;
+}
+]])
+    f3:close()
+    assert(os.execute(string.format('sh tools/gen_save_schema.sh "%s" "%s"', tmp_dir, out_file)))
+    local compiled = assert(loadfile(out_file, "t"))()
+    os.execute(string.format('rm -rf "%s"', tmp_dir))
+    return compiled
+end
 
 ---@return table
 local function make_config(extra_game)
@@ -23,7 +107,6 @@ local function make_config(extra_game)
         login_rate_capacity = 200,
         login_rate_per_sec = 100,
         min_client_version = "",
-        save_data_check = false,
     }
     for k, v in pairs(extra_game or {}) do
         game_cfg[k] = v
@@ -49,20 +132,26 @@ describe("player.player and migrations", function()
         clock.set_offset(0, "dev")
     end)
 
-    it("模块 load 异常时 fail-closed 返回 false 且不产生脏状态", function()
+    it("模块 on_load 或 ORM 结构校验异常时 fail-closed 返回 false 且不产生脏状态；新模块补齐与干净加载零写库", function()
         local BadMod = setmetatable(class(), { __index = PlayerModule })
         BadMod.name = "bad_mod"
         function BadMod:ctor(player, name)
             PlayerModule.ctor(self, player, name)
         end
 
-        function BadMod:load()
+        function BadMod:on_load()
             error("corrupt module payload")
         end
 
+        local alerts = {}
         local scope = Scope.new({
             skynet = { time = function() return 1700000000 end },
             log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.alert"] = {
+                emit = function(tag, action, msg)
+                    alerts[#alerts + 1] = { tag = tag, action = action, msg = msg }
+                end,
+            },
             ["network.rpc"] = {},
             ["player.player"] = false,
         })
@@ -71,25 +160,83 @@ describe("player.player and migrations", function()
         end)
 
         local Player = require("player.player")
-        local reg = Registry.build({ BadMod }, protocol)
-        local player = Player:new({
+        local reg_bad = Registry.build({ BadMod }, protocol)
+        local p_bad = Player:new({
             player_id = "100001",
             account = "alice",
-            registry = reg,
+            registry = reg_bad,
             config = make_config(),
         })
 
-        local ok, err = player:load({
+        local ok, err = p_bad:load({
             player_id = "100001",
             account = "alice",
             created_at = 1700000000,
-            modules = { bad_mod = {} },
+            modules = {},
         })
         assert.is_false(ok)
         assert.truthy(tostring(err):find("corrupt module payload", 1, true))
+        assert.is_false(p_bad:has_dirty())
+
+        -- 损坏字段类型或未知字段时 ORM fail-closed 拒载并告警
+        local reg_demo = Registry.build(Modules, protocol)
+        local p_demo = Player:new({
+            player_id = "100002",
+            account = "bob",
+            registry = reg_demo,
+            config = make_config(),
+        })
+        local ok_type = p_demo:load({
+            player_id = "100002",
+            account = "bob",
+            created_at = "not-an-integer",
+            modules = {},
+        })
+        assert.is_false(ok_type)
+        assert.is_false(p_demo:has_dirty())
+
+        local ok_unknown = p_demo:load({
+            player_id = "100002",
+            account = "bob",
+            created_at = 1700000000,
+            unexpected_field = 123,
+            modules = {},
+        })
+        assert.is_false(ok_unknown)
+        assert.is_false(p_demo:has_dirty())
+        assert.is_true(#alerts >= 3)
+
+        -- 已有完整存档加载后为干净态，flush_save 不访问数据库
+        assert.is_true(p_demo:load({
+            _id = "mongo-oid-1",
+            player_id = "100002",
+            name = "Bob",
+            account = "bob",
+            created_at = 1700000000,
+            last_login_at = 1700000010,
+            last_day_index = 19700,
+            last_week_index = 2814,
+            flags = { vip = true },
+            applied_migrations = {},
+            modules = { demo = { echo_count = 7, daily_echo_count = 2, last_message = "ok" } },
+        }))
+        assert.is_false(p_demo:has_dirty())
+        assert.are.equal("Bob", p_demo.name)
+        assert.are.equal(7, p_demo.modules.demo.data.echo_count)
+        assert.is_true(p_demo:flush_save())
+
+        -- 老档缺失新增持久化模块时自动执行 on_create 并标脏
+        assert.is_true(p_demo:load({
+            player_id = "100002",
+            account = "bob",
+            created_at = 1700000000,
+            modules = {},
+        }))
+        assert.are.equal(0, p_demo.modules.demo.data.echo_count)
+        assert.is_true(p_demo:has_dirty())
     end)
 
-    it("versioned dirty_rev/saved_rev 支持并发存盘等待、存盘期间新增写不丢失与失败保留脏标记", function()
+    it("ORM 自动标脏与 pending_save 支持并发存盘等待、存盘期间新增写不丢失与失败保留未交接增量", function()
         local writes = {}
         local ready_cos = {}
         local db_gate_co = nil
@@ -108,24 +255,45 @@ describe("player.player and migrations", function()
             },
             log = { info = function() end, warn = function() end, failure = function() end },
             ["network.rpc"] = {
-                call_no_timeout = function(_addr, cmd, col, filter, fields, opts)
+                call_no_timeout = function(_addr, cmd, arg1, arg2, arg3, arg4)
                     if cmd == "insert" then
                         return base_error.succ, 1
                     end
-                    assert.are.equal("update_fields", cmd)
-                    assert.are.equal("players", col)
-                    assert.are.equal("100001", filter.player_id)
-                    assert.is_false(opts.upsert)
+                    if cmd == "flush_player" then
+                        return base_error.succ, {
+                            ok = true,
+                            status = "committed",
+                            accepted = true,
+                            committed = true,
+                        }
+                    end
+                    assert.are.equal("save_player", cmd)
+                    assert.are.equal("100001", arg1)
+                    assert.is_number(arg2)
                     if db_gate_co == "arm" then
                         db_gate_co = coroutine.running()
                         coroutine.yield()
                     end
                     if fail_next_write then
                         fail_next_write = false
-                        return base_error.call_fail, 0
+                        return base_error.call_fail, nil
                     end
-                    writes[#writes + 1] = table.deep_copy(fields)
-                    return base_error.succ, matched_override
+                    writes[#writes + 1] = table.deep_copy(arg3)
+                    if matched_override ~= 1 then
+                        return base_error.succ, {
+                            ok = false,
+                            status = "rejected",
+                            accepted = false,
+                            committed = false,
+                            reason = "capacity_limit",
+                        }
+                    end
+                    return base_error.succ, {
+                        ok = true,
+                        status = arg4 and "committed" or "accepted",
+                        accepted = true,
+                        committed = arg4 == true,
+                    }
                 end,
             },
             ["player.player"] = false,
@@ -156,11 +324,12 @@ describe("player.player and migrations", function()
         assert.is_false(player:has_dirty())
 
         -- 修改并启动异步存盘，在 DB 让出期间再次修改数据，同时 flush_save 排队等待
-        player.modules.demo.echo_count = 1
-        player.modules.demo:mark_dirty()
+        player.modules.demo.data.echo_count = 1
+        assert.is_true(player:has_dirty())
         local snap = assert(player:begin_async_save())
         assert.is_table(snap)
         assert.is_true(player.saving)
+        assert.is_not_nil(player.pending_save)
         -- 存盘期间再次 begin_async_save 返回 nil（跳过）
         assert.is_nil(player:begin_async_save())
 
@@ -173,9 +342,8 @@ describe("player.player and migrations", function()
         assert.is_true(co1_ok)
         assert.are.equal(co1, db_gate_co)
 
-        -- 存盘在途期间发生新修改
-        player.modules.demo.echo_count = 2
-        player.modules.demo:mark_dirty()
+        -- 存盘在途期间发生新修改，由 ORM 自动追踪
+        player.modules.demo.data.echo_count = 2
 
         -- flush_save 挂起等待 co1
         local co2_res
@@ -185,12 +353,13 @@ describe("player.player and migrations", function()
         assert.is_true(coroutine.resume(co2))
         assert.are.equal("suspended", coroutine.status(co2))
 
-        -- 释放 co1，应推进 saved_rev 到 1（仍小于 dirty_rev=2）并唤醒 co2
+        -- 释放 co1，释放 pending_save 并唤醒 co2（此时新修改仍在 ORM 中保持脏态）
         db_gate_co = nil
         assert.is_true(coroutine.resume(co1))
         assert.is_true(co1_res)
         assert.are.equal(1, #writes)
-        assert.are.equal(1, writes[1]["modules.demo"].echo_count)
+        assert.are.same({ ["$set"] = { ["modules.demo.echo_count"] = 1 } }, writes[1])
+        assert.is_nil(player.pending_save)
         assert.is_true(player:has_dirty())
         assert.are.equal(1, #ready_cos)
         assert.are.equal(co2, ready_cos[1])
@@ -199,47 +368,71 @@ describe("player.player and migrations", function()
         assert.is_true(coroutine.resume(co2))
         assert.is_true(co2_res)
         assert.are.equal(2, #writes)
-        assert.are.equal(2, writes[2]["modules.demo"].echo_count)
+        assert.are.same({ ["$set"] = { ["modules.demo.echo_count"] = 2 } }, writes[2])
         assert.is_false(player:has_dirty())
         assert.are.equal(2, save_metrics.ok)
 
-        -- DB 写失败或 matched ~= 1 时绝不推进 saved_rev
-        player.modules.demo.echo_count = 3
-        player.modules.demo:mark_dirty()
+        -- DB 写失败或 matched ~= 1 时保留 pending_save，后续新增变更也不丢失且按序落盘
+        player.modules.demo.data.echo_count = 3
         fail_next_write = true
         local ok_fail = player:flush_save()
         assert.is_false(ok_fail)
+        assert.is_not_nil(player.pending_save)
         assert.is_true(player:has_dirty())
         assert.are.equal(1, save_metrics.fail)
 
+        player.modules.demo.data.last_message = "after-fail"
         matched_override = 0
         local ok_unmatched = player:flush_save()
         assert.is_false(ok_unmatched)
+        assert.is_not_nil(player.pending_save)
         assert.is_true(player:has_dirty())
         assert.are.equal(2, save_metrics.fail)
 
-        -- 恢复后重试成功落盘
+        -- 恢复后重试：先落盘 pending_save(echo_count=3)，再落盘新增脏数据(last_message)
         matched_override = 1
         assert.is_true(player:flush_save())
         assert.is_false(player:has_dirty())
-        assert.are.equal(3, writes[3]["modules.demo"].echo_count)
+        assert.is_nil(player.pending_save)
+        assert.are.same({ ["$set"] = { ["modules.demo.echo_count"] = 3 } }, writes[4])
+        assert.are.same({ ["$set"] = { ["modules.demo.last_message"] = "after-fail" } }, writes[5])
     end)
 
-    it("开启 save_data_check 时可捕获未调用 mark_dirty 的静默修改", function()
-        local warnings = {}
+    it("ORM 写入期拦截非法字段/类型/保留前缀/BSON 键，raw_fn 迁移删除顶层与模块字段时补发 $unset 可二次加载", function()
+        local db_updates = {}
         local scope = Scope.new({
             skynet = { time = function() return 1700000000 end },
-            log = {
-                info = function() end,
-                warn = function(_, method, fmt, ...)
-                    warnings[#warnings + 1] = method .. ":" .. string.format(fmt, ...)
-                end,
-                failure = function() end,
-            },
+            log = { info = function() end, warn = function() end, failure = function() end },
             ["network.rpc"] = {
-                call_no_timeout = function()
+                call_no_timeout = function(_addr, cmd, _arg1, _arg2, arg3, arg4)
+                    if cmd == "save_player" then
+                        db_updates[#db_updates + 1] = table.deep_copy(arg3)
+                        return base_error.succ, {
+                            ok = true,
+                            status = arg4 and "committed" or "accepted",
+                            accepted = true,
+                            committed = arg4 == true,
+                        }
+                    end
                     return base_error.succ, 1
                 end,
+            },
+            ["player.migrations"] = {
+                list = {
+                    {
+                        id = "20260401_rename_old_echo",
+                        raw_fn = function(raw_doc)
+                            raw_doc.legacy_top = nil
+                            local d = raw_doc.modules and raw_doc.modules.demo
+                            if type(d) == "table" and d.legacy_echo ~= nil then
+                                d.echo_count = tonumber(d.legacy_echo) or 0
+                                d.legacy_echo = nil
+                            end
+                        end,
+                    },
+                },
+                apply = require("player.migrations").apply,
+                apply_raw = require("player.migrations").apply_raw,
             },
             ["player.player"] = false,
         })
@@ -253,16 +446,61 @@ describe("player.player and migrations", function()
             player_id = "100001",
             account = "alice",
             registry = reg,
-            config = make_config({ save_data_check = true }),
+            config = make_config(),
         })
         assert.is_true(player:create_initial_doc())
-        assert.are.same({}, player:check_unsaved_mutations())
 
-        -- 故意不调 mark_dirty 直接改字段
-        player.modules.demo.echo_count = 77
-        local mismatched = player:check_unsaved_mutations()
-        assert.are.same({ "demo" }, mismatched)
-        assert.are.equal(1, #warnings)
+        -- 写入错误类型、未定义字段、保留前缀、非法 BSON 键与含 NUL 字符串时即时报错且不标脏
+        assert.has_error(function()
+            player.modules.demo.data.echo_count = "bad_type"
+        end)
+        assert.has_error(function()
+            player.modules.demo.data.unknown_field = 1
+        end)
+        assert.has_error(function()
+            player.data.flags["bad.key"] = true
+        end)
+        assert.has_error(function()
+            player.data.flags["__dirty"] = true
+        end)
+        assert.has_error(function()
+            player.modules.demo.data.last_message = "abc\0def"
+        end)
+        assert.is_false(player:has_dirty())
+
+        -- player:save() 标记即时异步存盘（不阻塞队列）
+        assert.is_false(player.need_immediate_save)
+        player:save()
+        assert.is_true(player.need_immediate_save)
+
+        -- raw_fn 迁移删除顶层 legacy_top 与模块内 legacy_echo，落盘必须显式 $unset 且二次 load 成功
+        local stored_doc = {
+            player_id = "100001",
+            account = "alice",
+            created_at = 1700000000,
+            legacy_top = 100,
+            applied_migrations = {},
+            modules = {
+                demo = { legacy_echo = "99", daily_echo_count = 1, last_message = "old" },
+            },
+        }
+        assert.is_true(player:load(stored_doc))
+        assert.are.equal(99, player.modules.demo.data.echo_count)
+        assert.is_true(player.data.applied_migrations["20260401_rename_old_echo"])
+        assert.is_true(player:has_dirty())
+        assert.is_true(player:flush_save())
+        assert.are.equal(1, #db_updates)
+        assert.are.equal(99, db_updates[1]["$set"]["modules.demo.echo_count"])
+        assert.is_true(db_updates[1]["$set"].applied_migrations["20260401_rename_old_echo"])
+        assert.is_true(db_updates[1]["$unset"].legacy_top)
+        assert.is_true(db_updates[1]["$unset"]["modules.demo.legacy_echo"])
+
+        apply_mongo_update(stored_doc, db_updates[1])
+        assert.is_nil(stored_doc.legacy_top)
+        assert.is_nil(stored_doc.modules.demo.legacy_echo)
+        assert.is_true(player:load(stored_doc))
+        assert.are.equal(99, player.modules.demo.data.echo_count)
+        assert.is_false(player:has_dirty())
     end)
 
     it("回放环同时受条数与字节数上限约束，并准确检测断档", function()
@@ -380,17 +618,17 @@ describe("player.player and migrations", function()
 
         -- 推进 20 秒跨入周一 00:00:10 +08:00：同时跨天与跨周
         now_ts = now_ts + 20
-        player.modules.demo.daily_echo_count = 9
+        player.modules.demo.data.daily_echo_count = 9
         local d1, w1 = player:check_rollover()
         assert.is_true(d1)
         assert.is_true(w1)
-        assert.are.equal(0, player.modules.demo.daily_echo_count)
+        assert.are.equal(0, player.modules.demo.data.daily_echo_count)
         assert.are.equal(1, week_calls)
         assert.are.equal(1, #enqueued)
         local frame = assert(protocol.decode_frame(enqueued[1]))
         assert.are.equal("NewDayPush", protocol.name_of(frame.id))
         local body = protocol.decode_payload("NewDayPush", frame.payload)
-        assert.are.equal(player.last_day_index, body.day_index)
+        assert.are.equal(player.data.last_day_index, body.day_index)
 
         -- 同一天再次调用不重复触发
         local d2, w2 = player:check_rollover()
@@ -437,7 +675,7 @@ describe("player.player and migrations", function()
                 id = "001_init",
                 fn = function(p)
                     trace[#trace + 1] = "m1"
-                    p.flags.step1 = true
+                    p.data.flags.step1 = true
                 end,
             },
             {
@@ -447,14 +685,14 @@ describe("player.player and migrations", function()
                     if should_fail_m2 then
                         error("transient failure")
                     end
-                    p.flags.step2 = true
+                    p.data.flags.step2 = true
                 end,
             },
             {
                 id = "003_finalize",
                 fn = function(p)
                     trace[#trace + 1] = "m3"
-                    p.flags.step3 = true
+                    p.data.flags.step3 = true
                 end,
             },
         }
@@ -464,9 +702,9 @@ describe("player.player and migrations", function()
         assert.are.equal(1, applied1)
         assert.are.equal("002_upgrade", failed1)
         assert.are.same({ "m1", "m2" }, trace)
-        assert.is_true(player.applied_migrations["001_init"])
-        assert.is_nil(player.applied_migrations["002_upgrade"])
-        assert.is_nil(player.applied_migrations["003_finalize"])
+        assert.is_true(player.data.applied_migrations["001_init"])
+        assert.is_nil(player.data.applied_migrations["002_upgrade"])
+        assert.is_nil(player.data.applied_migrations["003_finalize"])
         assert.is_true(player:has_dirty())
 
         -- 修复 m2 后重试：跳过 m1，按序完成 m2 与 m3
@@ -475,13 +713,16 @@ describe("player.player and migrations", function()
         assert.is_true(ok2)
         assert.are.equal(2, applied2)
         assert.are.same({ "m1", "m2", "m2", "m3" }, trace)
-        assert.is_true(player.applied_migrations["002_upgrade"])
-        assert.is_true(player.applied_migrations["003_finalize"])
+        assert.is_true(player.data.applied_migrations["002_upgrade"])
+        assert.is_true(player.data.applied_migrations["003_finalize"])
 
-        -- 再次执行全部跳过
+        -- 再次执行全部跳过；禁止使用 '__' 保留前缀的迁移 ID
         local ok3, applied3 = Mig.apply(player, list)
         assert.is_true(ok3)
         assert.are.equal(0, applied3)
+        assert.error_matches(function()
+            Mig.apply(player, { { id = "__bad_id", fn = function() end } })
+        end, "以 '__' 开头")
     end)
 
     it("收件箱 apply_claimed_inbox_ops 隔离毒消息、记录审计日志且严格在玩家存档落库成功后才 mark_done", function()
@@ -517,17 +758,22 @@ describe("player.player and migrations", function()
                 end,
             },
             ["network.rpc"] = {
-                call_no_timeout = function(_addr, cmd)
+                call_no_timeout = function(_addr, cmd, _arg1, _arg2, _arg3, wait_commit)
                     if cmd == "insert" then
                         return base_error.succ, 1
                     end
-                    if cmd == "update_fields" then
+                    if cmd == "save_player" then
                         if fail_update then
                             events[#events + 1] = { "update_fail" }
-                            return base_error.call_fail, 0
+                            return base_error.call_fail, nil
                         end
                         events[#events + 1] = { "update_ok" }
-                        return base_error.succ, 1
+                        return base_error.succ, {
+                            ok = true,
+                            status = wait_commit and "committed" or "accepted",
+                            accepted = true,
+                            committed = wait_commit == true,
+                        }
                     end
                     return base_error.succ, 1
                 end,
@@ -556,7 +802,7 @@ describe("player.player and migrations", function()
             { _id = "op-4", player_id = "100001", kind = "demo_grant",          payload = { count = 2 } },
         })
         assert.are.equal(2, applied)
-        assert.are.equal(5, player.modules.demo.echo_count)
+        assert.are.equal(5, player.modules.demo.data.echo_count)
         assert.are.same({ "op-1", "op-4" }, player.claimed_inbox_ids)
         assert.are.equal(2, #failed_ops)
         assert.are.equal("op-2", failed_ops[1].op_id)
@@ -592,33 +838,57 @@ describe("player.player and migrations", function()
         }, audit_counts)
     end)
 
-    it("部分模块或元信息 dump 失败或返回非 BSON 安全数据时整次拒写且保留全部脏标记与阻断 mark_done", function()
-        local flaky_mode = "throw"
-        local FlakyMod = setmetatable(class(), { __index = PlayerModule })
-        FlakyMod.name = "flaky"
-        function FlakyMod:ctor(player, name)
+    it("按模块独立 ORM 异常隔离：单模块 commit_mongo 抛错不影响正常模块落盘与 handoff_save 关服，但阻断特殊业务确认", function()
+        local test_schema = compile_test_save_schema([[
+syntax = "proto3";
+package save;
+message BadData {
+  int64 val = 1;
+}
+]])
+        local BadMod = setmetatable(class(), { __index = PlayerModule })
+        BadMod.name = "bad"
+        BadMod.schema = "BadData"
+        function BadMod:ctor(player, name)
             PlayerModule.ctor(self, player, name)
-            self.value = 0
         end
 
-        function FlakyMod:dump()
-            if flaky_mode == "throw" then
-                error("dump boom")
-            end
-            if flaky_mode == "unsafe" then
-                return { bad = function() end }
-            end
-            return { value = self.value }
+        function BadMod:on_create()
+            self.data.val = 0
         end
 
+        local fail_bad_commit = true
+        local bad_orm_ref = nil
         local done_calls = {}
-        local update_calls = 0
+        local mail_calls = 0
+        local updates = {}
         local save_metrics = { ok = 0, fail = 0 }
+        local alerts = {}
+        local audits = {}
+
+        local fake_orm = setmetatable({
+            commit_mongo = function(doc, opts)
+                if fail_bad_commit and doc == bad_orm_ref then
+                    error("simulated bad module commit failure")
+                end
+                return orm.commit_mongo(doc, opts)
+            end,
+        }, { __index = orm })
 
         local scope = Scope.new({
             skynet = { time = function() return 1700000000 end },
             log = { info = function() end, warn = function() end, failure = function() end },
-            ["game.audit"] = { emit = function() end },
+            orm = fake_orm,
+            ["game.audit"] = {
+                emit = function(ev, fields)
+                    audits[#audits + 1] = { event = ev, fields = table.deep_copy(fields) }
+                end,
+            },
+            ["game.alert"] = {
+                emit = function(tag, action, msg, meta)
+                    alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
+                end,
+            },
             ["game.inbox"] = {
                 mark_done = function(ids)
                     done_calls[#done_calls + 1] = table.deep_copy(ids)
@@ -626,9 +896,27 @@ describe("player.player and migrations", function()
                 end,
             },
             ["network.rpc"] = {
-                call_no_timeout = function(_addr, cmd)
-                    if cmd == "update_fields" then
-                        update_calls = update_calls + 1
+                call_no_timeout = function(addr, cmd, _arg1, _arg2, arg3, wait_commit)
+                    if addr == ".mail" and cmd == "send" then
+                        mail_calls = mail_calls + 1
+                        return base_error.succ, { _id = "m-1" }
+                    end
+                    if cmd == "save_player" then
+                        updates[#updates + 1] = table.deep_copy(arg3)
+                        return base_error.succ, {
+                            ok = true,
+                            status = wait_commit and "committed" or "accepted",
+                            accepted = true,
+                            committed = wait_commit == true,
+                        }
+                    end
+                    if cmd == "flush_player" then
+                        return base_error.succ, {
+                            ok = true,
+                            status = "committed",
+                            accepted = true,
+                            committed = true,
+                        }
                     end
                     return base_error.succ, 1
                 end,
@@ -640,11 +928,12 @@ describe("player.player and migrations", function()
         end)
 
         local Player = require("player.player")
-        local reg = Registry.build({ Modules[1], FlakyMod }, protocol)
+        local reg = Registry.build({ Modules[1], BadMod }, protocol, test_schema)
         local player = Player:new({
             player_id = "100001",
             account = "alice",
             registry = reg,
+            save_schema = test_schema,
             agent = {
                 _record_save = function(_, ok)
                     if ok then
@@ -657,64 +946,69 @@ describe("player.player and migrations", function()
             config = make_config(),
         })
 
-        flaky_mode = "ok"
         assert.is_true(player:create_initial_doc())
+        bad_orm_ref = player.modules.bad.data
+
+        -- 同时修改正常模块 demo、顶层 flags、异常模块 bad，并附带收件箱与待发邮件
         local applied, failed_ops = player:apply_claimed_inbox_ops({
-            { _id = "op-flaky-1", player_id = "100001", kind = "demo_grant", payload = { count = 2 } },
+            { _id = "op-iso-1", player_id = "100001", kind = "demo_grant", payload = { count = 2 } },
         })
         assert.are.equal(1, applied)
         assert.are.equal(0, #failed_ops)
+        player:queue_pending_mail({
+            biz_id = "mail-iso-1",
+            title = "隔离测试",
+            content = "c",
+            attachments = { { id = 1, count = 1 } },
+            source = "overflow",
+        })
+        player.data.flags.note = true
+        player.modules.bad.data.val = 99
 
-        -- 1. flaky dump 抛错时：整次拒写，不调用 update_fields，保留 _meta/demo/flaky 脏标记且阻断 mark_done
-        player:mark_meta_dirty()
-        player.modules.flaky.value = 10
-        player.modules.flaky:mark_dirty()
-        flaky_mode = "throw"
-
-        local ok1 = player:flush_save()
+        -- 1. flush_save：正常模块 demo + 顶层 flags 合并落盘，异常模块 bad 保留脏态并告警，但保守阻断 mark_done 与发信
+        local ok1, err1, det1 = player:flush_save()
         assert.is_false(ok1)
-        assert.are.equal(0, update_calls)
-        assert.is_true(player.meta_dirty_rev > player.meta_saved_rev)
-        assert.is_true(player.module_dirty_rev.demo > player.module_saved_rev.demo)
-        assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
-        assert.is_true(player:has_dirty())
+        assert.matches("bad", tostring(err1))
+        assert.is_true(det1.accepted)
+        assert.are.equal(1, #updates)
+        assert.are.equal(2, updates[1]["$set"]["modules.demo.echo_count"])
+        assert.is_true(updates[1]["$set"]["flags.note"])
+        assert.is_nil(updates[1]["$set"]["modules.bad.val"])
+        assert.is_false(orm.is_dirty(player.data))
+        assert.is_false(orm.is_dirty(player.modules.demo.data))
+        assert.is_true(orm.is_dirty(player.modules.bad.data))
+        assert.is_nil(player.pending_save)
         assert.are.equal(0, #done_calls)
-        assert.are.equal(0, save_metrics.ok)
+        assert.are.equal(0, mail_calls)
         assert.are.equal(1, save_metrics.fail)
+        assert.are.equal("module_save_failed", alerts[1].action)
 
-        -- 2. flaky 返回非 BSON 安全数据时同样整次拒写并阻断 mark_done
-        flaky_mode = "unsafe"
-        local ok2 = player:flush_save()
-        assert.is_false(ok2)
-        assert.are.equal(0, update_calls)
-        assert.is_true(player.module_dirty_rev.flaky > player.module_saved_rev.flaky)
+        -- 2. handoff_save（下线/关服）：即使 bad 仍抛错，正常新改动照常交接，跳过坏模块告警并返回 true，绝不阻塞关服
+        player.modules.demo.data.echo_count = 3
+        local ok_handoff = player:handoff_save()
+        assert.is_true(ok_handoff)
+        assert.are.equal(2, #updates)
+        assert.are.equal(3, updates[2]["$set"]["modules.demo.echo_count"])
         assert.are.equal(0, #done_calls)
-        assert.are.equal(0, save_metrics.ok)
-        assert.are.equal(2, save_metrics.fail)
+        assert.are.equal(0, mail_calls)
+        local saw_handoff_alert = false
+        for i = 1, #alerts do
+            if alerts[i].action == "handoff_partial_save" then
+                saw_handoff_alert = true
+            end
+        end
+        assert.is_true(saw_handoff_alert)
 
-        -- 3. 元信息 flags BSON 不安全时同样触发 dump_failed 整次拒写
-        flaky_mode = "ok"
-        player.flags.bad = function() end
-        local ok3 = player:flush_save()
-        assert.is_false(ok3)
-        assert.are.equal(0, update_calls)
-        assert.are.equal(0, #done_calls)
-        assert.are.equal(3, save_metrics.fail)
-        player.flags.bad = nil
-
-        -- 4. 恢复后重试一次性原子落盘成功，推进全部 saved_rev 并 mark_done
+        -- 3. 异常恢复后重试 flush_save：坏模块独立落盘成功
+        fail_bad_commit = false
         assert.is_true(player:flush_save())
-        assert.are.equal(1, update_calls)
-        assert.are.equal(player.meta_dirty_rev, player.meta_saved_rev)
-        assert.are.equal(player.module_dirty_rev.demo, player.module_saved_rev.demo)
-        assert.are.equal(player.module_dirty_rev.flaky, player.module_saved_rev.flaky)
+        assert.are.equal(3, #updates)
+        assert.are.equal(99, updates[3]["$set"]["modules.bad.val"])
+        assert.is_false(orm.is_dirty(player.modules.bad.data))
         assert.is_false(player:has_dirty())
-        assert.are.same({ { "op-flaky-1" } }, done_calls)
-        assert.are.equal(1, save_metrics.ok)
-        assert.are.equal(3, save_metrics.fail)
     end)
 
-    it("存盘 RPC 抛异常时 <close> 守卫释放 saving 锁、保留 dirty_rev > saved_rev 并唤醒等待者", function()
+    it("存盘 RPC 抛异常时 <close> 守卫释放 saving 锁、保留 pending_save 并唤醒等待者", function()
         local ready_cos = {}
         local db_gate_co = nil
         local throw_after_yield = false
@@ -732,9 +1026,17 @@ describe("player.player and migrations", function()
             },
             log = { info = function() end, warn = function() end, failure = function() end },
             ["network.rpc"] = {
-                call_no_timeout = function(_addr, cmd, _col, _filter, fields)
+                call_no_timeout = function(_addr, cmd, _pid, _seq, update, wait_commit)
                     if cmd == "insert" then
                         return base_error.succ, 1
+                    end
+                    if cmd == "flush_player" then
+                        return base_error.succ, {
+                            ok = true,
+                            status = "committed",
+                            accepted = true,
+                            committed = true,
+                        }
                     end
                     if db_gate_co == "arm" then
                         db_gate_co = coroutine.running()
@@ -744,8 +1046,13 @@ describe("player.player and migrations", function()
                             error("simulated db rpc panic")
                         end
                     end
-                    writes[#writes + 1] = table.deep_copy(fields)
-                    return base_error.succ, 1
+                    writes[#writes + 1] = table.deep_copy(update)
+                    return base_error.succ, {
+                        ok = true,
+                        status = wait_commit and "committed" or "accepted",
+                        accepted = true,
+                        committed = wait_commit == true,
+                    }
                 end,
             },
             ["player.player"] = false,
@@ -764,9 +1071,8 @@ describe("player.player and migrations", function()
         })
         assert.is_true(player:create_initial_doc())
 
-        player:mark_meta_dirty()
-        player.modules.demo.echo_count = 15
-        player.modules.demo:mark_dirty()
+        player.data.flags.touched = true
+        player.modules.demo.data.echo_count = 15
         local snap = assert(player:begin_async_save())
         assert.is_true(player.saving)
 
@@ -787,14 +1093,14 @@ describe("player.player and migrations", function()
         assert.is_true(coroutine.resume(co2))
         assert.are.equal("suspended", coroutine.status(co2))
 
-        -- co1 抛异常后 <close> 守卫必须清理 saving、唤醒 co2 且保留 meta/module dirty_rev > saved_rev
+        -- co1 抛异常后 <close> 守卫必须清理 saving、唤醒 co2 且保留 pending_save
         db_gate_co = nil
         assert.is_true(coroutine.resume(co1))
         assert.is_false(co1_ok)
         assert.is_truthy(tostring(co1_err):find("simulated db rpc panic", 1, true))
         assert.is_false(player.saving)
-        assert.is_true(player.meta_dirty_rev > player.meta_saved_rev)
-        assert.is_true(player.module_dirty_rev.demo > player.module_saved_rev.demo)
+        assert.is_not_nil(player.pending_save)
+        assert.is_true(player:has_dirty())
         assert.are.equal(1, #ready_cos)
         assert.are.equal(co2, ready_cos[1])
 
@@ -802,8 +1108,10 @@ describe("player.player and migrations", function()
         assert.is_true(coroutine.resume(co2))
         assert.is_true(co2_res)
         assert.is_false(player:has_dirty())
+        assert.is_nil(player.pending_save)
         assert.are.equal(1, #writes)
-        assert.are.equal(15, writes[1]["modules.demo"].echo_count)
+        assert.are.equal(15, writes[1]["$set"]["modules.demo.echo_count"])
+        assert.is_true(writes[1]["$set"]["flags.touched"])
     end)
 
     it("game schema.env 支持 GAME_REPLAY_RING_SIZE 与 GAME_REPLAY_RING_MAX_BYTES 环境变量覆盖", function()
@@ -848,7 +1156,23 @@ describe("player.player and migrations", function()
         local pause_mark_done = false
 
         local fake_rpc = {
-            call_no_timeout = function(_addr, cmd, col, arg1, arg2)
+            call_no_timeout = function(_addr, cmd, col, arg1, arg2, arg3)
+                if cmd == "save_player" then
+                    return base_error.succ, {
+                        ok = true,
+                        status = arg3 and "committed" or "accepted",
+                        accepted = true,
+                        committed = arg3 == true,
+                    }
+                end
+                if cmd == "flush_player" then
+                    return base_error.succ, {
+                        ok = true,
+                        status = "committed",
+                        accepted = true,
+                        committed = true,
+                    }
+                end
                 if col == "players" then
                     return base_error.succ, 1
                 end
@@ -1014,38 +1338,40 @@ describe("player.player and migrations", function()
         assert.are.same({ { "op-a" }, { "op-b" } }, done_batches)
     end)
 
-    it("create_initial_doc 分两轮执行全部 on_create 再统一 dump，不丢失跨模块创角修改", function()
+    it("create_initial_doc 分两轮执行全部 on_create 再统一 ORM 导出，不丢失跨模块创角修改", function()
+        local test_schema = compile_test_save_schema([[
+syntax = "proto3";
+package save;
+message ModAData {
+  int64 starter_gold = 1;
+}
+message ModBData {
+  bool granted = 1;
+}
+]])
+
         local ModA = setmetatable(class(), { __index = PlayerModule })
         ModA.name = "mod_a"
+        ModA.schema = "ModAData"
         function ModA:ctor(player, name)
             PlayerModule.ctor(self, player, name)
-            self.starter_gold = 0
         end
 
         function ModA:on_create()
-            self.starter_gold = 100
-        end
-
-        function ModA:dump()
-            return { starter_gold = self.starter_gold }
+            self.data.starter_gold = 100
         end
 
         local ModB = setmetatable(class(), { __index = PlayerModule })
         ModB.name = "mod_b"
+        ModB.schema = "ModBData"
         function ModB:ctor(player, name)
             PlayerModule.ctor(self, player, name)
-            self.granted = false
         end
 
         function ModB:on_create()
-            self.granted = true
+            self.data.granted = true
             local mod_a = self.player.modules["mod_a"]
-            mod_a.starter_gold = mod_a.starter_gold + 50
-            mod_a:mark_dirty()
-        end
-
-        function ModB:dump()
-            return { granted = self.granted }
+            mod_a.data.starter_gold = mod_a.data.starter_gold + 50
         end
 
         local inserted_doc
@@ -1066,12 +1392,13 @@ describe("player.player and migrations", function()
         end)
 
         local Player = require("player.player")
-        local reg = Registry.build({ ModA, ModB }, protocol)
+        local reg = Registry.build({ ModA, ModB }, protocol, test_schema)
         local player = Player:new({
             player_id = "100001",
             account = "alice",
             registry = reg,
-            config = make_config({ save_data_check = true }),
+            save_schema = test_schema,
+            config = make_config(),
         })
 
         assert.is_true(player:create_initial_doc())
@@ -1079,7 +1406,6 @@ describe("player.player and migrations", function()
         assert.are.equal(150, inserted_doc.modules.mod_a.starter_gold)
         assert.is_true(inserted_doc.modules.mod_b.granted)
         assert.is_false(player:has_dirty())
-        assert.are.same({}, player:check_unsaved_mutations())
     end)
 
     it("玩家档落盘与附属操作解耦：inbox.mark_done 失败不误报改名失败、不阻断本批发信与卸载，普通发信留存应发审计", function()
@@ -1121,13 +1447,27 @@ describe("player.player and migrations", function()
                 end,
             },
             ["network.rpc"] = {
-                call_no_timeout = function(addr, cmd, col, arg1)
+                call_no_timeout = function(addr, cmd, col, arg1, arg2, arg3)
                     if addr == ".mail" and cmd == "send" then
                         mail_sends[#mail_sends + 1] = { player_id = col, spec = table.deep_copy(arg1) }
                         return base_error.succ, { _id = "M-" .. #mail_sends }
                     end
-                    if cmd == "update_fields" then
+                    if cmd == "save_player" then
                         update_calls = update_calls + 1
+                        return base_error.succ, {
+                            ok = true,
+                            status = arg3 and "committed" or "accepted",
+                            accepted = true,
+                            committed = arg3 == true,
+                        }
+                    end
+                    if cmd == "flush_player" then
+                        return base_error.succ, {
+                            ok = true,
+                            status = "committed",
+                            accepted = true,
+                            committed = true,
+                        }
                     end
                     return base_error.succ, 1
                 end,
@@ -1346,6 +1686,7 @@ describe("player.player and migrations", function()
                     },
                 },
                 apply = require("player.migrations").apply,
+                apply_raw = require("player.migrations").apply_raw,
             },
             ["player.player"] = false,
         })
@@ -1365,7 +1706,7 @@ describe("player.player and migrations", function()
 
         -- 1. 首次建档直接将 Migrations.list 标记已应用，不会误跑历史迁移
         assert.is_true(player:create_initial_doc())
-        assert.is_true(player.applied_migrations["20260101_legacy_comp"])
+        assert.is_true(player.data.applied_migrations["20260101_legacy_comp"])
         local ok_mig, applied = Mig.apply(player, Mig.list)
         assert.is_true(ok_mig)
         assert.are.equal(0, applied)
@@ -1375,7 +1716,7 @@ describe("player.player and migrations", function()
         local applied_n, failed_ops = player:apply_claimed_inbox_ops(all_ops)
         assert.are.equal(40, applied_n)
         assert.are.equal(64, #failed_ops)
-        assert.are.equal(40, player.modules.demo.echo_count)
+        assert.are.equal(40, player.modules.demo.data.echo_count)
         assert.are.equal("poison-001", failed_ops[1].op_id)
 
         -- 3. 宽限期跨天必须写入 replay_ring（重连可补发 NewDayPush）
@@ -1424,7 +1765,7 @@ describe("player.player and migrations", function()
                 end,
             },
             ["network.rpc"] = {
-                call_no_timeout = function(addr, cmd, col, arg1, arg2)
+                call_no_timeout = function(addr, cmd, col, arg1, arg2, arg3, arg4)
                     if addr == ".mail" and cmd == "send" then
                         if fail_next_mail then
                             fail_next_mail = false
@@ -1437,27 +1778,33 @@ describe("player.player and migrations", function()
                         db_docs[arg1.player_id] = table.deep_copy(arg1)
                         return base_error.succ, 1
                     end
-                    if cmd == "update_fields" and col == "players" then
-                        db_updates[#db_updates + 1] = table.deep_copy(arg2)
+                    if cmd == "flush_player" then
+                        return base_error.succ, {
+                            ok = true,
+                            status = "committed",
+                            accepted = true,
+                            committed = true,
+                        }
+                    end
+                    if cmd == "save_player" then
+                        local pid, _seq, update, wait_commit = col, arg1, arg2, arg3
+                        db_updates[#db_updates + 1] = table.deep_copy(update)
                         if on_update_hook then
-                            local code, matched = on_update_hook(arg1, arg2)
+                            local code, res = on_update_hook({ player_id = pid }, update, wait_commit, arg4)
                             if code ~= nil then
-                                return code, matched
+                                return code, res
                             end
                         end
-                        local d = db_docs[arg1.player_id]
+                        local d = db_docs[pid]
                         if d then
-                            for k, v in pairs(arg2) do
-                                local mod_name = k:match("^modules%.(.+)$")
-                                if mod_name then
-                                    d.modules = d.modules or {}
-                                    d.modules[mod_name] = table.deep_copy(v)
-                                else
-                                    d[k] = table.deep_copy(v)
-                                end
-                            end
+                            apply_mongo_update(d, update)
                         end
-                        return base_error.succ, 1
+                        return base_error.succ, {
+                            ok = true,
+                            status = wait_commit and "committed" or "accepted",
+                            accepted = true,
+                            committed = wait_commit == true,
+                        }
                     end
                     return base_error.succ, 1
                 end,
@@ -1474,21 +1821,25 @@ describe("player.player and migrations", function()
         local class = require("class")
 
         -- 构造带双模块（demo + bag）的注册表，验证改名时不拆写其他脏模块及 on_inbox 传递语义
+        local test_schema = compile_test_save_schema([[
+syntax = "proto3";
+package save;
+message BagData {
+  int64 rename_cards = 1;
+}
+]])
+
         local BagMod = setmetatable(class(), { __index = PlayerModule })
         BagMod.name = "bag"
+        BagMod.schema = "BagData"
         function BagMod:ctor(player, name)
             PlayerModule.ctor(self, player, name)
-            self.rename_cards = 2
             self.inbox_mode = "pass"
             self.inbox_calls = 0
         end
 
-        function BagMod:load(data)
-            self.rename_cards = type(data) == "table" and data.rename_cards or 2
-        end
-
-        function BagMod:dump()
-            return { rename_cards = self.rename_cards }
+        function BagMod:on_create()
+            self.data.rename_cards = 2
         end
 
         function BagMod:on_inbox(op)
@@ -1530,12 +1881,13 @@ describe("player.player and migrations", function()
         end
 
         local demo_cls = require("player.modules.demo")
-        local reg = Registry.build({ demo_cls, BagMod, CatchMod }, protocol)
+        local reg = Registry.build({ demo_cls, BagMod, CatchMod }, protocol, test_schema)
         local player = Player:new({
             player_id = "100001",
             account = "alice",
             name = "InitAlice",
             registry = reg,
+            save_schema = test_schema,
             config = make_config(),
         })
         assert.is_true(player:create_initial_doc())
@@ -1571,8 +1923,7 @@ describe("player.player and migrations", function()
         audits = {}
         alerts = {}
 
-        player.modules.demo.echo_count = 10
-        player.modules.demo:mark_dirty()
+        player.modules.demo.data.echo_count = 10
         player:queue_pending_mail({
             biz_id = "batch-1",
             title = "批次1邮件",
@@ -1584,8 +1935,7 @@ describe("player.player and migrations", function()
         -- 模拟 Save 1 在途写库期间，玩家发生第二笔变更并暂存 batch-2 邮件
         on_update_hook = function()
             on_update_hook = nil
-            player.modules.demo.echo_count = 20
-            player.modules.demo:mark_dirty()
+            player.modules.demo.data.echo_count = 20
             player:queue_pending_mail({
                 biz_id = "batch-2",
                 title = "批次2邮件",
@@ -1598,7 +1948,7 @@ describe("player.player and migrations", function()
         assert.is_true(player:commit_save_snapshot(snap1))
         -- Save 1 仅执行 1 次 DB 写（无 outbox 字段、无清队列二次写库），且只发了 batch-1，绝未提前发 batch-2
         assert.are.equal(1, #db_updates)
-        assert.is_nil(db_updates[1].outbox)
+        assert.is_nil(db_updates[1]["$set"].outbox)
         assert.are.equal(1, #mail_sends)
         assert.are.equal("batch-1", mail_sends[1].spec.biz_id)
         assert.are.equal(1, #player.pending_mails)
@@ -1613,8 +1963,7 @@ describe("player.player and migrations", function()
         assert.is_false(player:has_dirty())
 
         -- 首次发信超时/失败：留痕告警，且已从内存取走，后续存盘与重登均不再发
-        player.modules.demo.echo_count = 21
-        player.modules.demo:mark_dirty()
+        player.modules.demo.data.echo_count = 21
         player:queue_pending_mail({
             biz_id = "fail-once-3",
             title = "超时邮件",
@@ -1636,8 +1985,7 @@ describe("player.player and migrations", function()
         assert.is_true(saw_dispatch_fail)
 
         -- 再次存盘及重新加载存档：绝不再重发 fail-once-3
-        player.modules.demo.echo_count = 22
-        player.modules.demo:mark_dirty()
+        player.modules.demo.data.echo_count = 22
         assert.is_true(player:flush_save())
         assert.are.equal(2, #mail_sends)
 
@@ -1645,6 +1993,7 @@ describe("player.player and migrations", function()
             player_id = "100001",
             account = "alice",
             registry = reg,
+            save_schema = test_schema,
             config = make_config(),
         })
         assert.is_true(reloaded:load(db_docs["100001"]))
@@ -1653,8 +2002,7 @@ describe("player.player and migrations", function()
         assert.are.equal(2, #mail_sends)
 
         -- 存档失败时：未发出的待发邮件留在内存，随脏数据重存成功后才发出一次
-        player.modules.demo.echo_count = 23
-        player.modules.demo:mark_dirty()
+        player.modules.demo.data.echo_count = 23
         player:queue_pending_mail({
             biz_id = "save-fail-4",
             title = "先落盘再发",
@@ -1685,21 +2033,19 @@ describe("player.player and migrations", function()
         }
         player:on_event("player_renamed", board_listener, "on_renamed")
 
-        -- 同时弄脏另一个模块 demo，改名时扣 bag 改名卡：必须合并为同 1 次 update_fields
-        player.modules.demo.echo_count = 77
-        player.modules.demo:mark_dirty()
+        -- 同时弄脏另一个模块 demo，改名时扣 bag 改名卡：必须合并为同 1 次 update_doc
+        player.modules.demo.data.echo_count = 77
         local ok_ren, err_ren, det_ren = player:rename("DragonOne", function()
-            player.modules.bag.rename_cards = player.modules.bag.rename_cards - 1
-            player.modules.bag:mark_dirty()
+            player.modules.bag.data.rename_cards = player.modules.bag.data.rename_cards - 1
             return true
         end)
         assert.is_true(ok_ren, tostring(err_ren))
         assert.is_true(det_ren.cost_applied)
         assert.are.equal("DragonOne", player.name)
         assert.are.equal(1, #db_updates) -- 单次正常增量提交，未拆写 demo 与 bag
-        assert.are.equal("DragonOne", db_updates[1].name)
-        assert.are.equal(77, db_updates[1]["modules.demo"].echo_count)
-        assert.are.equal(1, db_updates[1]["modules.bag"].rename_cards)
+        assert.are.equal("DragonOne", db_updates[1]["$set"].name)
+        assert.are.equal(77, db_updates[1]["$set"]["modules.demo.echo_count"])
+        assert.are.equal(1, db_updates[1]["$set"]["modules.bag.rename_cards"])
         assert.are.equal(1, #rename_events)
         assert.are.equal("InitAlice", rename_events[1].old_name)
         assert.are.equal("DragonOne", rename_events[1].new_name)
@@ -1712,36 +2058,36 @@ describe("player.player and migrations", function()
             return base_error.call_fail, 0
         end
         local ok_race, _, det_race = player:rename("RaceTaken", function()
-            player.modules.bag.rename_cards = player.modules.bag.rename_cards - 1
-            player.modules.bag:mark_dirty()
+            player.modules.bag.data.rename_cards = player.modules.bag.data.rename_cards - 1
             return true
         end)
         assert.is_false(ok_race)
         assert.is_true(det_race.cost_applied)
         assert.are.equal("DragonOne", player.name)
-        assert.are.equal(0, player.modules.bag.rename_cards) -- 保留已扣卡事实，不自动退卡
-        assert.are.equal("RaceTaken", db_updates[1].name)
+        assert.are.equal(0, player.modules.bag.data.rename_cards) -- 保留已扣卡事实，不自动退卡
+        assert.are.equal("RaceTaken", db_updates[1]["$set"].name)
 
-        -- 后续普通存档必须正常成功且不再携带冲突名称 RaceTaken
-        player.modules.demo.echo_count = 88
-        player.modules.demo:mark_dirty()
+        -- 后续普通存档必须正常成功且不再携带冲突名称 RaceTaken（先落盘扣卡 pending_save，再落盘新变更）
+        player.modules.demo.data.echo_count = 88
         assert.is_true(player:flush_save())
-        assert.are.equal(2, #db_updates)
-        assert.is_nil(db_updates[2].name)
-        assert.are.equal(88, db_updates[2]["modules.demo"].echo_count)
-        assert.are.equal(0, db_updates[2]["modules.bag"].rename_cards)
+        assert.are.equal(3, #db_updates)
+        assert.is_nil(db_updates[2]["$set"].name)
+        assert.are.equal(0, db_updates[2]["$set"]["modules.bag.rename_cards"])
+        assert.is_nil(db_updates[3]["$set"].name)
+        assert.are.equal(88, db_updates[3]["$set"]["modules.demo.echo_count"])
 
         -- 重登加载正常恢复，绝不卡死
         local relog_after_race = Player:new({
             player_id = "100001",
             account = "alice",
             registry = reg,
+            save_schema = test_schema,
             config = make_config(),
         })
         assert.is_true(relog_after_race:load(db_docs["100001"]))
         assert.are.equal("DragonOne", relog_after_race.name)
-        assert.are.equal(88, relog_after_race.modules.demo.echo_count)
-        assert.are.equal(0, relog_after_race.modules.bag.rename_cards)
+        assert.are.equal(88, relog_after_race.modules.demo.data.echo_count)
+        assert.are.equal(0, relog_after_race.modules.bag.data.rename_cards)
 
         -- 4. 回调与迁移返回语义：区分未处理、失败（false/nil+err/抛错）和成功（无返回值/true）
         local Mig = require("player.migrations")
@@ -1751,8 +2097,8 @@ describe("player.player and migrations", function()
         })
         assert.is_true(ok_m_ok)
         assert.are.equal(2, applied_m_ok)
-        assert.is_true(player.applied_migrations["m_void"])
-        assert.is_true(player.applied_migrations["m_true"])
+        assert.is_true(player.data.applied_migrations["m_void"])
+        assert.is_true(player.data.applied_migrations["m_true"])
 
         local ok_m_false, applied_mf, failed_mf = Mig.apply(player, {
             { id = "m_ret_false",   fn = function() return false, "bad_state" end },
@@ -1761,8 +2107,8 @@ describe("player.player and migrations", function()
         assert.is_false(ok_m_false)
         assert.are.equal(0, applied_mf)
         assert.are.equal("m_ret_false", failed_mf)
-        assert.is_nil(player.applied_migrations["m_ret_false"])
-        assert.is_nil(player.applied_migrations["m_after_false"])
+        assert.is_nil(player.data.applied_migrations["m_ret_false"])
+        assert.is_nil(player.data.applied_migrations["m_after_false"])
 
         local ok_m_nil, applied_mn, failed_mn, err_mn = Mig.apply(player, {
             { id = "m_ret_nil_err", fn = function() return nil, "nil_failure" end },
@@ -1772,8 +2118,8 @@ describe("player.player and migrations", function()
         assert.are.equal(0, applied_mn)
         assert.are.equal("m_ret_nil_err", failed_mn)
         assert.are.equal("nil_failure", err_mn)
-        assert.is_nil(player.applied_migrations["m_ret_nil_err"])
-        assert.is_nil(player.applied_migrations["m_after_nil"])
+        assert.is_nil(player.data.applied_migrations["m_ret_nil_err"])
+        assert.is_nil(player.data.applied_migrations["m_after_nil"])
 
         -- on_inbox：return false / return nil 表示未认领并交给下个模块；return false,err / nil,err / 抛错立即中止，绝不传给下个模块
         player.modules.bag.inbox_mode = "pass_false"
@@ -1810,29 +2156,26 @@ describe("player.player and migrations", function()
         assert.are.equal(2, player.modules.catcher.handled)
     end)
 
-    it("authed 就绪前丢弃业务推送不占 sid 但保留会话踢出；G-07 生产脏模块 BSON 校验与环境控调试快照", function()
+    it("authed 就绪前丢弃业务推送不占 sid 但保留会话踢出；ORM 写入期实时阻断不安全 BSON 键与值", function()
         local enqueued = {}
         local kicks = {}
         local push_metric_count = 0
         local db_updates = {}
 
-        local MixedMod = setmetatable(class(), { __index = PlayerModule })
-        MixedMod.name = "mixed_mod"
-        function MixedMod:ctor(player, name)
-            PlayerModule.ctor(self, player, name)
-            self.payload = { ok = 1 }
-        end
-
-        function MixedMod:dump()
-            return self.payload
-        end
-
         local scope = Scope.new({
             skynet = { time = function() return 1700000000 end },
             log = { info = function() end, warn = function() end, failure = function() end },
             ["network.rpc"] = {
-                call_no_timeout = function(_addr, cmd, col, filter, fields)
-                    db_updates[#db_updates + 1] = { cmd = cmd, col = col, filter = filter, fields = fields }
+                call_no_timeout = function(_addr, cmd, col, arg1, arg2, arg3)
+                    db_updates[#db_updates + 1] = { cmd = cmd, col = col, arg1 = arg1, arg2 = arg2 }
+                    if cmd == "save_player" then
+                        return base_error.succ, {
+                            ok = true,
+                            status = arg3 and "committed" or "accepted",
+                            accepted = true,
+                            committed = arg3 == true,
+                        }
+                    end
                     return base_error.succ, 1
                 end,
             },
@@ -1843,7 +2186,7 @@ describe("player.player and migrations", function()
         end)
 
         local Player = require("player.player")
-        local reg = Registry.build({ MixedMod }, protocol)
+        local reg = Registry.build(Modules, protocol)
         local agent_stub = {
             enqueue_frame = function(_, _gn, _gs, _gb, _sid, frame)
                 enqueued[#enqueued + 1] = frame
@@ -1862,7 +2205,7 @@ describe("player.player and migrations", function()
             account = "authed_user",
             registry = reg,
             agent = agent_stub,
-            config = make_config({ save_data_check = false }),
+            config = make_config(),
         })
         p:bind_session("gate", "gate", "boot-1", 77, "127.0.0.1")
         p.state = "authed"
@@ -1884,22 +2227,244 @@ describe("player.player and migrations", function()
         assert.are.equal("KICK_ADMIN", kicks[1].reason_name)
         assert.is_false(p:has_session())
 
-        -- 2. G-07：save_data_check=false（生产默认）下不构建全量调试快照，但脏模块仍强制校验 BSON（混合键表必须被拒绝写库）
+        -- 2. ORM 写入期即拦截非法 BSON 键（'$'/'.'/NUL）及非法类型，脏状态不被污染且合法写入可正常落盘
         assert.is_true(p:create_initial_doc())
-        assert.is_nil(next(p.last_saved_snapshots))
-        p.modules.mixed_mod.payload = { [1] = "arr", extra = "mixed_key" }
-        p.modules.mixed_mod:mark_dirty()
-        local db_before = #db_updates
-        local ok_save, save_err = p:flush_save()
-        assert.is_false(ok_save)
-        assert.matches("bson unsafe", tostring(save_err))
-        assert.are.equal(db_before, #db_updates)
+        assert.has_error(function()
+            p.data.flags["$bad"] = true
+        end)
+        assert.has_error(function()
+            p.data.flags["a.b"] = true
+        end)
+        assert.is_false(p:has_dirty())
 
-        -- 恢复合法结构后可正常保存，且仍不填充调试快照
-        p.modules.mixed_mod.payload = { ok = 2 }
-        p.modules.mixed_mod:mark_dirty()
+        local db_before = #db_updates
+        p.modules.demo.data.echo_count = 2
         assert.is_true(p:flush_save())
-        assert.is_nil(next(p.last_saved_snapshots))
         assert.are.equal(db_before + 1, #db_updates)
+    end)
+
+    it("handoff_save 接管即返回；无新增量 flush_save 走 flush_player 确认；隔离返回释放 pending_save；改名先排空再扣卡", function()
+        local save_calls = {}
+        local flush_calls = 0
+        local done_calls = 0
+        local mail_calls = 0
+        local audits = {}
+        local alerts = {}
+        local next_save_res = nil
+        local next_flush_res = nil
+
+        local scope = Scope.new({
+            skynet = {
+                time = function() return 1700000000 end,
+                wait = function() end,
+                wakeup = function() end,
+            },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.audit"] = {
+                emit = function(ev, fields)
+                    audits[#audits + 1] = { event = ev, fields = table.deep_copy(fields) }
+                end,
+            },
+            ["game.alert"] = {
+                emit = function(tag, action, msg, meta)
+                    alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
+                end,
+            },
+            ["game.inbox"] = {
+                mark_done = function(ids)
+                    done_calls = done_calls + 1
+                    return #ids
+                end,
+            },
+            ["network.rpc"] = {
+                call_no_timeout = function(addr, cmd, arg1, arg2, arg3, arg4, arg5)
+                    if addr == ".mail" and cmd == "send" then
+                        mail_calls = mail_calls + 1
+                        return base_error.succ, { _id = "m-1" }
+                    end
+                    if cmd == "insert" then
+                        return base_error.succ, 1
+                    end
+                    if cmd == "flush_player" then
+                        flush_calls = flush_calls + 1
+                        if next_flush_res ~= nil then
+                            local r = next_flush_res
+                            next_flush_res = nil
+                            return base_error.succ, r
+                        end
+                        return base_error.succ, {
+                            ok = true,
+                            status = "committed",
+                            accepted = true,
+                            committed = true,
+                        }
+                    end
+                    if cmd == "save_player" then
+                        save_calls[#save_calls + 1] = {
+                            player_id = arg1,
+                            seq = arg2,
+                            update = table.deep_copy(arg3),
+                            wait_commit = arg4,
+                            opts = arg5 and table.deep_copy(arg5) or nil,
+                        }
+                        if next_save_res ~= nil then
+                            local r = next_save_res
+                            next_save_res = nil
+                            return base_error.succ, r
+                        end
+                        return base_error.succ, {
+                            ok = true,
+                            status = arg4 and "committed" or "accepted",
+                            accepted = true,
+                            committed = arg4 == true,
+                        }
+                    end
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg = Registry.build(Modules, protocol)
+        local p = Player:new({
+            player_id = "100601",
+            account = "handoff_user",
+            registry = reg,
+            config = make_config(),
+        })
+        assert.is_true(p:create_initial_doc())
+
+        -- 1. handoff_save 传 wait_commit = false，Database 确认 accepted 后即释放 pending_save 并标记 db_write_unconfirmed
+        p.modules.demo.data.echo_count = 5
+        assert.is_true(p:handoff_save())
+        assert.are.equal(1, #save_calls)
+        assert.are.equal(1, save_calls[1].seq)
+        assert.is_false(save_calls[1].wait_commit)
+        assert.is_nil(p.pending_save)
+        assert.is_false(p:has_dirty())
+        assert.is_true(p.db_write_unconfirmed)
+
+        -- 2. 回归验证：无新 ORM 脏数据时，flush_save 必须调用 flush_player 确认前序批次落库（不可提前返回 true）
+        next_flush_res = {
+            ok = false,
+            status = "unknown",
+            accepted = true,
+            committed = false,
+            reason = "commit_timeout",
+        }
+        local ok_f1, _, det_f1 = p:flush_save()
+        assert.is_false(ok_f1)
+        assert.is_true(det_f1.unknown)
+        assert.are.equal(1, flush_calls)
+        assert.is_true(p.db_write_unconfirmed)
+
+        -- 无新 ORM 增量但有待发邮件时，若前序批次未确认，绝不提前发信
+        p:queue_pending_mail({
+            biz_id = "mail-wait-flush",
+            title = "等前序落库",
+            content = "body",
+            attachments = { { id = 1, count = 1 } },
+            source = "overflow",
+        })
+        next_flush_res = {
+            ok = false,
+            status = "unknown",
+            accepted = true,
+            committed = false,
+            reason = "commit_timeout",
+        }
+        assert.is_false(p:flush_save())
+        assert.are.equal(2, flush_calls)
+        assert.are.equal(0, mail_calls)
+        assert.are.equal(0, #p.pending_mails)
+
+        -- 改名遇到未确认前序批次时，先排空再扣卡；排空失败绝不调用扣卡回调
+        local cost_called = false
+        next_flush_res = {
+            ok = false,
+            status = "unknown",
+            accepted = true,
+            committed = false,
+            reason = "commit_timeout",
+        }
+        local ok_ren_pre, _, det_ren_pre = p:rename("BlockedRename", function()
+            cost_called = true
+            return true
+        end)
+        assert.is_false(ok_ren_pre)
+        assert.is_false(cost_called)
+        assert.is_false(det_ren_pre.cost_applied)
+        assert.are.equal(3, flush_calls)
+
+        -- 前序排空确认成功后，清除 db_write_unconfirmed，后续无脏数据 flush_save 零 RPC
+        assert.is_true(p:flush_save())
+        assert.are.equal(4, flush_calls)
+        assert.is_false(p.db_write_unconfirmed)
+        assert.is_true(p:flush_save())
+        assert.are.equal(4, flush_calls)
+
+        -- 3. 回归验证：Database 确定性隔离返回 accepted=true, committed=false, status="failed"：
+        --    释放 pending_save（避免双层重复持有），但不误标 done、不误发邮件
+        assert.are.equal(1, p:apply_claimed_inbox_ops({
+            { _id = "op-unk-1", player_id = "100601", kind = "demo_grant", payload = { count = 3 } },
+        }))
+        p:queue_pending_mail({
+            biz_id = "mail-unk-1",
+            title = "隔离未确认邮件",
+            content = "body",
+            attachments = { { id = 1, count = 1 } },
+            source = "overflow",
+        })
+        next_save_res = {
+            ok = false,
+            status = "failed",
+            accepted = true,
+            committed = false,
+            reason = "deterministic_error",
+        }
+        local ok_u, _, det_u = p:flush_save()
+        assert.is_false(ok_u)
+        assert.is_true(det_u.accepted)
+        assert.is_false(det_u.committed)
+        assert.is_true(save_calls[2].wait_commit)
+        assert.are.equal(2, save_calls[2].seq)
+        assert.is_nil(p.pending_save)
+        assert.are.equal(0, done_calls)
+        assert.are.equal(0, mail_calls)
+        assert.are.same({}, p.claimed_inbox_ids)
+        assert.are.same({}, p.pending_mails)
+        assert.is_false(p:has_dirty())
+
+        local saw_inbox_unk, saw_mail_unk = false, false
+        for i = 1, #audits do
+            if audits[i].event == "inbox_save_unknown" then
+                saw_inbox_unk = true
+            elseif audits[i].event == "mail_save_unknown" then
+                saw_mail_unk = true
+            end
+        end
+        assert.is_true(saw_inbox_unk)
+        assert.is_true(saw_mail_unk)
+        assert.is_true(#alerts >= 2)
+
+        -- 4. 改名自动传 { conflict_reject = true, no_retry = true }，且透传 status = "unknown"
+        p.db_write_unconfirmed = false
+        next_save_res = {
+            ok = false,
+            status = "unknown",
+            accepted = false,
+            committed = false,
+            reason = "connection reset",
+        }
+        local ok_ren, _, det_ren = p:rename("MaybeRenamed")
+        assert.is_false(ok_ren)
+        assert.is_true(det_ren.unknown)
+        assert.is_nil(p.name)
+        assert.are.same({ conflict_reject = true, no_retry = true }, save_calls[3].opts)
+        assert.is_true(save_calls[3].wait_commit)
     end)
 end)
