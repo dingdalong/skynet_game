@@ -16,7 +16,12 @@ SKILL_DOC = Path(__file__).resolve().parents[1] / "SKILL.md"
 GAME_NODES = ("gate", "game")
 
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-LINE_REF_RE = re.compile(r"(?:#L\d+\b|\.(?:lua|proto|py|c|h|sh):\d+\b)")
+# 只匹配源码路径，保留 Markdown 的 #L1 等语义锚点。ASCII 边界允许行号紧接中文。
+LINE_REF_RE = re.compile(
+    r"(?:\.(?:lua|proto|py|c|h|sh|mk|config|ya?ml)|\b(?:makefile|dockerfile))"
+    r"(?::|#L)\d+(?:C\d+)?\b",
+    re.ASCII | re.IGNORECASE,
+)
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
 ANCHOR_RE = re.compile(r'<a\s+id="([^"]+)"\s*>', re.I)
 

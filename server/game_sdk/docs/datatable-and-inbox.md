@@ -38,20 +38,20 @@ Skynet 开启 `codecache` 时，`loadfile(path)` 会按路径缓存已编译字�
 - **绕过 `codecache`**：保证每次热重载读到磁盘最新源码；
 - **纯文本 + 空环境沙箱**：`"t"` 拒绝预编译字节码，`{}` 空环境禁止配表访问 `os`、`io`、`skynet` 等运行态全局。
 
-### 1.3 两段式跨表校验（All-or-Nothing）与二次处理
+### 1.3 两段式跨表校验与发布边界
 
 - 启动加载（`load_dir`）与按需局部重载（`reload`）共用同一套两段式流水线，零热更特判：
   1. **Pass 1**：将本批原始表读入临时暂存表；
   2. **Pass 2**：调用各表对应 `datacheck.<name>(data, get_table)` 完成合法性校验与二次处理（如构建二级索引或预计算掉落整数前缀和）。`get_table(other)` 优先取本批暂存新表（带互引用破环保护），否则读取当前线上版本。主索引与二级索引条目须 `table.deep_copy` 避免子表别名共享。
 - **局部重载与依赖复检**：局部重载时仅拿下游表的**当前线上版本**复检依赖，绝不误把磁盘未上线改动带上线，仅在下游二次处理结果变化时级联发布。
-- **All-or-Nothing**：任一表解析或校验失败即零写入 `sharetable`、不发组播，在线数据不受影响；`reload` 内部通过 `skynet.queue` 串行防并发交错。
+- **整批校验，逐表发布**：`reload` 通过 `skynet.queue` 串行执行。本节点任一表解析或校验失败，整批不发布、不发组播。通过后逐表写入 `sharetable`，各服务和节点不保证同时切换版本。
 
 ### 1.4 为什么采用惰性 `nil` 失效而非 `sharetable.update`
 
 收到热载组播时，服务只将本 VM `state.cache[name]` 置空，等下次 `datatable.get(name)` 再按需 `sharetable.query`：
 
-- **无撕裂**：在途协程前半段读出的旧表在请求结束前始终完整一致，不会被半路原地改写；
-- **无尖峰**：组播回调 O(1) 置空，避免成百上千服务在同一 tick 集中重建表；
+- 在途协程已取得的旧表不会被原地改写，后续读取可能拿到新版本。
+- 组播回调按表名使缓存失效，避免各服务在同一 tick 集中重建表。
 - **铁律红线**：正因为旧表引用不会被原地更新，**业务代码严禁将 `datatable.get(name)` 的返回表或子条目缓存在模块 upvalue、对象字段或长期状态中**，每次使用必须即时调用 `datatable.get(name)`。
 
 ---
@@ -71,7 +71,7 @@ sequenceDiagram
     participant A as 目标 agent (Player)
     S->>DB: inbox.enqueue(pid, op) [$setOnInsert status="pending"]
     S--)A: wake_inbox(pid) [仅新建或仍为 pending 时唤醒]
-    Note over A: 玩家处于 authed/online/grace 立即消费，或下次完整 login 排空
+    Note over A: authed/online/grace 可唤醒消费，离线时等下次完整登录处理首批
     A->>DB: inbox.claim_batch(pid) [find_and_modify pending -> claimed]
     DB-->>A: ops[] (status="claimed")
     A->>A: 按模块序调用 mod:on_inbox(op) + 写审计日志
@@ -87,7 +87,7 @@ sequenceDiagram
 ### 关键边界与崩溃语义
 
 1. **幂等投递与有限窗口**：`op.id` 映射为文档 `_id` 并通过 `$setOnInsert` 初始化 `status = "pending"`；同一 `op.id` 在原文档 TTL 存活期间不会重复创建。跨 TTL 或异步资产变更仍须依赖业务源头与落库侧持久化凭证防重。
-2. **消费时机**：完整登录在发 `LoginRes` 前排空一次；`ReadyReq` 与已就绪重连不再同步查库，统一由 `wake_inbox` 异步唤醒消费。若登录中途因关服或超时中止，会先将已认领条目落地再退出，避免遗留孤儿 `claimed`。
+2. **消费时机**：完整登录在发 `LoginRes` 前只同步处理首批，满批后由 `wake_inbox` 异步续批。`ReadyReq` 和重连不等待收件箱排空。若登录因关服或超时中止，先处理已认领条目并尝试落盘。
 3. **毒消息隔离**：无模块认领或 `on_inbox` 抛错的条目已被原子翻出 `pending`，异步标记为 `failed` 并留痕告警，绝不堵死队头。
 4. **立即落盘与终态解耦**：应用成功后立刻 `skynet.fork` 触发异步存盘；玩家档落盘即认定存档成功，随后批量 `mark_done`（并核对实际更新条数）。
    - **`claim` 前崩溃**：仍为 `pending`，下次上线继续消费；

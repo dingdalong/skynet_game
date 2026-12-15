@@ -9,7 +9,7 @@ flowchart LR
     CLIENT["客户端（WebSocket · 16B 帧头 + Protobuf）"] --> GATE["gate 节点（ws_gate + gate.session + admin）"]
     GATE -- "Skynet Cluster（login / reconnect / client / ping）" --> GAME["game 节点（login + agent×N + .uuid_mgr/.mail/.alert/.http_client + admin）"]
     GAME -- "deliver / kick（微批推送 + gate_boot）" --> GATE
-    OPS["内部运维 / 监控（回环地址）"] -- "GET /healthz /metrics · HMAC POST /gm/:cmd" --> GATE
+    OPS["内部运维 / 监控（回环地址）"] -- "GET /healthz /metrics" --> GATE
     OPS -- "GET /healthz /metrics · HMAC POST /gm/:cmd" --> GAME
     GAME -- "RPC .database（持久化真源账本）" --> MONGO[("MongoDB")]
     GAME -- "RPC .redis（全局锁与共享缓存）" --> REDIS[("Redis")]
@@ -27,7 +27,7 @@ flowchart LR
 | `server/game_sdk` | 第 2 层：游戏领域多节点公共层（协议路由、玩法基础包、商业化风控、配表/收件箱/GM/游戏库与运维 HTTP），模块索引见 [server/game_sdk/README.md](server/game_sdk/README.md) |
 | `server/gate` | 第 3 层：WebSocket 接入节点（`ws_gate` + `gate.session` + `admin`），承载连接防护、限流、保活与 `gate_boot` 隔离 |
 | `server/game` | 第 3 层：游戏逻辑节点（`login` + `agent×N` + `player` 模块体系 + `datacheck` + `database.game` + Redis 依赖 + 节点公共服务），按 `player_id` 串行队列执行业务与增量存盘 |
-| `server/tests` | 隔离 MongoDB / Redis 容器 + 真实 `game` / `gate` 双节点集成冒烟与故障演练测试套件（容器镜像版本见 [server/Makefile](server/Makefile)） |
+| `server/tests` | 隔离 MongoDB / Redis 容器 + 真实 `game` / `gate` 双节点集成冒烟与故障演练测试套件（容器镜像版本见 [server/makefile](server/makefile)） |
 
 ## 快速开始
 
@@ -50,7 +50,7 @@ make -C server build
 | `make -C server test-integration` | 启动隔离 MongoDB / Redis 容器并运行真实双节点 WebSocket + Protobuf 集成冒烟与故障演练 |
 | `make -C server check` | 完整门禁（基础检查 + 全部真实集成测试，与 GitHub Actions `Server CI` 一致） |
 | `make -C server build` | 构建底座、`game_sdk`、`gate` 与 `game` 运行镜像（同 tag 底座本机自动跨项目复用，业务层强制 `--network=none`） |
-| `make -C server export-env` | 将底座预制环境与测试容器镜像打包为离线归档（可选环境变量见 [server/Makefile](server/Makefile)） |
+| `make -C server export-env` | 将底座预制环境与测试容器镜像打包为离线归档（可选环境变量见 [server/makefile](server/makefile)） |
 | `make -C server import-env` | 在无网内网导入离线环境包，随后可带 `OFFLINE=1` 全程断网执行 `build` / `check` / `format` |
 | `make -C server dev-shell` | 以离线 `dev` 容器打开交互式开发终端 |
 | `make -C server format SCOPE=all` | 格式化全部自有 Lua 与 `.proto` 文件 |

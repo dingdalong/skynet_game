@@ -50,7 +50,7 @@
 ## 三、推送通道与跨玩家调用（`game.push` / `game.player_call`）
 
 - **通道隔离红线**：直接向 `@gate` 发送 `deliver`/`kick` 仅允许存在于 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/`（不含 `player/modules/`）。其余业务服务统一通过 `game.push`（`to_player` / `to_players` / `broadcast` / `kick`）一次编码并按目标分组路由到 `agent`；玩家模块内直接调用 `self:send()`。
-- **下行微批与保序**：`agent` 将下行帧分配单调 `sid`、写入回放环后按 `(gate_node, gate_service, gate_boot)` 分桶微批发送；发 `@gate:kick` 前先冲刷同桶缓冲，保证前置响应/推送不被踢人帧超车。
+- **下行微批与保序**：`agent` 为追踪帧分配 `sid` 并更新有界回放环，按 `(gate_node, gate_service, gate_boot)` 分桶微批发送。发 `@gate:kick` 前先冲刷同桶缓冲，保证此前的响应和推送先发出。
 - **跨玩家模块调用（`game.player_call`）**：
   - 优先使用非阻塞 `player_call.send`（如玩家互发通知），天然杜绝双向互调死锁；确需返回值时才使用同步 `player_call.call`。
   - **同玩家自调用死锁守卫**：`agent` 进入玩家串行队列时以 `<close>` 守卫登记当前协程所属 `player_id`；若玩家协程内对自身发起同步 `player_call.call`，立即抛错阻断同队列死锁。

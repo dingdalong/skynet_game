@@ -23,7 +23,8 @@
   - **公网 HTTPS 或域名请求**：默认拒绝直连（规避 Skynet `ltls.c` 不校证书与 `socket_server.c` 网络线程同步 DNS 阻塞），统一经 `http_client.egress_proxy_url` 转交本机 Sidecar 出口代理完成证书校验、连接池与异步 DNS；URL 由 `game.config.parse_http_url` 严格解析（拦截 userinfo `@`、畸形 IPv6、非法端口与 CRLF）；**`prod` 启动期强禁 `allow_unsafe_direct = true`**。
 - **入站 vs 出站防御边界**：
   - **入站 HTTP（`httpd`）**：面对外部调用方，由底座 `helper.http_server` 复用 Skynet 原生 `httpd.read_request` 在接收阶段限体（同时覆盖 `Content-Length` 与 `Chunked`，超限返 `413`）。
-  - **出站 HTTP（`.http_client`）**：目标均为自有后台或可信第三方接口，采用简单直接保护、**不维护等待队列**：最大在途并发由 Lua 5.5 `<close>` 守卫管理，并发满立即快速失败（`http_client_overloaded`）；已发请求依靠网络超时结束，关服期间由底座拒绝新请求；响应体读取完成后执行固定 `1 MiB` 大小检查（超限返 `response_too_large` 且不重试），**该检查仅限制向业务层 RPC 返回与 JSON 解析的数据量，不限制底层 `httpc` 接收内存**；仅对显式幂等请求做有界退避重试，`POST` 等有副作用请求绝不自动重试。
+  - **出站 HTTP（`.http_client`）**：面向自有后台或可信第三方。并发满立即返回 `http_client_overloaded`，不排队。关服拒绝新请求，在途请求受网络超时约束。响应读完后超过 `1 MiB` 返回 `response_too_large` 且不重试。此限制保护 RPC 与 JSON 解析，无法限制底层 `httpc` 接收内存。
+  - **重试与结果**：仅幂等请求可配置有界重试。`POST` 默认不重试，确认幂等后才可设置 `idempotent = true` 和正整数 `max_retries`。`ok = true` 只表示收到 HTTP 响应，调用方还须检查 `status` 和业务结果。
 
 ---
 

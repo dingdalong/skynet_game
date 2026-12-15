@@ -12,7 +12,7 @@
 
 - **路径严格匹配**：客户端连接路径必须与网关 `gate.ws.path` 配置完全一致，不提供路径前缀容错。
 - **仅接受 Binary 帧**：所有协议消息必须以 WebSocket `binary` 帧收发；发送非二进制帧会收到 `BAD_REQUEST` 并计入协议违规，累计达上限触发致命踢出（`KICK_PROTOCOL_ERROR`）。
-- **单帧大小上限**：受网关 `gate.ws.max_frame_bytes`（且不超 Skynet WebSocket 帧硬上限 `256 KiB`）限制，超限返回 `PAYLOAD_TOO_LARGE` 并计违规。
+- **上行大小限制**：超过 Skynet WebSocket 的 `256 KiB` 硬上限可能直接断连。网关收到的二进制消息若超过 `gate.ws.max_frame_bytes`，返回 `PAYLOAD_TOO_LARGE` 并计违规。
 - **心跳、断连探测与重连边界**：
   - 建连后须在登录超时前完成 `LoginReq` 或 `ReconnectReq`；未登录阶段的 `PingReq` 由网关本地回复（`head_sid = 0`）。
   - 在线态 `PingReq` 经网关透传至 `agent`，同时刷新网关连接空闲超时与逻辑服玩家会话租约，返回 `PingRes(sid = 0, head_sid = 当前已发追踪帧最大序号)`。
@@ -39,8 +39,8 @@
 | 字段 | 类型（大端） | 语义 |
 | --- | --- | --- |
 | `id` | `uint32` (`I4`) | 消息 ID，取 `"game.<MessageName>"` 的 FNV-1a 32 位哈希；网关/框架级错误帧可为 `0` |
-| `seq` | `uint32` (`I4`) | 客户端请求匹配号：上行须 `>= 1`；响应/错误帧原样回显；服务端主动推送固定为 `0` |
-| `sid` | `uint32` (`I4`) | 服务端每会话单调递增下行序列号（`1..0xFFFFFFFF`）；控制帧与未入回放环帧固定为 `0` |
+| `seq` | `uint32` (`I4`) | 上行请求号须 `>= 1`。响应和错误帧回显有效请求号，网关未取得有效请求号时用 `0`。主动推送固定为 `0` |
+| `sid` | `uint32` (`I4`) | 会话内下行追踪序号（`1..0xFFFFFFFF`），不追踪的帧为 `0` |
 | `code` | `int32` (`i4`) | `ErrorCode` 数值；`0` 表示成功，非 `0` 表示错误 |
 | `tail` | `bytes` | 载荷尾部，语义完全由 `code` 决定 |
 
@@ -55,7 +55,7 @@
 
 - **协议入口**：[schema.proto](schema.proto) 通过 `import public` 汇总全部 `.proto` 文件，统一归属 `package game;`。
 - **顶层消息命名约定**（启动期 `protocol.attach()` 仅扫描顶层 `.game.<MessageName>`）：
-  - **`*Req` / `*Res`**：上行请求与响应必须同名成对出现（如 `EchoReq` ↔ `EchoRes`），缺失在启动期直接断言失败。
+  - **`*Req` / `*Res`**：启动时只检查每个请求是否有同名响应（如 `EchoReq` → `EchoRes`），缺少响应则启动失败。
   - **`*Push`**：服务端主动推送消息（帧头 `seq = 0`）。
   - **非上述后缀**：仅作嵌套子结构，不参与消息路由。
 - **系统保留请求**：`PingReq`、`LoginReq`、`ReadyReq`、`ReconnectReq`、`GmReq` 由框架层统一处理，业务玩家模块禁止覆盖。
@@ -98,7 +98,8 @@ for byte in utf8_bytes("game." + MessageName):
 ### 5.1 `seq`、`sid` 与 `last_sid` 推进契约
 
 - **`seq`**：客户端单连接内正整数递增分配，用于关联在途请求与响应；`*Push` 固定为 `0`。
-- **`sid`**：`agent` 为已就绪玩家单调递增分配（`1..0xFFFFFFFF`）。已就绪后的业务响应、业务错误与业务推送携带 `sid > 0` 并进入玩家有界回放环；控制帧（`PingRes`/`LoginRes`/`ReadyRes`/`ReconnectRes`/`KickPush`）、未就绪拒绝帧与网关错误帧携带 `sid = 0` 且不入环。触及 `0xFFFFFFFF` 时清空回放环并回绕至 `1`，跨界重连安全退回 `SESSION_EXPIRED`。
+- **`sid`**：就绪后的业务响应、业务错误和业务推送携带递增的 `sid > 0`。控制帧（`PingRes`/`LoginRes`/`ReadyRes`/`ReconnectRes`/`KickPush`）、未就绪拒绝帧和网关错误帧用 `sid = 0`，不入环。
+- **回放窗口**：回放环受帧数和总字节数限制。单帧超过整环字节上限时仍推进 `sid`，但清空回放环且不保留该帧。`sid` 从 `0xFFFFFFFF` 回绕到 `1` 时也清空旧帧。
 - **连续推进 `last_sid`（严禁取 `max`）**：
   - 每次新 `LoginReq` 前归零 `last_sid`，忽略 `sid == 0` 的控制帧；期望序号 `expected_sid = (last_sid == 0xFFFFFFFF) ? 1 : (last_sid + 1)`。
   - `frame.sid == expected_sid`：按序应用并推进 `last_sid`；`frame.sid <= last_sid`（未回绕）：幂等忽略重复帧；**出现跳号缺帧**：立即停止应用并保持原 `last_sid`，主动断连发 `ReconnectReq` 补帧。
@@ -139,7 +140,7 @@ sequenceDiagram
 
 ### 5.3 上行不去重与幂等性指引
 
-- 下行回放环（`sid`）只保证**服务端到客户端**的租约期补帧，服务端**不对客户端上行 `seq` 做跨连接去重**。
+- 下行补帧要求租约有效且缺失帧仍在回放窗口内。断档或跨回绕边界重连时，收到 `SESSION_EXPIRED` 须退回完整登录。服务端**不对上行 `seq` 做跨连接去重**。
 - 业务请求在收到 `*Res` 前断线时：只读查询或天然幂等操作可直接重发；非幂等写操作（扣费、领奖、下单等）须由业务协议携带幂等键或在重连后以服务端权威状态为准，避免无条件重发造成重复执行。
 
 ---

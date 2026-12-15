@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 节点运维 HTTP 服务（`/healthz`、`/metrics`、签名 `POST /gm/:command`） | `admin` 服务 | [admin/init.lua](../src/service/admin/init.lua) |
 | 规范字符串 HMAC-SHA256 签发/验签与有界 Nonce 防重放 | `require("game.signed_request")` | [signed_request.lua](../src/lualib/game/signed_request.lua) |
-| 服级与玩家级 GM 命令注册表（全路径自带审计） | `require("game.gm")` | [gm.lua](../src/lualib/game/gm.lua) |
+| 服级与玩家级 GM 命令注册表、服级命令执行审计 | `require("game.gm")` | [gm.lua](../src/lualib/game/gm.lua) |
 | 结构化 JSON 审计日志门面 | `require("game.audit")` | [audit.lua](../src/lualib/game/audit.lua) |
 | 网关指标采集 | `ws_gate:metrics` | [ws_gate/init.lua](../../gate/src/service/ws_gate/init.lua) |
 | 服级 GM 注册实现与登录指标 | `login` 服务 | [login/init.lua](../../game/src/service/login/init.lua) |
@@ -40,7 +40,11 @@ X-NONCE
 SHA256_HEX(BODY)
 ```
 
-使用 `HMAC_SHA256_HEX(admin.secret, canonical_string)` 计算 64 位小写十六进制签名，通过 `x-timestamp`、`x-nonce`、`x-signature` 请求头发送（头名大小写不敏感）；Lua 侧可直接调用 `SignedRequest.sign(...)`。
+请求头名称不区分大小写，Lua 可调用 `SignedRequest.sign(...)` 生成：
+
+- `x-timestamp`：Unix 时间戳，十进制整数秒。
+- `x-nonce`：每次请求唯一的随机串，1 至 128 字节，不含 `\r` 或 `\n`。
+- `x-signature`：`HMAC_SHA256_HEX(admin.secret, canonical_string)`，以 64 个小写十六进制字符表示。
 
 ### 严格校验顺序（安全经验）
 
@@ -54,10 +58,11 @@ SHA256_HEX(BODY)
 
 > 充值订单管理、异常核账与客服补偿归属外部 GM 后台（见 [充值职责](external-and-commerce.md#gm-payment)）；游戏服内建命令仅覆盖服级运维与只读对账，不提供充值补发入口。
 
-- **服级 GM（`POST /gm/:command`）**：在 [login/init.lua](../../game/src/service/login/init.lua) 通过 `game.gm` 注册（涵盖在线查询、踢人/全踢、广播、封号、维护模式、配表热载、日志级别、非生产逻辑时钟偏移、动态开服时间、玩家级转发、静默收件箱入队以及 `inbox_stuck`/`orders_stuck` 只读对账；完整命令名与入参以源码为准）。其中维护、配表热载、日志级别与时钟偏移自动同步至集群内对端 `game` 节点；全路径无论成功或失败均由 `game.gm` 自动落审计日志。
+- **服级 GM（`POST /gm/:command`）**：命令与入参见 [login/init.lua](../../game/src/service/login/init.lua)。`game.gm` 记录命令执行的成功与失败。验签或 JSON 校验失败由接入层拒绝，不进入命令审计。RPC 异常时须另行核实执行结果。
+- **跨节点同步**：维护、配表、日志级别、时钟偏移和开服时间会尝试同步至其他 `game` 节点。`reload_data` 先在本节点发布，再通知对端。对端失败时已发布的节点不会自动回滚，须逐节点核实版本。
 - **客户端 `GmReq` 两层硬隔离**：
   1. **准入隔离**：仅当非生产环境开启 `gm.client_enabled`（`prod` 启动期强阻断），或该玩家账号/存档具备 `is_gm` 权限时放行，否则返回 `FORBIDDEN`。
-  2. **作用域隔离**：`GmReq` 仅允许调用当前玩家自身模块在 `module.gm` 注册的命令，**绝不转发服级 GM，也无法跨玩家操作**；全路径记录 `gm_client` 审计事件。
+  2. **作用域隔离**：`GmReq` 仅分发到当前玩家的 `module.gm` 命令，不转发服级 GM 或其他玩家的命令。进入客户端 GM 处理器后记录 `gm_client` 审计事件。
 
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: game-sdk
-description: 修改或评审 skynet_game 的服务端节点、共享 SDK、客户端协议、配表校验或服务端构建时使用。用于判断代码归属并查找相关契约和门禁。
+description: 编写、修改或评审 skynet_game 的服务端节点、共享 SDK、客户端协议、配表校验、服务端构建、项目文档、Skill 或静态门禁时使用。用于判断归属并查找相关契约和验收要求。
 metadata:
   short-description: 按改动查找 Skynet 游戏服务端契约
 ---
@@ -13,7 +13,7 @@ metadata:
 | --- | --- |
 | 通用 Skynet 节点/服务/RPC/热修/配置/数据库/Redis/集群/`helper/*` | [skynet-base Skill](../../../server/skynet_base/.agents/skills/skynet-base/SKILL.md) 与 `server/skynet_base/docs/` |
 | 架构评审、容错取舍、防御分级（L1/L2/L3）、输入可信度与反过度防御自查 | [reliability-and-defense-levels.md](../../../server/game_sdk/docs/reliability-and-defense-levels.md) |
-| 新增或整理文档、Skill、协议契约与静态门禁规则 | [docs-and-skills-guide.md](../../../server/game_sdk/docs/docs-and-skills-guide.md) |
+| 新增或整理文档、Skill、协议契约与静态门禁规则 | [docs-and-skills-guide.md](../../../server/game_sdk/docs/docs-and-skills-guide.md) · 精简时保留契约，依据源码或测试核实行为保证 |
 | 客户端线协议契约（16B 帧头、FNV-1a ID、`ErrorCode` 号段、重连补帧、上行幂等、WS 子协议怪癖） | [proto/README.md](../../../proto/README.md) · [proto/schema.proto](../../../proto/schema.proto) |
 | Ready 就绪登录、协议编解码、路由（`game.route`）、推送（`game.push`）、跨玩家调用（`game.player_call`）与 `ws_gate` | [protocol-and-push.md](../../../server/game_sdk/docs/protocol-and-push.md) |
 | 配置红线、鉴权/短 ID、`login` + `agent×N`、玩家模块生命周期、`<close>` 忙守卫、增量存盘、优雅停服与跨天 | [player-and-modules.md](../../../server/game_sdk/docs/player-and-modules.md) |
