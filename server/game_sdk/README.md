@@ -12,7 +12,7 @@
 | 文档、Skill 与门禁编写规范 | 四级文档分工、外部契约与内部实现界限、禁行号/配置表与提交自检 | [docs-and-skills-guide.md](docs/docs-and-skills-guide.md) |
 | 客户端协议契约 | 16B 固定帧头、FNV-1a ID、`ErrorCode` 号段、重连与上行幂等、Skynet WS 子协议约束 | [proto/README.md](../../proto/README.md) |
 | 协议、路由推送与网关接入 | `game.protocol` / `game.error` / `game.route` / `game.push` / `game.player_call` 与 `ws_gate` | [protocol-and-push.md](docs/protocol-and-push.md) |
-| 玩家体系、模块与增量存盘 | `game.config` / `auth` / `id` / `clock` / `calendar` / `bson_util`、`database.game`、`login` + `agent×N`、`player` 模块、`<close>` 忙守卫与优雅停服 | [player-and-modules.md](docs/player-and-modules.md) |
+| 玩家体系、ORM 存档与故障排空 | `game.config` / `auth` / `id` / `clock` / `calendar` / `bson_util`、`mongodb-orm`、`database.game`（顺序写入/故障重试/重登 `BUSY`/关服排空）、`login` + `agent×N`、`player` 模块与 `<close>` 忙守卫 | [player-and-modules.md](docs/player-and-modules.md) |
 | GM、管理 HTTP、审计与指标 | `admin` HTTP、`game.signed_request`、GM 分层与 `GmReq` 隔离、`game.audit` 与 O(1) 有界指标 | [gm-admin-and-metrics.md](docs/gm-admin-and-metrics.md) |
 | 配表热载与离线收件箱 | `game.datatable`（两段式跨表 `datacheck` + `sharetable` + `multicast`）与 `game.inbox`（`pending_ops` 至多一次原子认领） | [datatable-and-inbox.md](docs/datatable-and-inbox.md) |
 | 玩法核心基础包 | `game.uuid` / `quota` / `cooldown` / `server_meta` / `condition` / `item_util` / `drop` / `mail` / `economy` / `alert` 与 `.uuid_mgr` / `.mail` / `.alert` | [gameplay-core.md](docs/gameplay-core.md) |
@@ -24,7 +24,7 @@
 
 | 场景 | 用什么 | 源码 |
 | --- | --- | --- |
-| 统一路径入口（含 `proto_root`、`data_root` 与三层 `layer_roots`） | `include "../../game_sdk/etc/config.path"` | [config.path](etc/config.path) |
+| 统一路径入口（含 `proto_root`、`data_root`、`orm_root` 与三层 `layer_roots`） | `include "../../game_sdk/etc/config.path"` | [config.path](etc/config.path) |
 | 游戏配置加载与校验（继承 `config.loader`，含 Redis 与生产红线校验） | `require("game.config").load(schema)` | [config.lua](src/lualib/game/config.lua) |
 | 16B 固定大端帧头、单次 Protobuf 编解码与消息 ID 路由 | `require("game.protocol")` | [protocol.lua](src/lualib/game/protocol.lua) |
 | Protobuf `ErrorCode` 枚举同步与致命踢出判定 | `require("game.error")` | [error.lua](src/lualib/game/error.lua) |
@@ -54,8 +54,9 @@
 | 两段式沙箱配表加载、`sharetable` 共享与 `multicast` 局部热载 | `require("game.datatable")` | [datatable.lua](src/lualib/game/datatable.lua) |
 | 离线静默变更幂等投递箱（`pending_ops`） | `require("game.inbox")` | [inbox.lua](src/lualib/game/inbox.lua) |
 | 结构化 JSON 审计日志门面 | `require("game.audit")` | [audit.lua](src/lualib/game/audit.lua) |
-| BSON 键转换与安全存档结构校验 | `require("game.bson_util")` | [bson_util.lua](src/lualib/game/bson_util.lua) |
-| MongoDB 游戏库子类（预建游戏集合索引与 `dev` 集合守卫） | `database.game` | [game.lua](src/service/database/game.lua) |
+| BSON 键转换与安全存档结构校验（供非 ORM 文档与改名校验使用） | `require("game.bson_util")` | [bson_util.lua](src/lualib/game/bson_util.lua) |
+| 纯 Lua MongoDB ORM（自动脏追踪、写入期校验与 `$set`/`$unset` 字段级增量） | `require("orm")` | [orm/init.lua](3rd/mongodb-orm/orm/init.lua) |
+| MongoDB 游戏库子类（索引预建、`dev` 集合守卫、玩家顺序写/故障重试/重登 `BUSY`/关服排空与指标） | `database.game` | [game.lua](src/service/database/game.lua) |
 | 节点统一 UUID 发号服务（`.uuid_mgr`，固定节点编号与共享序列） | `uuid_mgr` | [init.lua](src/service/uuid_mgr/init.lua) |
 | 节点个人邮件服务（`.mail`） | `mail` | [init.lua](src/service/mail/init.lua) |
 | 节点去重限流告警服务（`.alert`） | `alert` | [init.lua](src/service/alert/init.lua) |

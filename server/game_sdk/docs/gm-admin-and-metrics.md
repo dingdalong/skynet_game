@@ -73,7 +73,7 @@ SHA256_HEX(BODY)
 - **核账原则**：
   - 围绕登录/封号/GM、经济变更（`economy_change*`）、邮件投递与领取（`mail_*`）、支付订单（`payment_*`）、改名（`player_rename*`）、静默收件箱（`inbox_*`）与停服存盘失败（`shutdown_save_failed`）留痕，具体事件字段以各调用处源码为准。
   - 区分“内存执行成功”“邮件投递成功”“附件认领成功”与“玩家存档落盘成功”——人工补差必须结合业务记录、存档与日志核实实际缺口，不能仅凭单一失败或超时日志直接补发。
-  - `shutdown_save_failed` 发生时系统会保留内存脏对象与底层依赖并暂停退出，待人工修复依赖后重新触发停服即可从失败处继续补存，且不重跑 `on_logout`。
+  - 关服期间 MongoDB 暂不可用时，`.agent_*` 交接增量后正常释放，`.database` 保持 `closing` 暂停退出并持续输出 `shutdown_drain_waiting` 告警（`.alert` 保持 `ready`）待恢复自动排空；仅当交接被拒或框架异常触发 `shutdown_save_failed` 时保留内存脏对象待人工修复后重停补存，且不重跑 `on_logout`。
 
 ---
 
@@ -83,4 +83,4 @@ SHA256_HEX(BODY)
 - **热路径与基数铁律**：
   - 所有业务指标在热路径只做 O(1) 内存计数，`metrics()` 钩子绝不让出；
   - **所有标签严格限定为有界枚举集合**（如 `service`、已注册消息名、`ErrorCode` 名称、`status = "ok" | "fail"`），**严禁将 `player_id`、`account`、`session_id` 或 `ip` 等无界高基数字段放入标签**。
-  - 各服务暴露的具体指标名称以 `ws_gate`、`login`、`agent`、`uuid_mgr`、`mail`、`alert`、`http_client` 源码中的 `metrics()` 实现为准。
+  - 各服务暴露的具体指标名称以 `ws_gate`、`login`、`agent`、`database`、`uuid_mgr`、`mail`、`alert`、`http_client` 源码中的 `metrics()` 实现为准。

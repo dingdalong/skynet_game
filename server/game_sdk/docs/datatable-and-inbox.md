@@ -78,7 +78,7 @@ sequenceDiagram
     alt 无人认领或抛错（毒消息）
         A->>DB: inbox.mark_failed(op_id, err) [claimed -> failed]
     else 应用成功（记入 claimed_inbox_ids）
-        A->>DB: 立刻异步存盘 update_fields(players)
+        A->>DB: 立刻异步存盘并等待落库确认
         DB-->>A: 落库成功
         A->>DB: inbox.mark_done(done_ids) [claimed -> done]
     end
@@ -91,5 +91,5 @@ sequenceDiagram
 3. **毒消息隔离**：无模块认领或 `on_inbox` 抛错的条目已被原子翻出 `pending`，异步标记为 `failed` 并留痕告警，绝不堵死队头。
 4. **立即落盘与终态解耦**：应用成功后立刻 `skynet.fork` 触发异步存盘；玩家档落盘即认定存档成功，随后批量 `mark_done`（并核对实际更新条数）。
    - **`claim` 前崩溃**：仍为 `pending`，下次上线继续消费；
-   - **认领后、存档前崩溃**：停留在 `claimed` 不再自动重领，通过只读 `POST /gm/inbox_stuck` 排查并结合存档/业务记录人工核实；
+   - **认领后、存档前崩溃或确认超时未知**：停留在 `claimed` 不再自动重领（确认超时记 `inbox_save_unknown` 审计与告警），通过只读 `POST /gm/inbox_stuck` 排查并结合存档/业务记录人工核实；
    - **存档后、`mark_done` 失败或崩溃**：玩家档已生效且条目绝不重复应用，记录 `inbox_done_failed` 审计与告警交人工核实，**不阻断正常存档、改名、发信或玩家卸载**。

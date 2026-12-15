@@ -58,6 +58,7 @@ DATABASE_ADDR_RE = re.compile(r"""["']\.database["']""")
 REDIS_ADDR_RE = re.compile(r"""["']\.redis["']""")
 HTTP_CLIENT_ADDR_RE = re.compile(r"""["']\.http_client["']""")
 OS_TIME_RE = re.compile(r"\bos\.time\s*\(")
+MARK_DIRTY_RE = re.compile(r"\bmark_dirty\s*\(")
 
 
 def rel_repo_str(path: Path) -> str:
@@ -255,6 +256,87 @@ def iter_rpc_calls(code_text: str) -> list[tuple[int, str]]:
     return calls
 
 
+def check_lua_source_redlines(rel_repo: str, raw_text: str, errors: list[str]) -> None:
+    raw_lines = raw_text.splitlines()
+    code_text = strip_lua_comments(raw_text)
+    code_lines = code_text.splitlines()
+
+    allow_ws = rel_repo.startswith(WEBSOCKET_ALLOWED_PREFIXES)
+    allow_httpc = rel_repo.startswith(HTTPC_ALLOWED_PREFIXES)
+    in_player_module = rel_repo.startswith(PLAYER_MODULES_PREFIX)
+    allow_gate_direct = rel_repo.startswith(GATE_DELIVER_KICK_ALLOWED_PREFIXES) and not in_player_module
+    rpc_calls = iter_rpc_calls(code_text) if not allow_gate_direct else []
+
+    for lineno, code_line in enumerate(code_lines, start=1):
+        raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else code_line.strip()
+        if SOCKET_BIND_RE.search(code_line):
+            errors.append(
+                f"禁止在 Skynet 服务中对管道使用 socket.bind (SB-004): {rel_repo}:{lineno}: {raw_line}"
+            )
+        if rel_repo not in GETENV_ALLOWED and GETENV_RE.search(code_line):
+            errors.append(
+                f"禁止在业务源码直接调用 os.getenv / skynet.getenv: {rel_repo}:{lineno}: {raw_line}"
+            )
+        if not allow_ws and WEBSOCKET_RE.search(code_line):
+            errors.append(
+                f"禁止在 server/gate/src/ 之外引用 http.websocket: {rel_repo}:{lineno}: {raw_line}"
+            )
+        if not allow_httpc and HTTPC_RE.search(code_line):
+            errors.append(
+                f"禁止绕过 .http_client 直接调用 http.httpc（规避 SB-005 证书与同步 DNS 风险）: {rel_repo}:{lineno}: {raw_line}"
+            )
+        if not allow_gate_direct and AT_GATE_RE.search(code_line):
+            errors.append(
+                f"禁止绕过 agent 直接寻址 @gate 发送 deliver/kick（请改用 game.push）: {rel_repo}:{lineno}: {raw_line}"
+            )
+
+        if in_player_module:
+            if SKYNET_CALL_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内使用裸 skynet.call: {rel_repo}:{lineno}: {raw_line}"
+                )
+            if SKYNET_SLEEP_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内调用裸 skynet.sleep()（请改用 self:timer_after()，避免阻塞玩家串行队列）: {rel_repo}:{lineno}: {raw_line}"
+                )
+            if PRINT_CALL_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内调用 print()（请改用 log）: {rel_repo}:{lineno}: {raw_line}"
+                )
+            if DATABASE_ADDR_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内直接访问 .database（请直接修改 ORM 托管的 self.data）: {rel_repo}:{lineno}: {raw_line}"
+                )
+            if MARK_DIRTY_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内手动调用 mark_dirty()（已由 mongodb-orm 自动追踪 self.data 变更）: {rel_repo}:{lineno}: {raw_line}"
+                )
+            if REDIS_ADDR_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内直接访问 .redis（请经公共门面或在非队列服务调用）: {rel_repo}:{lineno}: {raw_line}"
+                )
+            if HTTP_CLIENT_ADDR_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内同步访问 .http_client（外部 HTTP 须放 keyed_queue 外调用）: {rel_repo}:{lineno}: {raw_line}"
+                )
+            if OS_TIME_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内直接调用 os.time()（请改用 game.clock.now()）: {rel_repo}:{lineno}: {raw_line}"
+                )
+
+    if not allow_gate_direct:
+        for lineno, _end_lineno, args_text in rpc_calls:
+            raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else ""
+            if DELIVER_LIT_RE.search(args_text):
+                errors.append(
+                    f"禁止绕过 agent 直接向网关发送 deliver（请改用 game.push）: {rel_repo}:{lineno}: {raw_line}"
+                )
+            elif KICK_LIT_RE.search(args_text) and GATE_TARGET_RE.search(args_text):
+                errors.append(
+                    f"禁止绕过 agent 直接向 gate 发送 kick（请改用 game.push.kick）: {rel_repo}:{lineno}: {raw_line}"
+                )
+
+
 def check_redlines(errors: list[str]) -> int:
     roots = [GAME_SDK_ROOT / "src"] + [REPO_ROOT / "server" / node / "src" for node in GAME_NODES]
     scanned = 0
@@ -265,80 +347,7 @@ def check_redlines(errors: list[str]) -> int:
             scanned += 1
             rel_repo = rel_repo_str(lua_file)
             raw_text = lua_file.read_text(encoding="utf-8")
-            raw_lines = raw_text.splitlines()
-            code_text = strip_lua_comments(raw_text)
-            code_lines = code_text.splitlines()
-
-            allow_ws = rel_repo.startswith(WEBSOCKET_ALLOWED_PREFIXES)
-            allow_httpc = rel_repo.startswith(HTTPC_ALLOWED_PREFIXES)
-            in_player_module = rel_repo.startswith(PLAYER_MODULES_PREFIX)
-            allow_gate_direct = rel_repo.startswith(GATE_DELIVER_KICK_ALLOWED_PREFIXES) and not in_player_module
-            rpc_calls = iter_rpc_calls(code_text) if not allow_gate_direct else []
-
-            for lineno, code_line in enumerate(code_lines, start=1):
-                raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else code_line.strip()
-                if SOCKET_BIND_RE.search(code_line):
-                    errors.append(
-                        f"禁止在 Skynet 服务中对管道使用 socket.bind (SB-004): {rel_repo}:{lineno}: {raw_line}"
-                    )
-                if rel_repo not in GETENV_ALLOWED and GETENV_RE.search(code_line):
-                    errors.append(
-                        f"禁止在业务源码直接调用 os.getenv / skynet.getenv: {rel_repo}:{lineno}: {raw_line}"
-                    )
-                if not allow_ws and WEBSOCKET_RE.search(code_line):
-                    errors.append(
-                        f"禁止在 server/gate/src/ 之外引用 http.websocket: {rel_repo}:{lineno}: {raw_line}"
-                    )
-                if not allow_httpc and HTTPC_RE.search(code_line):
-                    errors.append(
-                        f"禁止绕过 .http_client 直接调用 http.httpc（规避 SB-005 证书与同步 DNS 风险）: {rel_repo}:{lineno}: {raw_line}"
-                    )
-                if not allow_gate_direct and AT_GATE_RE.search(code_line):
-                    errors.append(
-                        f"禁止绕过 agent 直接寻址 @gate 发送 deliver/kick（请改用 game.push）: {rel_repo}:{lineno}: {raw_line}"
-                    )
-
-                if in_player_module:
-                    if SKYNET_CALL_RE.search(code_line):
-                        errors.append(
-                            f"禁止在玩家模块内使用裸 skynet.call: {rel_repo}:{lineno}: {raw_line}"
-                        )
-                    if SKYNET_SLEEP_RE.search(code_line):
-                        errors.append(
-                            f"禁止在玩家模块内调用裸 skynet.sleep()（请改用 self:timer_after()，避免阻塞玩家串行队列）: {rel_repo}:{lineno}: {raw_line}"
-                        )
-                    if PRINT_CALL_RE.search(code_line):
-                        errors.append(
-                            f"禁止在玩家模块内调用 print()（请改用 log）: {rel_repo}:{lineno}: {raw_line}"
-                        )
-                    if DATABASE_ADDR_RE.search(code_line):
-                        errors.append(
-                            f"禁止在玩家模块内直接访问 .database（请改内存状态 + self:mark_dirty()）: {rel_repo}:{lineno}: {raw_line}"
-                        )
-                    if REDIS_ADDR_RE.search(code_line):
-                        errors.append(
-                            f"禁止在玩家模块内直接访问 .redis（请经公共门面或在非队列服务调用）: {rel_repo}:{lineno}: {raw_line}"
-                        )
-                    if HTTP_CLIENT_ADDR_RE.search(code_line):
-                        errors.append(
-                            f"禁止在玩家模块内同步访问 .http_client（外部 HTTP 须放 keyed_queue 外调用）: {rel_repo}:{lineno}: {raw_line}"
-                        )
-                    if OS_TIME_RE.search(code_line):
-                        errors.append(
-                            f"禁止在玩家模块内直接调用 os.time()（请改用 game.clock.now()）: {rel_repo}:{lineno}: {raw_line}"
-                        )
-
-            if not allow_gate_direct:
-                for lineno, _end_lineno, args_text in rpc_calls:
-                    raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else ""
-                    if DELIVER_LIT_RE.search(args_text):
-                        errors.append(
-                            f"禁止绕过 agent 直接向网关发送 deliver（请改用 game.push）: {rel_repo}:{lineno}: {raw_line}"
-                        )
-                    elif KICK_LIT_RE.search(args_text) and GATE_TARGET_RE.search(args_text):
-                        errors.append(
-                            f"禁止绕过 agent 直接向 gate 发送 kick（请改用 game.push.kick）: {rel_repo}:{lineno}: {raw_line}"
-                        )
+            check_lua_source_redlines(rel_repo, raw_text, errors)
     return scanned
 
 

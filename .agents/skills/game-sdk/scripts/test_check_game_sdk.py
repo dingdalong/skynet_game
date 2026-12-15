@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_game_sdk import check_no_line_refs
+from check_game_sdk import check_lua_source_redlines, check_no_line_refs
 
 
 class LineReferenceTests(unittest.TestCase):
@@ -41,6 +41,36 @@ class LineReferenceTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.check_text(text), [])
+
+
+class PlayerModuleRedlineTests(unittest.TestCase):
+    def test_reject_manual_mark_dirty_in_player_module(self):
+        for code in (
+            "function M:add()\n    self:mark_dirty()\nend\n",
+            "function M:add()\n    self.player:mark_dirty('bag')\nend\n",
+            "local function f(m)\n    m.mark_dirty(m)\nend\n",
+        ):
+            with self.subTest(code=code):
+                errors: list[str] = []
+                check_lua_source_redlines("server/game/src/lualib/player/modules/bag.lua", code, errors)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("mark_dirty()", errors[0])
+
+    def test_allow_mark_dirty_in_comments_or_non_player_module(self):
+        errors: list[str] = []
+        check_lua_source_redlines(
+            "server/game/src/lualib/player/modules/bag.lua",
+            "-- 无需手动调用 self:mark_dirty()\nlocal x = 1\n",
+            errors,
+        )
+        self.assertEqual(errors, [])
+
+        check_lua_source_redlines(
+            "server/game/src/lualib/player/helper.lua",
+            "function H:touch()\n    self:mark_dirty()\nend\n",
+            errors,
+        )
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":
