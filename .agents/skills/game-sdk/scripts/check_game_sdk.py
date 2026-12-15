@@ -16,6 +16,7 @@ SKILL_DOC = Path(__file__).resolve().parents[1] / "SKILL.md"
 GAME_NODES = ("gate", "game")
 
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+LINE_REF_RE = re.compile(r"(?:#L\d+\b|\.(?:lua|proto|py|c|h|sh):\d+\b)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
 ANCHOR_RE = re.compile(r'<a\s+id="([^"]+)"\s*>', re.I)
 
@@ -103,6 +104,15 @@ def check_trailing_newline(path: Path, errors: list[str]) -> None:
         errors.append(f"{rel}: 换行符必须为 LF")
     if not raw.endswith(b"\n") or raw.endswith(b"\n\n"):
         errors.append(f"{rel}: 文件末尾必须有且仅有一个换行符")
+
+
+def check_no_line_refs(md_path: Path, errors: list[str]) -> None:
+    text = strip_code_blocks(md_path.read_text(encoding="utf-8"))
+    rel = rel_repo_str(md_path)
+    for match in LINE_REF_RE.finditer(text):
+        errors.append(
+            f"{rel}: 文档禁止硬编码源码行号（请改为文件或符号名）: {match.group(0)}"
+        )
 
 
 def check_links(
@@ -343,6 +353,7 @@ def main() -> int:
             errors.append(f"缺少必要文档: {rel_repo_str(doc)}")
             continue
         check_trailing_newline(doc, errors)
+        check_no_line_refs(doc, errors)
 
     if not DOCS_DIR.is_dir():
         errors.append("缺少游戏公共层主题手册目录: server/game_sdk/docs/")
@@ -367,6 +378,7 @@ def main() -> int:
     topic_link_targets: set[Path] = set()
     for topic in topic_docs:
         check_trailing_newline(topic, errors)
+        check_no_line_refs(topic, errors)
         topic_link_targets |= check_links(topic, anchor_cache, errors)
         resolved = topic.resolve()
         if resolved not in readme_targets:

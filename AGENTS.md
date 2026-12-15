@@ -8,10 +8,10 @@ Talk to me ELI5 by default and go deeper if I ask.
 - **第 1 层 `server/skynet_base/`**：跨项目通用 Skynet + Lua 5.5 底座（节点、服务、RPC、热修、`config.loader`、`database.base`、`cluster.auth`、`helper/*`、测试与格式化工具链）。
   - 严禁在 `server/skynet_base/` 引入任何游戏业务语义、协议或专有路径，也严禁为其开设本仓定制分支。
   - 修改底座前先 `git -C server/skynet_base switch main`，遵循「本地联调验证 → 推底座 `main` 等 CI 变绿 → 打新 tag → 本仓切回该 tag」四步纪律（详见 [skynet_base README](server/skynet_base/README.md#六跨项目-submodule-协作与防分叉纪律)）。
-- **第 2 层 `server/game_sdk/`**：本游戏领域多节点共用的基础设施（配置校验 `game.config`、16B 帧头协议与错误码 `game.protocol`/`game.error`、虚拟槽位路由 `game.route`、推送 `game.push`、跨玩家调用 `game.player_call`、鉴权/发号/时钟/日历/GM/HMAC 签名/审计/BSON 工具、配表热载 `game.datatable`、离线收件箱 `game.inbox`、游戏库基类 `database.game` 与运维 `admin` HTTP 服务），详见 [server/game_sdk/README.md](server/game_sdk/README.md)。
+- **第 2 层 `server/game_sdk/`**：本游戏领域多节点共用的基础设施（协议与路由推送、玩法核心基础包、商业化与外部风控、配表热载、离线收件箱、GM/审计、游戏库基类与运维 HTTP），完整模块索引见 [server/game_sdk/README.md](server/game_sdk/README.md)。
 - **第 3 层 `server/<节点>/`**（当前为 `gate` 与 `game`）：具体游戏服节点，互不跨目录引用源码；节点间通过 Skynet Cluster 通信（内网互信统一显式声明 `cluster.auth = "none"`）。
   - `server/gate/`：WebSocket 接入网关（`ws_gate` + `gate.session` + `admin`）。
-  - `server/game/`：游戏逻辑节点（`login` + `agent×N` + `player` 模块体系 + `datacheck` + `database.game` + `admin`）。
+  - `server/game/`：游戏逻辑节点（`login` + `agent×N` + `player` 模块体系 + `datacheck` + `database.game` + Redis 依赖 + 节点公共服务）。
 - **`proto/` 与 `data/`**：客户端与服务端共享的 Protobuf 协议定义（契约见 [proto/README.md](proto/README.md)，入口 [proto/schema.proto](proto/schema.proto)）与纯 Lua 共享配表（由 `game.datatable` 沙箱加载）。
 
 ## 编码与协作红线
@@ -46,7 +46,7 @@ Talk to me ELI5 by default and go deeper if I ask.
   - 业务时间一律通过 `game.clock.now()` / `now_ms()` 获取，禁止在玩家模块直接调用 `os.time()`（安全验签、TTL、UUID 等基础设施保持使用真实 `os.time()`）；开服时间按动态持久化配置管理（允许未设置起服）。
   - **改名**：前置格式、外部敏感词、重名和改名卡校验。名字与扣卡复用同一玩家存档，唯一索引兜底，成功发事件。榜单、名片允许滞后。异常留痕可人工补卡，不阻断普通存档或重登。
   - 玩家存档须满足 BSON 规则：整数键映射须经 `game.bson_util.to_string_keys` / `to_int_keys` 转换，严禁稀疏数组与混合键表。
-- **文档与门禁同步（面向 Agent 协作）**：`AGENTS.md` 只沉淀跨任务必守的精炼铁律（保持简短不膨胀）；具体模块 API、开发配方与踩坑细节按主题写入 `server/game_sdk/docs/*.md`（或 `server/skynet_base/docs/`）并挂载到 `SKILL.md` 导航表；能静态扫描的红线优先固化进 `.agents/skills/game-sdk/scripts/check_game_sdk.py` 随 `make -C server check` 强制拦阻。
+- **[分层文档与门禁同步](server/game_sdk/docs/docs-and-skills-guide.md)（面向人与 Agent 协作）**：`AGENTS.md` 只沉淀跨任务必守的铁律与红线（保持简短）；`SKILL.md` 与 `README.md` 只做按需导航与归属索引；`server/game_sdk/docs/*.md` 与 `proto/README.md` 聚焦**设计思想、契约边界、协作模式与踩坑经验**，**禁止出现源码行号、完整枚举副本或详尽配置默认值表**，具体参数、默认值与实现细节以源码、配表、`.proto` 和单测为唯一真源；能静态扫描的红线优先固化进 [check_game_sdk.py](.agents/skills/game-sdk/scripts/check_game_sdk.py) 随 `make -C server check` 强制拦阻。
 - **类与并发**：有状态对象使用 `require("class")()` 并在 `ctor` 显式声明全部字段，补齐具体 Sumneko 类型注释；按实体主键并发防重入须用 `skynet.queue` + `<close>` 守卫；严禁在 Skynet 服务内对子进程管道调用 `skynet.socket.bind`（见底座 [SB-004](server/skynet_base/LESSONS.md#sb-004)）。
 - **验证门禁**：仅改规则、文档或技能导航时检查引用、契约一致性和相关 SDK 自检。代码改动交付前运行 `make -C server check`（格式、双层 SDK 自检、全部单元测试与双节点真实集成/故障测试）；改动 Dockerfile 或镜像打包时同步运行 `make -C server build`。
 - **预制环境与零联网构建**：同版本 `skynet_base` 预制镜像按干净 tag 在本机跨项目自动复用；`game_sdk` 与全部游戏节点 Dockerfile 严禁外网下载（构建期强制 `BUILD_NETWORK=none`），未来若新增游戏专属系统包或外部 C 库须统一沉入 `server/env/Dockerfile` 继承底座。无网内网开发统一通过 `make -C server export-env` / `import-env` 与 `OFFLINE=1`、`make -C server dev-shell` 完成。
