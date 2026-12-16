@@ -35,7 +35,8 @@ local function validate_entry(entry)
 end
 
 ---在 ORM 加载前对原始文档副本执行 `raw_fn` 迁移（用于字段改名、字段类型变化等结构演进）。
----仅含 `raw_fn`（无 `fn`）的迁移成功后即在 `raw_doc.applied_migrations` 记入完成标记，随转换后的文档一同落盘。
+---`raw_doc` 结构与持久化文档一致（`{ data = ..., modules = ... }`）；
+---仅含 `raw_fn`（无 `fn`）的迁移成功后即在 `raw_doc.data.applied_migrations` 记入完成标记。
 ---@param player_id string
 ---@param raw_doc table
 ---@param entries game.PlayerMigration[]?
@@ -46,10 +47,13 @@ end
 function Migrations.apply_raw(player_id, raw_doc, entries)
     local list = entries or Migrations.list
     local applied_ids = {}
-    local applied = raw_doc.applied_migrations
+    if type(raw_doc.data) ~= "table" then
+        raw_doc.data = {}
+    end
+    local applied = raw_doc.data.applied_migrations
     if type(applied) ~= "table" then
         applied = {}
-        raw_doc.applied_migrations = applied
+        raw_doc.data.applied_migrations = applied
     end
     for i = 1, #list do
         local entry = list[i]

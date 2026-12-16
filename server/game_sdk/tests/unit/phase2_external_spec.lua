@@ -519,8 +519,8 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
 
         local censor_mode = "allow"
         local db_players = {
-            ["100001"] = { player_id = "100001", name = "OldHero" },
-            ["100002"] = { player_id = "100002", name = "TakenInDB" },
+            ["100001"] = { player_id = "100001", data = { name = "OldHero" } },
+            ["100002"] = { player_id = "100002", data = { name = "TakenInDB" } },
         }
         local find_one_calls = 0
 
@@ -550,8 +550,9 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             call = function(addr, cmd, col, filter)
                 if addr == ".database" and cmd == "find_one" and col == "players" then
                     find_one_calls = find_one_calls + 1
+                    assert.is_string(filter["data.name"])
                     for _, doc in pairs(db_players) do
-                        if doc.name == filter.name then
+                        if doc.data and doc.data.name == filter["data.name"] then
                             return base_error.succ, table.deep_copy(doc)
                         end
                     end
@@ -650,7 +651,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             local prev = mem_name
             mem_cards = mem_cards - 1
             mem_name = new_name
-            db_players["100001"].name = new_name
+            db_players["100001"].data.name = new_name
             return true, nil, { cost_applied = true, old_name = prev }
         end
 
@@ -740,7 +741,7 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
         assert.are.equal("same_name", err_self)
         assert.are.equal(1, mem_cards)
 
-        --    f) 扣卡后唯一索引冲突/落盘失败 -> 零二次回查、零自动退卡，记 player_rename_failed 审计与告警供人工补卡
+        --    f) 扣卡后异常或失败 -> 零自动退卡，记 player_rename_failed 审计与告警供人工补卡
         find_one_calls = 0
         alerts_before = #alerts_emitted
         local ok_race, err_race = NameRegistry.rename("100001", "RaceWinner", {
@@ -748,23 +749,23 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             precheck_fn = function() return mem_cards >= 1, "no_card" end,
             commit_fn = function()
                 mem_cards = mem_cards - 1
-                return false, "update_fields_e11000", { cost_applied = true, old_name = mem_name }
+                return false, "cost_deduct_partial", { cost_applied = true, old_name = mem_name }
             end,
             rpc = fake_rpc,
             audit_mod = fake_audit,
             alert_mod = fake_alert,
         })
         assert.is_false(ok_race)
-        assert.are.equal("update_fields_e11000", err_race)
-        assert.are.equal(1, find_one_calls) -- 绝不额外二次回查
-        assert.are.equal(0, mem_cards)      -- 绝不自动退卡
+        assert.are.equal("cost_deduct_partial", err_race)
+        assert.are.equal(1, find_one_calls)
+        assert.are.equal(0, mem_cards)
         assert.are.equal("DragonOne", mem_name)
         assert.are.equal("player_rename_failed", audits[#audits].ev)
         assert.are.equal("rename-race-1", audits[#audits].f.biz_id)
         assert.is_true(audits[#audits].f.cost_applied)
         assert.are.equal(alerts_before + 1, #alerts_emitted)
 
-        --    g) commit_fn 返回非法 nil 或抛错 -> 按 unknown/exception_unknown 告警留痕
+        --    g) commit_fn 返回非法 nil 或抛错 -> 记 player_rename_failed 审计与告警
         alerts_before = #alerts_emitted
         local ok_nil = NameRegistry.rename("100001", "NilHero", {
             biz_id = "rename-nil-1",
@@ -776,7 +777,22 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             alert_mod = fake_alert,
         })
         assert.is_false(ok_nil)
-        assert.are.equal("unknown", audits[#audits].f.outcome)
+        assert.are.equal("player_rename_failed", audits[#audits].ev)
+        assert.are.equal(alerts_before + 1, #alerts_emitted)
+
+        alerts_before = #alerts_emitted
+        local ok_boom, err_boom = NameRegistry.rename("100001", "BoomHero", {
+            biz_id = "rename-boom-1",
+            commit_fn = function()
+                error("cost_fn_exploded")
+            end,
+            rpc = fake_rpc,
+            audit_mod = fake_audit,
+            alert_mod = fake_alert,
+        })
+        assert.is_false(ok_boom)
+        assert.matches("cost_fn_exploded", tostring(err_boom))
+        assert.are.equal("player_rename_failed", audits[#audits].ev)
         assert.are.equal(alerts_before + 1, #alerts_emitted)
     end)
 
@@ -785,11 +801,11 @@ describe("Phase 2 商业化、风控、出站 HTTP 与名片缓存", function()
             ["profile:100001"] = cjson.encode({ player_id = "100001", name = "CachedAlice" }),
         }
         local db_players = {
-            ["100001"] = { player_id = "100001", name = "DbAlice", created_at = 1, last_login_at = 2 },
-            ["100002"] = { player_id = "100002", name = "DbBob", created_at = 3, last_login_at = 4 },
-            ["100003"] = { player_id = "100003", name = "DbCarol", created_at = 5, last_login_at = 6 },
-            ["100004"] = { player_id = "100004", name = "DbDave", created_at = 7, last_login_at = 8 },
-            ["100005"] = { player_id = "100005", name = "DbEve", created_at = 9, last_login_at = 10 },
+            ["100001"] = { player_id = "100001", data = { name = "DbAlice", created_at = 1, last_login_at = 2 } },
+            ["100002"] = { player_id = "100002", data = { name = "DbBob", created_at = 3, last_login_at = 4 } },
+            ["100003"] = { player_id = "100003", data = { name = "DbCarol", created_at = 5, last_login_at = 6 } },
+            ["100004"] = { player_id = "100004", data = { name = "DbDave", created_at = 7, last_login_at = 8 } },
+            ["100005"] = { player_id = "100005", data = { name = "DbEve", created_at = 9, last_login_at = 10 } },
         }
         local db_find_batches = {}
         local mget_batches = {}

@@ -24,7 +24,6 @@ local player_call = require("game.player_call")
 local Player = require("player.player")
 local Registry = require("player.registry")
 local Modules = require("player.modules")
-local Migrations = require("player.migrations")
 
 local OUTBOX_FLUSH_BYTES = 32768
 local MAX_AUTH_RPC_FRAMES_BYTES = 524288
@@ -1117,26 +1116,13 @@ function Agent:login(_, req)
                     return { ok = false, code = game_error.INTERNAL_ERROR, error = "create player failed" }
                 end
             else
-                -- fail-closed：任意模块反序列化报错立即拒绝登录，绝不登记内存或覆写存档。
+                -- fail-closed：原始迁移、ORM 加载、业务迁移或 on_load/on_create 任一失败均拒绝登录，绝不登记内存或覆写存档。
                 local ok_load = player:load(doc)
                 if not ok_load then
                     abort_new_player()
                     return { ok = false, code = game_error.INTERNAL_ERROR, error = "load player failed" }
                 end
             end
-        end
-
-        local ok_mig, applied_mig, failed_mig = Migrations.apply(player)
-        if not ok_mig then
-            abort_new_player()
-            return {
-                ok = false,
-                code = game_error.INTERNAL_ERROR,
-                error = "player migration failed: " .. tostring(failed_mig or "unknown"),
-            }
-        end
-        if applied_mig > 0 then
-            player:save()
         end
 
         if self.closing then

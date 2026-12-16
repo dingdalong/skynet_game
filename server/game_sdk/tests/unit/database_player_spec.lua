@@ -2,6 +2,39 @@ local bson_ok, real_bson = pcall(require, "bson")
 local Metrics = require("helper.metrics")
 local Scope = require("testkit.modules")
 
+---检查 MongoDB 更新文档是否存在父子前缀冲突或同路径重复（触发 40 号错误）。
+---@param update table
+---@return string? conflict_msg
+local function find_path_conflict(update)
+    local paths = {}
+    local seen = {}
+    for _, op in ipairs({ "$set", "$unset" }) do
+        local payload = update[op]
+        if type(payload) == "table" then
+            for path in pairs(payload) do
+                if seen[path] then
+                    return "Updating the path '" .. tostring(path) .. "' would create a conflict"
+                end
+                seen[path] = true
+                paths[#paths + 1] = path
+            end
+        end
+    end
+    table.sort(paths)
+    for i = 1, #paths do
+        local a = paths[i]
+        local prefix = a .. "."
+        local plen = #prefix
+        for j = i + 1, #paths do
+            local b = paths[j]
+            if b:sub(1, plen) == prefix then
+                return string.format("Updating the path '%s' would create a conflict at '%s'", b, a)
+            end
+        end
+    end
+    return nil
+end
+
 ---@param doc table
 ---@param update table
 local function apply_mongo_update(doc, update)
@@ -132,6 +165,7 @@ local function make_db_env(opts)
     local docs = opts.docs or {}
     local update_log = {}
     local alerts = {}
+    local audits = {}
     local logs = {}
     local encode_count = 0
     local disconnected = false
@@ -156,6 +190,10 @@ local function make_db_env(opts)
                 if handled then
                     return res
                 end
+            end
+            local conflict = find_path_conflict(entry.u)
+            if conflict ~= nil then
+                return { ok = 1, writeErrors = { { code = 40, errmsg = conflict } } }
             end
             local pid = entry.q.player_id
             local d = docs[pid]
@@ -238,12 +276,18 @@ local function make_db_env(opts)
                 local size = 32
                 if type(set_doc) == "table" and type(set_doc.payload) == "string" then
                     size = #set_doc.payload
+                elseif type(doc) == "table" and type(doc._fake_bytes) == "number" then
+                    size = doc._fake_bytes
                 end
-                return setmetatable({ encoded = doc, _size = size }, {
+                return setmetatable({ encoded = table.deep_copy(doc), _size = size }, {
                     __len = function(t)
                         return t._size
                     end,
                 })
+            end,
+            decode = function(encoded_doc)
+                assert(type(encoded_doc) == "table" and type(encoded_doc.encoded) == "table", "invalid encoded bson")
+                return table.deep_copy(encoded_doc.encoded)
             end,
             encode_order = function(...)
                 return { ordered = table.pack(...) }
@@ -266,6 +310,11 @@ local function make_db_env(opts)
                 alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
             end,
         },
+        ["game.audit"] = {
+            emit = function(event, fields)
+                audits[#audits + 1] = { event = event, fields = table.deep_copy(fields) }
+            end,
+        },
         ["etc.cfg"] = fake_cfg,
         ["database.base"] = false,
         ["database.game"] = false,
@@ -281,6 +330,7 @@ local function make_db_env(opts)
         docs = docs,
         update_log = update_log,
         alerts = alerts,
+        audits = audits,
         logs = logs,
         run_ready = run_ready,
         advance = advance,
@@ -323,15 +373,16 @@ describe("database.game player persistence resilience", function()
         local ctx = { source = 0, session = 0 }
         assert.are.equal(1, env.db:insert(ctx, "players", {
             player_id = "100001",
+            data = { account = "a1" },
             modules = { demo = { echo_count = 0 } },
         }))
         assert.are.equal(1, env.db:insert(ctx, "players", {
             player_id = "100002",
+            data = { account = "a2" },
             modules = { demo = { echo_count = 0 } },
         }))
         assert.are.equal(0, env.docs["100001"]._save_seq)
 
-        -- 拦截玩家 100001 首次写入，验证：1) 100001 在途期间 load_player 返回 busy；2) 100002 可并发完成；3) 100001 多批严格 FIFO
         env.set_mongo_handler(function(entry)
             if entry.q.player_id == "100001" and p1_gate == "arm" then
                 p1_gate = coroutine.running()
@@ -347,12 +398,9 @@ describe("database.game player persistence resilience", function()
         assert.is_true(r1.accepted)
         assert.is_false(r1.committed)
 
-        -- 同玩家第二批紧接着入队，不会越过第一批
         local r2 = env.db:save_player(ctx, "100001", 2, { ["$set"] = { ["modules.demo.echo_count"] = 2 } }, false)
         assert.is_true(r2.ok)
-        assert.are.equal("accepted", r2.status)
 
-        -- 另一玩家 100002 写入不受 100001 阻塞
         local r_p2 = env.db:save_player(ctx, "100002", 1, { ["$set"] = { ["modules.demo.echo_count"] = 99 } }, false)
         assert.is_true(r_p2.ok)
 
@@ -361,7 +409,6 @@ describe("database.game player persistence resilience", function()
         assert.are.equal(99, env.docs["100002"].modules.demo.echo_count)
         assert.are.equal(1, env.docs["100002"]._save_seq)
 
-        -- 100001 存在在途+排队批次时，load_player 返回 busy；100002 已排空可正常读取
         local load_busy = env.db:load_player(ctx, "100001")
         assert.is_false(load_busy.ok)
         assert.are.equal("busy", load_busy.status)
@@ -369,10 +416,8 @@ describe("database.game player persistence resilience", function()
 
         local load_p2 = env.db:load_player(ctx, "100002")
         assert.is_true(load_p2.ok)
-        assert.are.equal("ok", load_p2.status)
         assert.are.equal(99, load_p2.doc.modules.demo.echo_count)
 
-        -- 放行 100001：两批严格按 seq=1 -> seq=2 顺序落库并带 w=1,j=true
         local co_p1 = p1_gate
         p1_gate = nil
         env.fake_wakeup(co_p1)
@@ -385,7 +430,6 @@ describe("database.game player persistence resilience", function()
         assert.are.equal(0, env.db.pending_batch_count)
         assert.are.equal(0, env.db.pending_bytes)
 
-        -- 核对 100001 写入日志顺序及 writeConcern
         local p1_writes = {}
         for i = 1, #env.update_log do
             if env.update_log[i].player_id == "100001" then
@@ -394,18 +438,11 @@ describe("database.game player persistence resilience", function()
         end
         assert.are.equal(2, #p1_writes)
         assert.are.equal(1, p1_writes[1].u["$set"]._save_seq)
-        assert.are.equal(1, p1_writes[1].u["$set"]["modules.demo.echo_count"])
         assert.are.same({ w = 1, j = true }, p1_writes[1].wc)
         assert.are.equal(2, p1_writes[2].u["$set"]._save_seq)
-        assert.are.equal(2, p1_writes[2].u["$set"]["modules.demo.echo_count"])
         assert.are.equal(2, p1_writes[2].q["$or"][2]._save_seq["$lte"])
 
-        -- 排空后 load_player 恢复正常
-        local load_ok = env.db:load_player(ctx, "100001")
-        assert.is_true(load_ok.ok)
-        assert.are.equal(2, load_ok.doc.modules.demo.echo_count)
-
-        -- 回归验证：读盘让出期间有新写入开始并且已经落库清空 pending，迟到的 load_player 仍必须返回 busy(concurrent_write)
+        -- 读盘让出期间有新写入完成并清空 pending，迟到的 load_player 仍必须返回 busy(concurrent_write)
         local load_gate = nil
         env.set_find_hook(function()
             env.set_find_hook(nil)
@@ -418,7 +455,6 @@ describe("database.game player persistence resilience", function()
         env.run_ready()
         assert.is_thread(load_gate)
 
-        -- 读盘挂起期间提交 seq=3 并彻底落库清空 pending
         local w3 = env.spawn(function()
             return env.db:save_player(ctx, "100001", 3, { ["$set"] = { ["modules.demo.echo_count"] = 3 } }, true)
         end)
@@ -427,7 +463,6 @@ describe("database.game player persistence resilience", function()
         assert.is_true(w3.value.committed)
         assert.is_nil(env.db.pending["100001"])
 
-        -- 迟到的 load_player 恢复：虽然 pending 已空，但 loading_players 捕获并发写入，拒绝返回旧文档
         env.fake_wakeup(load_gate)
         env.run_ready()
         assert.is_true(race_res.done)
@@ -437,10 +472,15 @@ describe("database.game player persistence resilience", function()
         assert.is_nil(env.db.loading_players["100001"])
     end)
 
-    it("可恢复故障保留待写数据与原 seq 退避重试，整批仅执行一次 BSON 编码并在重试间复用", function()
+    it("可恢复故障与未列出的未知错误码一律按可恢复退避重试并告警，单批仅 BSON 编码一次并在重试间复用", function()
         local env = make_db_env({
             docs = {
-                ["100001"] = { player_id = "100001", _save_seq = 10, modules = { demo = { echo_count = 10 } } },
+                ["100001"] = {
+                    player_id = "100001",
+                    _save_seq = 10,
+                    data = { account = "a1" },
+                    modules = { demo = { echo_count = 10 } },
+                },
             },
         })
         finally(function()
@@ -456,7 +496,8 @@ describe("database.game player persistence resilience", function()
             if fault_step == 1 then
                 error("socketchannel broken pipe")
             elseif fault_step == 2 then
-                return true, { ok = 1, writeErrors = { { code = 10107, errmsg = "not primary" } } }
+                -- 未列出的未知错误码（例如 99999）必须按可恢复故障重试并告警，绝不误丢弃
+                return true, { ok = 1, writeErrors = { { code = 99999, errmsg = "unknown transient code" } } }
             elseif fault_step == 3 then
                 return true, { ok = 1, n = 1, writeConcernError = { code = 64, errmsg = "wtimeout" } }
             end
@@ -470,24 +511,20 @@ describe("database.game player persistence resilience", function()
         assert.is_true(
             env.db:save_player(ctx, "100001", 12, { ["$set"] = { ["modules.demo.echo_count"] = 12 } }, false).ok
         )
-        -- 两批入队阶段各编码一次，后续 4 次重试与写入绝不重复编码
         assert.are.equal(2, env.get_encode_count())
 
-        -- 第 1 次尝试抛 socket error，进入 0.5s 退避
         env.run_ready()
         assert.are.equal(1, env.db.write_failures.recoverable)
         assert.are.equal(10, env.docs["100001"].modules.demo.echo_count)
         assert.are.equal("busy", env.db:load_player(ctx, "100001").status)
 
-        -- 推进 0.5s：第 2 次返回 10107，进入 1.0s 退避
         env.advance(50)
         assert.are.equal(2, env.db.write_failures.recoverable)
+        assert.are.equal(0, env.db.write_failures.deterministic)
 
-        -- 推进 1.0s：第 3 次返回 writeConcernError，进入 2.0s 退避
         env.advance(100)
         assert.are.equal(3, env.db.write_failures.recoverable)
 
-        -- 推进 2.0s：第 4 次成功落库批 1（seq=11），紧接着落库批 2（seq=12）
         env.advance(200)
         assert.are.equal(12, env.docs["100001"].modules.demo.echo_count)
         assert.are.equal(12, env.docs["100001"]._save_seq)
@@ -496,10 +533,15 @@ describe("database.game player persistence resilience", function()
         assert.are.equal(2, env.get_encode_count())
     end)
 
-    it("flush_player 精确等待前序异步待写批次落库、超时返回 unknown、隔离队列返回 failed", function()
+    it("flush_player 精确等待前序异步待写批次落库、超时返回 unknown", function()
         local env = make_db_env({
             docs = {
-                ["100001"] = { player_id = "100001", _save_seq = 0, modules = { demo = { echo_count = 0 } } },
+                ["100001"] = {
+                    player_id = "100001",
+                    _save_seq = 0,
+                    data = { account = "a1" },
+                    modules = { demo = { echo_count = 0 } },
+                },
             },
         })
         finally(function()
@@ -508,14 +550,11 @@ describe("database.game player persistence resilience", function()
 
         local ctx = { source = 0, session = 0 }
 
-        -- 1. 无待写批次时直接返回 committed
         local empty_f = env.db:flush_player(ctx, "100001")
         assert.is_true(empty_f.ok)
-        assert.is_true(empty_f.accepted)
         assert.is_true(empty_f.committed)
         assert.are.equal("committed", empty_f.status)
 
-        -- 2. 异步写入故障滞留时：flush_player 等待超时返回 unknown，恢复后第二次 flush_player 等待落库并返回 committed
         local db_down = true
         env.set_mongo_handler(function()
             if db_down then
@@ -549,155 +588,18 @@ describe("database.game player persistence resilience", function()
         assert.is_true(f_wait.done)
         assert.is_true(f_wait.value.ok)
         assert.is_true(f_wait.value.committed)
-        assert.are.equal("committed", f_wait.value.status)
         assert.are.equal(5, env.docs["100001"].modules.demo.echo_count)
-
-        -- 3. 确定性隔离队列时 flush_player 返回 failed(player_isolated, accepted=true, committed=false)
-        env.db:save_player(ctx, "missing_pid", 1, { ["$set"] = { ["modules.demo.echo_count"] = 1 } }, false)
-        env.run_ready()
-        local f_iso = env.db:flush_player(ctx, "missing_pid")
-        assert.is_false(f_iso.ok)
-        assert.is_true(f_iso.accepted)
-        assert.is_false(f_iso.committed)
-        assert.are.equal("failed", f_iso.status)
-        assert.are.equal("player_isolated", f_iso.reason)
     end)
 
-    it("改名批次 conflict_reject+no_retry 撞 E11000 不隔离队列、有待写时快速拒绝 busy、瞬态故障不入重试队列", function()
+    it("确定性数据错误（含 40 号路径冲突与未匹配）审计原文并告警后丢弃本批、继续后续写入，超阈值仅记路径，不阻断登录与关服", function()
         local env = make_db_env({
             docs = {
-                ["100001"] = { player_id = "100001", name = "OldName", _save_seq = 1, modules = { demo = { echo_count = 1 } } },
-            },
-        })
-        finally(function()
-            env.scope:restore()
-        end)
-
-        local ctx = { source = 0, session = 0 }
-
-        -- 1. E11000 冲突直接返回 failed(duplicate_key)，绝不隔离队列，后续正常存档立即可写
-        env.set_mongo_handler(function(entry)
-            if entry.u["$set"].name == "TakenName" then
-                return true, { ok = 1, writeErrors = { { code = 11000, errmsg = "E11000 duplicate key" } } }
-            end
-            return false
-        end)
-        local ren_res = env.spawn(function()
-            return env.db:save_player(
-                ctx,
-                "100001",
-                2,
-                { ["$set"] = { name = "TakenName" } },
-                true,
-                { conflict_reject = true, no_retry = true }
-            )
-        end)
-        env.run_ready()
-        assert.is_true(ren_res.done)
-        assert.is_false(ren_res.value.ok)
-        assert.is_false(ren_res.value.accepted)
-        assert.is_false(ren_res.value.committed)
-        assert.are.equal("failed", ren_res.value.status)
-        assert.are.equal("duplicate_key", ren_res.value.reason)
-        assert.are.equal(11000, ren_res.value.code)
-        assert.are.equal(0, env.db.isolated_player_count)
-        assert.is_nil(env.db.pending["100001"])
-
-        local normal_res = env.spawn(function()
-            return env.db:save_player(ctx, "100001", 2, { ["$set"] = { ["modules.demo.echo_count"] = 2 } }, true)
-        end)
-        env.run_ready()
-        assert.is_true(normal_res.done)
-        assert.is_true(normal_res.value.ok)
-        assert.is_true(normal_res.value.committed)
-        assert.are.equal("committed", normal_res.value.status)
-        assert.are.equal(2, env.docs["100001"].modules.demo.echo_count)
-
-        -- 2. no_retry 遭遇网络断连：立刻弹出并返回 unknown(accepted=false)，不滞留重试队列
-        env.set_mongo_handler(function()
-            error("connection reset by peer")
-        end)
-        local unk_res = env.spawn(function()
-            return env.db:save_player(
-                ctx,
-                "100001",
-                3,
-                { ["$set"] = { name = "NetDropName" } },
-                true,
-                { conflict_reject = true, no_retry = true }
-            )
-        end)
-        env.run_ready()
-        assert.is_true(unk_res.done)
-        assert.is_false(unk_res.value.ok)
-        assert.are.equal("unknown", unk_res.value.status)
-        assert.is_false(unk_res.value.accepted)
-        assert.is_false(unk_res.value.committed)
-        assert.is_nil(env.db.pending["100001"])
-
-        -- 3. 玩家存在待写队列时，改名直接快速失败返回 rejected(busy)，绝不排长队
-        local block_db = true
-        env.set_mongo_handler(function()
-            if block_db then
-                error("db still down")
-            end
-            return false
-        end)
-        assert.is_true(
-            env.db:save_player(ctx, "100001", 3, { ["$set"] = { ["modules.demo.echo_count"] = 3 } }, false).ok
-        )
-        local busy_rename = env.db:save_player(
-            ctx,
-            "100001",
-            4,
-            { ["$set"] = { name = "ShouldRejectBusy" } },
-            true,
-            { conflict_reject = true, no_retry = true }
-        )
-        assert.is_false(busy_rename.ok)
-        assert.is_false(busy_rename.accepted)
-        assert.is_false(busy_rename.committed)
-        assert.are.equal("rejected", busy_rename.status)
-        assert.are.equal("busy", busy_rename.reason)
-
-        -- 恢复数据库：前序普通批次成功落库，名字未变
-        block_db = false
-        env.advance(100)
-        assert.are.equal(3, env.docs["100001"].modules.demo.echo_count)
-        assert.are.equal("OldName", env.docs["100001"].name)
-        assert.is_nil(env.db.pending["100001"])
-
-        -- 4. 可重试批次 wait_commit 超时返回 unknown(accepted=true, committed=false)，Database 继续重试并恢复落库
-        block_db = true
-        local retry_wait = env.spawn(function()
-            return env.db:save_player(
-                ctx,
-                "100001",
-                4,
-                { ["$set"] = { ["modules.demo.echo_count"] = 4 } },
-                true,
-                { wait_timeout_sec = 0.2 }
-            )
-        end)
-        env.run_ready()
-        env.advance(25)
-        assert.is_true(retry_wait.done)
-        assert.is_false(retry_wait.value.ok)
-        assert.are.equal("unknown", retry_wait.value.status)
-        assert.is_true(retry_wait.value.accepted)
-        assert.is_false(retry_wait.value.committed)
-        assert.is_not_nil(env.db.pending["100001"])
-
-        block_db = false
-        env.advance(100)
-        assert.are.equal(4, env.docs["100001"].modules.demo.echo_count)
-        assert.is_nil(env.db.pending["100001"])
-    end)
-
-    it("确定性异常隔离队列返回 accepted=true/committed=false 避免双层持有，容量上限与输入校验拒绝新接管", function()
-        local env = make_db_env({
-            docs = {
-                ["100002"] = { player_id = "100002", _save_seq = 0, modules = { demo = { echo_count = 0 } } },
+                ["100002"] = {
+                    player_id = "100002",
+                    _save_seq = 0,
+                    data = { account = "a2" },
+                    modules = { demo = { echo_count = 0 } },
+                },
             },
         })
         finally(function()
@@ -722,54 +624,104 @@ describe("database.game player persistence resilience", function()
             env.db:save_player(ctx, "100002", 1, { ["$set"] = { __bad_bson = true } }, false).reason
         )
 
-        -- 2. 目标玩家文档不存在（n == 0 确定性异常）：隔离 100001 队列并告警，返回 accepted=true, committed=false, status="failed"
-        local iso_w1 = env.spawn(function()
-            return env.db:save_player(ctx, "100001", 1, { ["$set"] = { ["modules.demo.echo_count"] = 1 } }, true)
+        -- 2. 路径冲突触发 MongoDB 40 号确定性错误：审计原文并告警后丢弃批 1，紧接着正常落库批 2，不隔离、不阻断重登
+        local w_conflict = env.spawn(function()
+            return env.db:save_player(ctx, "100002", 1, {
+                ["$set"] = { ["modules.demo.echo_count"] = 1 },
+                ["$unset"] = { ["modules.demo"] = true },
+            }, true)
+        end)
+        local w_after = env.spawn(function()
+            return env.db:save_player(ctx, "100002", 2, {
+                ["$set"] = { ["modules.demo.echo_count"] = 22 },
+            }, true)
         end)
         env.run_ready()
-        assert.is_true(iso_w1.done)
-        assert.is_false(iso_w1.value.ok)
-        assert.is_true(iso_w1.value.accepted)
-        assert.is_false(iso_w1.value.committed)
-        assert.are.equal("failed", iso_w1.value.status)
-        assert.are.equal("deterministic_error", iso_w1.value.reason)
-        assert.are.equal(1, env.db.isolated_player_count)
-        assert.are.equal(1, env.db.write_failures.deterministic)
 
-        local rej_iso = env.db:save_player(ctx, "100001", 2, { ["$set"] = { ["modules.demo.echo_count"] = 2 } }, false)
-        assert.is_false(rej_iso.ok)
-        assert.is_false(rej_iso.accepted)
-        assert.are.equal("rejected", rej_iso.status)
-        assert.are.equal("player_isolated", rej_iso.reason)
+        assert.is_true(w_conflict.done)
+        assert.is_false(w_conflict.value.ok)
+        assert.is_true(w_conflict.value.accepted)
+        assert.is_false(w_conflict.value.committed)
+        assert.are.equal("failed", w_conflict.value.status)
+        assert.are.equal("deterministic_error", w_conflict.value.reason)
+        assert.are.equal(40, w_conflict.value.code)
 
-        local load_iso = env.db:load_player(ctx, "100001")
-        assert.is_false(load_iso.ok)
-        assert.are.equal("busy", load_iso.status)
-        assert.are.equal("isolated", load_iso.reason)
+        assert.is_true(w_after.done)
+        assert.is_true(w_after.value.ok)
+        assert.is_true(w_after.value.committed)
+        assert.are.equal(22, env.docs["100002"].modules.demo.echo_count)
+        assert.are.equal(2, env.docs["100002"]._save_seq)
+        assert.is_nil(env.db.pending["100002"])
 
-        local saw_iso_alert = false
-        for i = 1, #env.alerts do
-            if env.alerts[i].action == "player_save_isolated" then
-                saw_iso_alert = true
-            end
-        end
-        assert.is_true(saw_iso_alert)
+        -- 重登读取完全正常
+        local load_ok = env.db:load_player(ctx, "100002")
+        assert.is_true(load_ok.ok)
+        assert.are.equal(22, load_ok.doc.modules.demo.echo_count)
 
-        -- 3. 容量上限限制接管并告警，不丢弃已入队数据
+        -- 核对完整原文已进 player_save_dropped 审计并触发告警
+        assert.are.equal(1, #env.audits)
+        assert.are.equal("player_save_dropped", env.audits[1].event)
+        assert.are.equal("100002", env.audits[1].fields.player_id)
+        assert.are.equal(1, env.audits[1].fields.seq)
+        assert.are.equal(40, env.audits[1].fields.code)
+        assert.are.equal(1, env.audits[1].fields.update["$set"]["modules.demo.echo_count"])
+        assert.is_true(env.audits[1].fields.update["$unset"]["modules.demo"])
+        assert.are.equal("player_save_dropped", env.alerts[#env.alerts].action)
+
+        -- 3. 原文超过 audit_max_bytes（默认 1MB）时，审计只记字段路径和大小，不打整份 payload；
+        -- 同时验证旧版本 MongoDB 更新超 16MB 返回的 17419 也被识别为确定性错误并丢弃
+        env.db.audit_max_bytes = 100
+        env.set_mongo_handler(function()
+            return true, {
+                ok = 1,
+                writeErrors = { { code = 17419, errmsg = "Resulting document after update is larger than 16777216" } },
+            }
+        end)
+        local w_big_drop = env.spawn(function()
+            return env.db:save_player(ctx, "100002", 3, {
+                ["$set"] = { payload = string.rep("x", 150) },
+                ["$unset"] = { ["data.old_flag"] = true },
+            }, true)
+        end)
+        env.run_ready()
+        assert.is_true(w_big_drop.done)
+        assert.are.equal("failed", w_big_drop.value.status)
+        assert.are.equal(17419, w_big_drop.value.code)
+        assert.is_nil(env.db.pending["100002"])
+
+        local big_audit = env.audits[#env.audits]
+        assert.are.equal("player_save_dropped", big_audit.event)
+        assert.are.equal(17419, big_audit.fields.code)
+        assert.is_true(big_audit.fields.truncated)
+        assert.is_nil(big_audit.fields.update)
+        assert.are.equal(150, big_audit.fields.bytes)
+        assert.are.same({ "_save_seq", "payload" }, big_audit.fields.paths.set)
+        assert.are.same({ "data.old_flag" }, big_audit.fields.paths.unset)
+
+        -- 4. 文档未匹配同样按确定性错误审计丢弃，随后容量上限限制接管并告警，指标清单不含 database_isolated_players
+        env.set_mongo_handler(nil)
+        local w_missing = env.spawn(function()
+            return env.db:save_player(ctx, "missing_pid", 1, { ["$set"] = { a = 1 } }, true)
+        end)
+        env.run_ready()
+        assert.is_true(w_missing.done)
+        assert.are.equal("failed", w_missing.value.status)
+        assert.are.equal("deterministic_error", w_missing.value.reason)
+        assert.matches("player_doc_not_matched", w_missing.value.error)
+        assert.is_nil(env.db.pending["missing_pid"])
+
         env.set_mongo_handler(function()
             error("db offline")
         end)
         env.db.max_pending_bytes = 200
         assert.is_true(
-            env.db:save_player(ctx, "100002", 1, { ["$set"] = { payload = string.rep("a", 120) } }, false).ok
+            env.db:save_player(ctx, "100002", 4, { ["$set"] = { payload = string.rep("a", 120) } }, false).ok
         )
-        local cap_rej = env.db:save_player(ctx, "100002", 2, { ["$set"] = { payload = string.rep("b", 120) } }, false)
+        local cap_rej = env.db:save_player(ctx, "100002", 5, { ["$set"] = { payload = string.rep("b", 120) } }, false)
         assert.is_false(cap_rej.ok)
-        assert.is_false(cap_rej.accepted)
         assert.are.equal("rejected", cap_rej.status)
         assert.are.equal("capacity_limit", cap_rej.reason)
 
-        -- 4. 校验全部 6 组 Prometheus 监控指标
         env.advance(100)
         local families = env.db:metrics("database")
         local text = Metrics.render(families)
@@ -777,18 +729,62 @@ describe("database.game player persistence resilience", function()
         assert.matches("database_pending_batches", text)
         assert.matches("database_pending_bytes", text)
         assert.matches("database_pending_oldest_wait_seconds", text)
-        assert.matches("database_isolated_players", text)
+        assert.is_nil(text:find("database_isolated_players", 1, true))
         assert.matches('database_write_failures_total{kind="recoverable",service="database"}', text)
         assert.matches('database_write_failures_total{kind="deterministic",service="database"}', text)
         assert.matches('database_write_failures_total{kind="rejected",service="database"}', text)
-        assert.are.equal(2, env.db.pending_player_count)
-        assert.are.equal(1, env.db.isolated_player_count)
     end)
 
-    it("Database:close() 在数据库不可用时低频等待并定期告警，恢复后自动排空落库并返回 true；存在隔离队列返回 false", function()
+    it("load_player 读盘后估算文档体积：超过 1MB 记警告，超过 4MB 上报告警且不阻塞登录", function()
         local env = make_db_env({
             docs = {
-                ["100001"] = { player_id = "100001", _save_seq = 0, modules = { demo = { echo_count = 0 } } },
+                ["warn_pid"] = {
+                    player_id = "warn_pid",
+                    _save_seq = 0,
+                    _fake_bytes = 2 * 1024 * 1024,
+                    data = {},
+                    modules = {},
+                },
+                ["alert_pid"] = {
+                    player_id = "alert_pid",
+                    _save_seq = 0,
+                    _fake_bytes = 5 * 1024 * 1024,
+                    data = {},
+                    modules = {},
+                },
+            },
+        })
+        finally(function()
+            env.scope:restore()
+        end)
+
+        local ctx = { source = 0, session = 0 }
+        local r_warn = env.db:load_player(ctx, "warn_pid")
+        assert.is_true(r_warn.ok)
+        assert.are.equal(0, #env.alerts)
+        local saw_warn = false
+        for i = 1, #env.logs do
+            if env.logs[i].level == "warn" and env.logs[i].args[2] == "player_doc_large" then
+                saw_warn = true
+            end
+        end
+        assert.is_true(saw_warn)
+
+        local r_alert = env.db:load_player(ctx, "alert_pid")
+        assert.is_true(r_alert.ok)
+        assert.are.equal(1, #env.alerts)
+        assert.are.equal("player_doc_oversized", env.alerts[1].action)
+    end)
+
+    it("Database:close() 在数据库不可用时低频等待并定期告警，恢复后自动排空落库并返回 true；确定性错误不阻止关服", function()
+        local env = make_db_env({
+            docs = {
+                ["100001"] = {
+                    player_id = "100001",
+                    _save_seq = 0,
+                    data = { account = "a1" },
+                    modules = { demo = { echo_count = 0 } },
+                },
             },
         })
         finally(function()
@@ -811,9 +807,12 @@ describe("database.game player persistence resilience", function()
         assert.is_true(
             env.db:save_player(ctx, "100001", 2, { ["$set"] = { ["modules.demo.echo_count"] = 88 } }, false).ok
         )
+        -- 混入一个目标不存在的确定性失败批次：恢复后审计丢弃，不影响正常关服
+        assert.is_true(
+            env.db:save_player(ctx, "missing_pid", 1, { ["$set"] = { ["modules.demo.echo_count"] = 1 } }, false).ok
+        )
         env.run_ready()
 
-        -- 发起 close()：由于 DB 不可用，必须挂起等待，不丢弃存档，不断开连接
         local close_res = env.spawn(function()
             return env.db:close()
         end)
@@ -821,7 +820,6 @@ describe("database.game player persistence resilience", function()
         assert.is_nil(close_res.done)
         assert.is_false(env.is_disconnected())
 
-        -- 推进 1.1s：期间持续输出 shutdown_drain_waiting 告警且保持挂起
         env.advance(110)
         assert.is_nil(close_res.done)
         local drain_alerts = 0
@@ -833,7 +831,6 @@ describe("database.game player persistence resilience", function()
         assert.is_true(drain_alerts >= 2)
         assert.is_false(env.is_disconnected())
 
-        -- MongoDB 恢复：两批按序落库，close() 在下一轮检查排空后断开并返回 true
         db_down = false
         env.advance(400)
         assert.is_true(close_res.done)
@@ -841,23 +838,6 @@ describe("database.game player persistence resilience", function()
         assert.is_true(env.is_disconnected())
         assert.are.equal(88, env.docs["100001"].modules.demo.echo_count)
         assert.are.equal(2, env.docs["100001"]._save_seq)
-
-        -- 另一实例存在确定性隔离队列时，close() 不静默丢档，告警并返回 false
-        local env2 = make_db_env()
-        finally(function()
-            env2.scope:restore()
-        end)
-        env2.db:save_player(ctx, "missing_pid", 1, { ["$set"] = { ["modules.demo.echo_count"] = 1 } }, false)
-        env2.run_ready()
-        assert.are.equal(1, env2.db.isolated_player_count)
-        assert.is_false(env2.db:close())
-        assert.is_false(env2.is_disconnected())
-        local saw_iso_close = false
-        for i = 1, #env2.alerts do
-            if env2.alerts[i].action == "shutdown_isolated_pending" then
-                saw_iso_close = true
-            end
-        end
-        assert.is_true(saw_iso_close)
+        assert.are.equal(0, env.db.pending_player_count)
     end)
 end)

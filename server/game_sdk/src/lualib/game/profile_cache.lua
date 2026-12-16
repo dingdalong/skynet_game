@@ -16,9 +16,9 @@ local DEFAULT_MAX_DB_FALLBACK = 50
 local DEFAULT_PROJECTION = {
     _id = 0,
     player_id = 1,
-    name = 1,
-    created_at = 1,
-    last_login_at = 1,
+    ["data.name"] = 1,
+    ["data.created_at"] = 1,
+    ["data.last_login_at"] = 1,
 }
 
 ---@class game.ProfileCacheOptions
@@ -51,11 +51,12 @@ local ProfileCache = {
 ---@param doc table
 ---@return table
 local function default_extract(doc)
+    local data = type(doc.data) == "table" and doc.data or {}
     return {
         player_id = doc.player_id,
-        name = doc.name or "",
-        created_at = doc.created_at or 0,
-        last_login_at = doc.last_login_at or 0,
+        name = data.name or "",
+        created_at = data.created_at or 0,
+        last_login_at = data.last_login_at or 0,
     }
 end
 

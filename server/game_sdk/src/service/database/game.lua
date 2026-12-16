@@ -5,6 +5,7 @@ local log = require("log")
 local Metrics = require("helper.metrics")
 local Base = require("database.base")
 local alert = require("game.alert")
+local audit = require("game.audit")
 
 local WRITE_CONCERN = { w = 1, j = true }
 local DEFAULT_MAX_PENDING_PLAYERS = 20000
@@ -14,23 +15,28 @@ local DEFAULT_RETRY_BASE_SEC = 0.5
 local DEFAULT_RETRY_MAX_SEC = 3.0
 local DEFAULT_WAIT_COMMIT_TIMEOUT_SEC = 10
 local DEFAULT_SHUTDOWN_LOG_INTERVAL_SEC = 2
-local DUPLICATE_KEY_CODE = 11000
+local DEFAULT_AUDIT_MAX_BYTES = 1024 * 1024
+local DEFAULT_DOC_SIZE_WARN_BYTES = 1024 * 1024
+local DEFAULT_DOC_SIZE_ALERT_BYTES = 4 * 1024 * 1024
 
--- MongoDB 可恢复的瞬态故障错误码（网络抖动、主从切换、关闭中、写关注超时等）
-local RECOVERABLE_MONGO_CODES = {
-    [6] = true,     -- HostUnreachable
-    [7] = true,     -- HostNotFound
-    [64] = true,    -- WriteConcernFailed
-    [89] = true,    -- NetworkTimeout
-    [91] = true,    -- ShutdownInProgress
-    [189] = true,   -- PrimarySteppedDown
-    [262] = true,   -- ExceededTimeLimit
-    [9001] = true,  -- SocketException
-    [10107] = true, -- NotWritablePrimary
-    [11600] = true, -- InterruptedAtShutdown
-    [11602] = true, -- InterruptedDueToReplStateChange
-    [13435] = true, -- NotPrimaryNoSecondaryOk
-    [13436] = true, -- NotPrimaryOrSecondary
+-- 明确属于数据/更新结构问题的确定性 MongoDB 错误码；
+-- 其余未列出的错误码一律按可恢复故障处理（退避重试并告警），避免误分类导致静默丢档。
+local DETERMINISTIC_MONGO_CODES = {
+    [2] = true,     -- BadValue
+    [9] = true,     -- FailedToParse
+    [14] = true,    -- TypeMismatch
+    [16] = true,    -- InvalidLength
+    [28] = true,    -- PathNotViable
+    [40] = true,    -- ConflictingUpdateOperators
+    [52] = true,    -- DollarPrefixedFieldName
+    [53] = true,    -- InvalidIdField
+    [57] = true,    -- DottedFieldName
+    [66] = true,    -- ImmutableField
+    [121] = true,   -- DocumentValidationFailure
+    [10334] = true, -- BSONObjectTooLarge
+    [11000] = true, -- DuplicateKey
+    [11001] = true, -- DuplicateKeyLegacy
+    [17419] = true, -- Location17419 (旧版本 MongoDB 更新后文档超过 16MB)
 }
 
 local WRITER_GUARD_MT = {
@@ -63,8 +69,6 @@ local LOADING_GUARD_MT = {
 ---@field bytes integer BSON 编码字节数
 ---@field enqueued_at number 入队单调秒级时间戳
 ---@field attempts integer 已尝试写入次数
----@field conflict_reject boolean 遇 E11000 唯一索引冲突时直接拒绝并移除，不隔离队列
----@field no_retry boolean 禁止进入故障重试队列（仅尝试一次，如改名）
 ---@field waiter game_sdk.SaveWaiter? 等待本批完成的协程链表头
 
 ---@class game_sdk.PlayerWriteQueue
@@ -73,8 +77,6 @@ local LOADING_GUARD_MT = {
 ---@field head integer
 ---@field tail integer
 ---@field writing boolean
----@field isolated boolean
----@field isolated_error string?
 ---@field last_error string?
 
 ---@class game_sdk.Database: database.Base
@@ -82,10 +84,9 @@ local LOADING_GUARD_MT = {
 ---@field enforce_known_collections boolean dev 环境下是否拒绝写入未登记集合
 ---@field pending table<string, game_sdk.PlayerWriteQueue> 按 player_id 维护的待写队列
 ---@field loading_players table<string, table<table, boolean>> 正在执行 find_one 的玩家读盘登记表
----@field pending_player_count integer 待写玩家数（含被隔离队列）
+---@field pending_player_count integer 待写玩家数
 ---@field pending_batch_count integer 待写增量批次数
 ---@field pending_bytes integer 待写数据估算总字节数
----@field isolated_player_count integer 确定性错误隔离的玩家数
 ---@field write_failures { recoverable: integer, deterministic: integer, rejected: integer }
 ---@field max_pending_players integer
 ---@field max_pending_batches integer
@@ -94,6 +95,9 @@ local LOADING_GUARD_MT = {
 ---@field retry_max_sec number
 ---@field wait_commit_timeout_sec number
 ---@field shutdown_log_interval_sec number
+---@field audit_max_bytes integer
+---@field doc_size_warn_bytes integer
+---@field doc_size_alert_bytes integer
 ---@field closing boolean
 local Database = setmetatable(class(), { __index = Base })
 
@@ -187,6 +191,19 @@ local function estimate_bson_bytes(encoded)
     return 64
 end
 
+---@param tbl table?
+---@return string[]
+local function sorted_string_keys(tbl)
+    local out = {}
+    if type(tbl) == "table" then
+        for k in pairs(tbl) do
+            out[#out + 1] = tostring(k)
+        end
+        table.sort(out)
+    end
+    return out
+end
+
 ---@param batch game_sdk.PlayerWriteBatch
 ---@param waiter game_sdk.SaveWaiter
 local function attach_waiter(batch, waiter)
@@ -236,7 +253,6 @@ function Database:ctor()
     self.pending_player_count = 0
     self.pending_batch_count = 0
     self.pending_bytes = 0
-    self.isolated_player_count = 0
     self.write_failures = {
         recoverable = 0,
         deterministic = 0,
@@ -249,6 +265,9 @@ function Database:ctor()
     self.retry_max_sec = DEFAULT_RETRY_MAX_SEC
     self.wait_commit_timeout_sec = DEFAULT_WAIT_COMMIT_TIMEOUT_SEC
     self.shutdown_log_interval_sec = DEFAULT_SHUTDOWN_LOG_INTERVAL_SEC
+    self.audit_max_bytes = DEFAULT_AUDIT_MAX_BYTES
+    self.doc_size_warn_bytes = DEFAULT_DOC_SIZE_WARN_BYTES
+    self.doc_size_alert_bytes = DEFAULT_DOC_SIZE_ALERT_BYTES
     self.closing = false
 end
 
@@ -265,12 +284,6 @@ function Database:_mark_loads_interleaved(player_id)
             token.interleaved = true
         end
     end
-end
-
----@return integer
-function Database:_retryable_pending_players()
-    local count = self.pending_player_count - self.isolated_player_count
-    return count > 0 and count or 0
 end
 
 ---@return number oldest_wait_sec
@@ -296,10 +309,9 @@ end
 
 function Database:_report_pending()
     local oldest_wait, sample_err = self:_collect_pending_summary()
-    local retryable_players = self:_retryable_pending_players()
     local msg = string.format(
         "关服排空等待待写存档落库 pending_players=%d pending_batches=%d pending_bytes=%d oldest_wait=%.1fs err=%s",
-        retryable_players,
+        self.pending_player_count,
         self.pending_batch_count,
         self.pending_bytes,
         oldest_wait,
@@ -307,10 +319,91 @@ function Database:_report_pending()
     )
     log.warn("database", "shutdown_drain_waiting", "%s", msg)
     alert.emit("database", "shutdown_drain_waiting", msg, {
-        pending_players = retryable_players,
+        pending_players = self.pending_player_count,
         pending_batches = self.pending_batch_count,
         pending_bytes = self.pending_bytes,
         oldest_wait_seconds = oldest_wait,
+    })
+end
+
+---@param player_id string
+---@param doc table
+function Database:_check_doc_size(player_id, doc)
+    local ok_enc, encoded = pcall(bson.encode, doc)
+    if not ok_enc then
+        return
+    end
+    local size = estimate_bson_bytes(encoded)
+    if size > self.doc_size_alert_bytes then
+        local msg = string.format(
+            "玩家存档体积超过告警阈值 player_id=%s bytes=%d limit=%d",
+            player_id,
+            size,
+            self.doc_size_alert_bytes
+        )
+        log.failure("database", "player_doc_oversized", msg)
+        alert.emit("database", "player_doc_oversized", msg, {
+            player_id = player_id,
+            bytes = size,
+            limit = self.doc_size_alert_bytes,
+        })
+    elseif size > self.doc_size_warn_bytes then
+        log.warn(
+            "database",
+            "player_doc_large",
+            "玩家存档体积偏大 player_id=%s bytes=%d warn_limit=%d",
+            player_id,
+            size,
+            self.doc_size_warn_bytes
+        )
+    end
+end
+
+---@param player_id string
+---@param batch game_sdk.PlayerWriteBatch
+---@param err_msg string?
+---@param err_code integer?
+function Database:_audit_dropped_batch(player_id, batch, err_msg, err_code)
+    local ok_dec, decoded = pcall(bson.decode, batch.encoded)
+    local update = ok_dec and type(decoded) == "table" and type(decoded.u) == "table" and decoded.u or nil
+
+    local fields = {
+        player_id = player_id,
+        seq = batch.seq,
+        code = err_code,
+        error = err_msg,
+        bytes = batch.bytes,
+    }
+    if update ~= nil then
+        if batch.bytes > self.audit_max_bytes then
+            fields.truncated = true
+            fields.paths = {
+                set = sorted_string_keys(update["$set"]),
+                unset = sorted_string_keys(update["$unset"]),
+            }
+        else
+            fields.update = update
+        end
+    else
+        fields.decode_error = not ok_dec and tostring(decoded) or "missing_update_payload"
+    end
+
+    audit.emit("player_save_dropped", fields)
+    local msg = string.format(
+        "玩家存档确定性写入失败，已审计原文并丢弃该批继续后续写入 player_id=%s seq=%d bytes=%d code=%s err=%s",
+        player_id,
+        batch.seq,
+        batch.bytes,
+        tostring(err_code),
+        tostring(err_msg)
+    )
+    log.failure("database", "player_save_dropped", msg)
+    alert.emit("database", "player_save_dropped", msg, {
+        player_id = player_id,
+        seq = batch.seq,
+        bytes = batch.bytes,
+        code = err_code,
+        truncated = fields.truncated == true or nil,
     })
 end
 
@@ -332,12 +425,7 @@ function Database:init()
 
     self:ensure_indexes("players", {
         { key = { { "player_id", 1 } }, name = "player_id", unique = true },
-        {
-            key = { { "name", 1 } },
-            name = "name_partial_unique",
-            unique = true,
-            partialFilterExpression = { name = { ["$type"] = "string" } },
-        },
+        { key = { { "data.name", 1 } }, name = "data_name" },
     })
     self:ensure_indexes("accounts", {
         { key = { { "account", 1 } },   name = "account",   unique = true },
@@ -438,18 +526,17 @@ function Database:update_many_fields(_, collection, filter, fields)
     })
 end
 
----读取玩家存档（读取保护：只要该玩家存在在途/排队/故障积压、已隔离待写，或读盘期间出现并发写盘，一律返回 `busy`）。
+---读取玩家存档（读取保护：只要该玩家存在在途/排队/重试待写，或读盘期间出现并发写盘，一律返回 `busy`）。
 ---@param context base.CommandContext
 ---@param player_id string
 ---@return { ok: boolean, status: "ok"|"busy"|"unavailable", doc?: table, reason?: string, error?: string }
 function Database:load_player(context, player_id)
     assert(type(player_id) == "string" and player_id ~= "", "load_player player_id 必须是非空字符串")
-    local existing = self.pending[player_id]
-    if existing ~= nil then
+    if self.pending[player_id] ~= nil then
         return {
             ok = false,
             status = "busy",
-            reason = existing.isolated and "isolated" or "pending_write",
+            reason = "pending_write",
         }
     end
 
@@ -481,12 +568,11 @@ function Database:load_player(context, player_id)
     end
 
     -- 读盘让出期间若出现新写入（哪怕已经迅速写完清空 pending），一律返回 busy，避免加载陈旧文档与旧 _save_seq。
-    local after = self.pending[player_id]
-    if after ~= nil then
+    if self.pending[player_id] ~= nil then
         return {
             ok = false,
             status = "busy",
-            reason = after.isolated and "isolated" or "pending_write",
+            reason = "pending_write",
         }
     end
     if token.interleaved then
@@ -495,6 +581,10 @@ function Database:load_player(context, player_id)
             status = "busy",
             reason = "concurrent_write",
         }
+    end
+
+    if type(doc) == "table" then
+        self:_check_doc_size(player_id, doc)
     end
 
     return {
@@ -529,13 +619,12 @@ function Database:_pop_batch(queue)
 end
 
 ---@param batch game_sdk.PlayerWriteBatch
----@return "ok"|"conflict"|"recoverable"|"deterministic" outcome
+---@return "ok"|"recoverable"|"deterministic" outcome
 ---@return string? err_msg
 ---@return integer? err_code
----@return boolean maybe_sent
 function Database:_execute_player_batch(batch)
     if self.db == nil then
-        return "recoverable", "db_not_connected", nil, false
+        return "recoverable", "db_not_connected", nil
     end
 
     batch.attempts = batch.attempts + 1
@@ -550,48 +639,45 @@ function Database:_execute_player_batch(batch)
         WRITE_CONCERN
     )
     if not ok_cmd then
-        return "recoverable", tostring(reply), nil, true
+        return "recoverable", tostring(reply), nil
     end
     if type(reply) ~= "table" then
-        return "recoverable", "invalid_mongo_reply", nil, true
+        return "recoverable", "invalid_mongo_reply", nil
     end
 
     local write_err = reply.writeErrors and reply.writeErrors[1] or nil
     if write_err ~= nil then
         local code = write_err.code
-        if code == DUPLICATE_KEY_CODE and batch.conflict_reject then
-            return "conflict", "duplicate_key", code, false
+        if DETERMINISTIC_MONGO_CODES[code] then
+            return "deterministic", "mongo_write_error code=" .. tostring(code), code
         end
-        if RECOVERABLE_MONGO_CODES[code] then
-            return "recoverable", "mongo_write_error code=" .. tostring(code), code, true
-        end
-        return "deterministic", "mongo_write_error code=" .. tostring(code), code, false
+        return "recoverable", "mongo_write_error code=" .. tostring(code), code
     end
 
     local wc_err = reply.writeConcernError
     if wc_err ~= nil then
-        return "recoverable", "write_concern_error code=" .. tostring(wc_err.code), wc_err.code, true
+        return "recoverable", "write_concern_error code=" .. tostring(wc_err.code), wc_err.code
     end
 
     if reply.ok ~= 1 then
         local code = reply.code
-        if RECOVERABLE_MONGO_CODES[code] then
-            return "recoverable", "mongo_cmd_error code=" .. tostring(code), code, true
+        if DETERMINISTIC_MONGO_CODES[code] then
+            return "deterministic", "mongo_cmd_error code=" .. tostring(code), code
         end
-        return "deterministic", "mongo_cmd_error code=" .. tostring(code), code, false
+        return "recoverable", "mongo_cmd_error code=" .. tostring(code), code
     end
 
     if reply.n == 1 then
-        return "ok", nil, nil, false
+        return "ok", nil, nil
     end
-    return "deterministic", "player_doc_not_matched n=" .. tostring(reply.n), nil, false
+    return "deterministic", "player_doc_not_matched n=" .. tostring(reply.n), nil
 end
 
 ---@param player_id string
 ---@param queue game_sdk.PlayerWriteQueue
 function Database:_on_writer_exit(player_id, queue)
     queue.writing = false
-    if queue.head > queue.tail and not queue.isolated then
+    if queue.head > queue.tail then
         if self.pending[player_id] == queue then
             self.pending[player_id] = nil
             self.pending_player_count = self.pending_player_count - 1
@@ -609,77 +695,49 @@ function Database:_run_player_writer(player_id)
     local _ = _guard
 
     local backoff = self.retry_base_sec
-    while queue.head <= queue.tail and not queue.isolated do
+    while queue.head <= queue.tail do
         local batch = queue.batches[queue.head]
-        local outcome, err_msg, err_code, maybe_sent = self:_execute_player_batch(batch)
+        local outcome, err_msg, err_code = self:_execute_player_batch(batch)
         if outcome == "ok" then
             backoff = self.retry_base_sec
             queue.last_error = nil
             self:_pop_batch(queue)
             notify_waiters(batch.waiter, make_result(true, true, "committed"))
             batch.waiter = nil
-        elseif outcome == "conflict" then
-            self:_pop_batch(queue)
-            notify_waiters(batch.waiter, make_result(false, false, "failed", "duplicate_key", err_msg, err_code))
-            batch.waiter = nil
         elseif outcome == "recoverable" then
             self.write_failures.recoverable = self.write_failures.recoverable + 1
             queue.last_error = err_msg
-            if batch.no_retry then
-                -- 改名等禁止重试的批次绝不滞留重试队列，按是否可能已发出区分 unknown / rejected。
-                self:_pop_batch(queue)
-                local status = maybe_sent and "unknown" or "rejected"
-                notify_waiters(batch.waiter, make_result(false, false, status, err_msg, err_msg, err_code))
-                batch.waiter = nil
-            else
-                if batch.attempts == 1 or batch.attempts % 5 == 0 then
-                    log.warn(
-                        "database",
-                        "save_player_retry",
-                        "玩家存档写入暂不可用，保留待写数据退避重试 player_id=%s seq=%d attempts=%d backoff=%.2fs err=%s",
-                        player_id,
-                        batch.seq,
-                        batch.attempts,
-                        backoff,
-                        tostring(err_msg)
-                    )
+            if batch.attempts == 1 or batch.attempts % 5 == 0 then
+                local msg = string.format(
+                    "玩家存档写入暂不可用，保留待写数据退避重试 player_id=%s seq=%d attempts=%d backoff=%.2fs err=%s",
+                    player_id,
+                    batch.seq,
+                    batch.attempts,
+                    backoff,
+                    tostring(err_msg)
+                )
+                log.warn("database", "save_player_retry", "%s", msg)
+                if err_code ~= nil or batch.attempts >= 5 then
+                    alert.emit("database", "save_player_retry", msg, {
+                        player_id = player_id,
+                        seq = batch.seq,
+                        attempts = batch.attempts,
+                        code = err_code,
+                    })
                 end
-                local sleep_ticks = math.max(1, math.floor(backoff * 100))
-                skynet.sleep(sleep_ticks)
-                backoff = math.min(backoff * 2, self.retry_max_sec)
             end
+            local sleep_ticks = math.max(1, math.floor(backoff * 100))
+            skynet.sleep(sleep_ticks)
+            backoff = math.min(backoff * 2, self.retry_max_sec)
         else
-            -- 确定性异常：Database 保留并隔离该玩家全部待写批次阻止越过（对上层回报 accepted = true, committed = false）。
+            -- 确定性数据错误：审计原文并告警后丢弃本批，继续写入后续批次，绝不隔离玩家或阻断关服。
             self.write_failures.deterministic = self.write_failures.deterministic + 1
-            queue.isolated = true
-            queue.isolated_error = err_msg
-            queue.last_error = err_msg
-            self.isolated_player_count = self.isolated_player_count + 1
-            local isolated_batches = queue.tail - queue.head + 1
-            local msg = string.format(
-                "玩家存档确定性写入失败，已隔离队列阻止越过 player_id=%s batches=%d seq=%d code=%s err=%s",
-                player_id,
-                isolated_batches,
-                batch.seq,
-                tostring(err_code),
-                tostring(err_msg)
-            )
-            log.failure("database", "player_save_isolated", msg)
-            alert.emit("database", "player_save_isolated", msg, {
-                player_id = player_id,
-                batches = isolated_batches,
-                seq = batch.seq,
-                code = err_code,
-            })
-            local fail_res = make_result(true, false, "failed", "deterministic_error", err_msg, err_code)
-            for i = queue.head, queue.tail do
-                local b = queue.batches[i]
-                if b ~= nil and b.waiter ~= nil then
-                    notify_waiters(b.waiter, fail_res)
-                    b.waiter = nil
-                end
-            end
-            break
+            backoff = self.retry_base_sec
+            queue.last_error = nil
+            self:_pop_batch(queue)
+            self:_audit_dropped_batch(player_id, batch, err_msg, err_code)
+            notify_waiters(batch.waiter, make_result(true, false, "failed", "deterministic_error", err_msg, err_code))
+            batch.waiter = nil
         end
     end
 end
@@ -691,7 +749,7 @@ end
 ---@param seq integer
 ---@param update table
 ---@param wait_commit boolean?
----@param opts { conflict_reject?: boolean, no_retry?: boolean, wait_timeout_sec?: number }?
+---@param opts { wait_timeout_sec?: number }?
 ---@return table
 function Database:save_player(_, player_id, seq, update, wait_commit, opts)
     if type(player_id) ~= "string" or player_id == "" then
@@ -707,31 +765,6 @@ function Database:save_player(_, player_id, seq, update, wait_commit, opts)
     if not ok_upd then
         self.write_failures.rejected = self.write_failures.rejected + 1
         return make_result(false, false, "rejected", "invalid_update", upd_err)
-    end
-
-    local options = type(opts) == "table" and opts or {}
-    local conflict_reject = options.conflict_reject == true
-    local no_retry = options.no_retry == true
-
-    local queue = self.pending[player_id]
-    if queue ~= nil and queue.isolated then
-        self.write_failures.rejected = self.write_failures.rejected + 1
-        return make_result(
-            false,
-            false,
-            "rejected",
-            "player_isolated",
-            queue.isolated_error or "player write queue isolated"
-        )
-    end
-    if (conflict_reject or no_retry) and queue ~= nil then
-        -- 改名等禁止重试的特殊写入要求待写队列为空，存在积压时直接快速失败，避免长时间排队。
-        self.write_failures.rejected = self.write_failures.rejected + 1
-        return make_result(false, false, "rejected", "busy", "player has pending writes")
-    end
-    if no_retry and self.db == nil then
-        self.write_failures.rejected = self.write_failures.rejected + 1
-        return make_result(false, false, "rejected", "db_not_connected", "database not connected")
     end
 
     -- 接管阶段一次性构造并编码完整 MongoDB update entry（附带单调写序号防迟到包覆盖），重试直接复用。
@@ -768,6 +801,7 @@ function Database:save_player(_, player_id, seq, update, wait_commit, opts)
     end
     local batch_bytes = estimate_bson_bytes(encoded_entry)
 
+    local queue = self.pending[player_id]
     local add_player = queue == nil and 1 or 0
     if
         (self.pending_player_count + add_player) > self.max_pending_players
@@ -795,6 +829,7 @@ function Database:save_player(_, player_id, seq, update, wait_commit, opts)
         return make_result(false, false, "rejected", "capacity_limit", "database pending capacity exceeded")
     end
 
+    local options = type(opts) == "table" and opts or {}
     local wait_flag = wait_commit == true
     local wait_timeout_sec = (type(options.wait_timeout_sec) == "number" and options.wait_timeout_sec > 0)
         and options.wait_timeout_sec
@@ -818,8 +853,6 @@ function Database:save_player(_, player_id, seq, update, wait_commit, opts)
         bytes = batch_bytes,
         enqueued_at = self:_monotonic_sec(),
         attempts = 0,
-        conflict_reject = conflict_reject,
-        no_retry = no_retry,
         waiter = waiter,
     }
 
@@ -832,8 +865,6 @@ function Database:save_player(_, player_id, seq, update, wait_commit, opts)
             head = 1,
             tail = 0,
             writing = false,
-            isolated = false,
-            isolated_error = nil,
             last_error = nil,
         }
         self.pending[player_id] = queue
@@ -862,9 +893,6 @@ function Database:save_player(_, player_id, seq, update, wait_commit, opts)
     if waiter.result ~= nil then
         return waiter.result
     end
-    if batch.no_retry then
-        return make_result(false, false, "unknown", "commit_timeout", "wait_commit timeout")
-    end
     return make_result(true, false, "unknown", "commit_timeout", "wait_commit timeout while queued in database")
 end
 
@@ -880,15 +908,6 @@ function Database:flush_player(_, player_id, opts)
     local queue = self.pending[player_id]
     if queue == nil or queue.head > queue.tail then
         return make_result(true, true, "committed")
-    end
-    if queue.isolated then
-        return make_result(
-            true,
-            false,
-            "failed",
-            "player_isolated",
-            queue.isolated_error or "player write queue isolated"
-        )
     end
 
     local options = type(opts) == "table" and opts or {}
@@ -913,7 +932,7 @@ function Database:flush_player(_, player_id, opts)
     return make_result(true, false, "unknown", "commit_timeout", "flush_player timeout")
 end
 
----优雅停服排空：低频轮询等待全部可重试待写数据落库后再关闭数据库连接；
+---优雅停服排空：低频轮询等待全部待写数据落库后再关闭数据库连接；
 ---MongoDB 不可用时绝不超时丢档，定期输出积压告警并暂停退出直到恢复。
 ---@return boolean
 function Database:close()
@@ -922,32 +941,13 @@ function Database:close()
     local poll_sec = poll_ticks / 100
     local elapsed = self.shutdown_log_interval_sec
 
-    while self:_retryable_pending_players() > 0 do
+    while self.pending_player_count > 0 do
         if elapsed >= self.shutdown_log_interval_sec then
             self:_report_pending()
             elapsed = 0
         end
         skynet.sleep(poll_ticks)
         elapsed = elapsed + poll_sec
-    end
-
-    if self.isolated_player_count > 0 then
-        local isolated_ids = {}
-        for pid, q in pairs(self.pending) do
-            if q.isolated then
-                isolated_ids[#isolated_ids + 1] = pid
-            end
-        end
-        table.sort(isolated_ids)
-        local msg = string.format(
-            "关服发现被隔离的确定性失败存档，暂停关闭待人工核实 players=%s",
-            table.concat(isolated_ids, ",")
-        )
-        log.failure("database", "shutdown_isolated_pending", msg)
-        alert.emit("database", "shutdown_isolated_pending", msg, {
-            isolated_players = isolated_ids,
-        })
-        return false
     end
 
     Base.close(self)
@@ -966,7 +966,6 @@ function Database:metrics(service_label)
         "gauge",
         "Wait time in seconds of the oldest pending player write batch"
     )
-    reg:define("database_isolated_players", "gauge", "Number of players with isolated deterministic write failures")
     reg:define("database_write_failures_total", "counter", "Total player write failures by kind")
 
     local oldest_wait = self:_collect_pending_summary()
@@ -974,7 +973,6 @@ function Database:metrics(service_label)
     reg:set("database_pending_batches", nil, self.pending_batch_count)
     reg:set("database_pending_bytes", nil, self.pending_bytes)
     reg:set("database_pending_oldest_wait_seconds", nil, oldest_wait)
-    reg:set("database_isolated_players", nil, self.isolated_player_count)
     reg:inc("database_write_failures_total", { kind = "recoverable" }, self.write_failures.recoverable)
     reg:inc("database_write_failures_total", { kind = "deterministic" }, self.write_failures.deterministic)
     reg:inc("database_write_failures_total", { kind = "rejected" }, self.write_failures.rejected)

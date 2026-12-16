@@ -12,9 +12,34 @@ local player_call = require("game.player_call")
 local PlayerModule = require("player.module")
 local Scope = require("testkit.modules")
 
+---@param update table
+local function assert_no_path_conflicts(update)
+    local paths = {}
+    for op, fields in pairs(update) do
+        if op == "$set" or op == "$unset" then
+            for path in pairs(fields) do
+                paths[#paths + 1] = path
+            end
+        end
+    end
+    for i = 1, #paths do
+        local a = paths[i]
+        local prefix = a .. "."
+        for j = 1, #paths do
+            if i ~= j then
+                local b = paths[j]
+                if a == b or b:sub(1, #prefix) == prefix then
+                    error("MongoDB 更新路径冲突 (Error 40): " .. a .. " vs " .. b)
+                end
+            end
+        end
+    end
+end
+
 ---@param doc table
 ---@param update table
 local function apply_mongo_update(doc, update)
+    assert_no_path_conflicts(update)
     for path, val in pairs(update["$set"] or {}) do
         local cur = doc
         local parts = {}
@@ -86,6 +111,7 @@ message PlayerSave {
   int64 last_week_index = 5;
   map<string, bool> flags = 6;
   map<string, bool> applied_migrations = 7;
+  string name = 8;
 }
 ]])
     f3:close()
@@ -731,13 +757,15 @@ describe("agent service", function()
             db_players = {
                 ["100001"] = {
                     player_id = "100001",
-                    account = "alice",
-                    created_at = yesterday,
-                    last_login_at = yesterday,
-                    last_day_index = 19728,
-                    last_week_index = 2818,
-                    flags = {},
-                    applied_migrations = {},
+                    data = {
+                        account = "alice",
+                        created_at = yesterday,
+                        last_login_at = yesterday,
+                        last_day_index = 19728,
+                        last_week_index = 2818,
+                        flags = {},
+                        applied_migrations = {},
+                    },
                     modules = { demo = { echo_count = 2, daily_echo_count = 2, last_message = "old" } },
                 },
             },
@@ -914,7 +942,11 @@ describe("agent service", function()
         local env1 = setup_agent({
             modules = { FailLoadMod },
             db_players = {
-                ["100001"] = { player_id = "100001", account = "a", created_at = 1704600000, modules = {} },
+                ["100001"] = {
+                    player_id = "100001",
+                    data = { account = "a", created_at = 1704600000 },
+                    modules = {},
+                },
             },
         })
         local r_fail = env1.service:login({}, {
@@ -2035,13 +2067,15 @@ describe("agent service", function()
             db_players = {
                 ["100071"] = {
                     player_id = "100071",
-                    account = "mig_user",
-                    created_at = 1704500000,
-                    last_login_at = 1704500000,
-                    last_day_index = 19728,
-                    last_week_index = 2818,
-                    flags = {},
-                    applied_migrations = {},
+                    data = {
+                        account = "mig_user",
+                        created_at = 1704500000,
+                        last_login_at = 1704500000,
+                        last_day_index = 19728,
+                        last_week_index = 2818,
+                        flags = {},
+                        applied_migrations = {},
+                    },
                     modules = {},
                 },
             },
@@ -2166,13 +2200,15 @@ message GuardData {
             db_players = {
                 ["100081"] = {
                     player_id = "100081",
-                    account = "g2",
-                    created_at = 1704500000,
-                    last_login_at = 1704500000,
-                    last_day_index = 19728,
-                    last_week_index = 2818,
-                    flags = {},
-                    applied_migrations = {},
+                    data = {
+                        account = "g2",
+                        created_at = 1704500000,
+                        last_login_at = 1704500000,
+                        last_day_index = 19728,
+                        last_week_index = 2818,
+                        flags = {},
+                        applied_migrations = {},
+                    },
                     modules = { demo = {}, guard_mod = { daily_grants = 0 } },
                 },
             },
@@ -2797,23 +2833,25 @@ message GuardData {
         assert.are.equal(2, #env.mail_sends)
         assert.are.equal("welcome:100302", env.mail_sends[2].spec.biz_id)
 
-        -- 场景 4：通过正常增量存档改名，遇冲突失败后仍可正常存盘与卸载重登
-        env.fail_save_pids["100301"] = true
-        local ok_ren_fail = p2:rename("ConflictName", function()
+        -- 场景 4：改名先扣道具再改 data.name 并触发普通 save()；扣卡失败不改名
+        local ok_ren_fail, err_ren_fail = p2:rename("ConflictName", function()
+            return false, "no_card"
+        end)
+        assert.is_false(ok_ren_fail)
+        assert.are.equal("no_card", err_ren_fail)
+        assert.are.equal("", p2.data.name)
+
+        local ok_ren_ok = p2:rename("HeroAlice", function()
             p2.modules.demo.data.echo_count = 42
             return true
         end)
-        assert.is_false(ok_ren_fail)
-        assert.is_nil(p2.name)
-        env.fail_save_pids["100301"] = nil
-        assert.is_true(p2:flush_save())
-        assert.is_nil(env.db_players["100301"].name)
-        assert.are.equal(42, env.db_players["100301"].modules.demo.echo_count)
-
-        local ok_ren_ok = p2:rename("HeroAlice")
         assert.is_true(ok_ren_ok)
-        assert.are.equal("HeroAlice", p2.name)
-        assert.are.equal("HeroAlice", env.db_players["100301"].name)
+        assert.are.equal("HeroAlice", p2.data.name)
+        assert.is_true(p2.need_immediate_save)
+        env.service:_maybe_trigger_immediate_save("100301")
+        env.flush_forks()
+        assert.are.equal("HeroAlice", env.db_players["100301"].data.name)
+        assert.are.equal(42, env.db_players["100301"].modules.demo.echo_count)
     end)
 
     it("在线 PingRes 携带 head_sid、登录预算耗尽不产生副作用、重连补帧超限按 FIFO 溢流 deliver", function()

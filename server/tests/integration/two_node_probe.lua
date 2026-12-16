@@ -792,7 +792,6 @@ local function run_phase1(
             "database_pending_batches",
             "database_pending_bytes",
             "database_pending_oldest_wait_seconds",
-            "database_isolated_players",
             "database_write_failures_total",
             "uuid_allocated_total",
             "uuid_rpc_calls_total",
@@ -915,16 +914,23 @@ local function verify_orm_mongo_roundtrip(saved_player_id)
         local db = client:getDB("skynet_game")
         local wc = { w = 1, j = true }
 
-        -- 1. 核对真实 game 节点落盘的 players 文档结构干净且完整
+        -- 1. 核对真实 game 节点落盘的 players 四字段文档结构干净且完整
         local real_player = assert(
             db:getCollection("players"):findOne({ player_id = saved_player_id }),
             "MongoDB 缺少真实玩家存档: " .. tostring(saved_player_id)
         )
         support.equal(real_player.player_id, saved_player_id)
-        support.equal(real_player.account, "smoke_alice")
+        assert(type(real_player._save_seq) == "number")
+        assert(type(real_player.data) == "table")
+        support.equal(real_player.data.account, "smoke_alice")
         assert(type(real_player.modules) == "table" and type(real_player.modules.demo) == "table")
         assert(type(real_player.modules.demo.echo_count) == "number" and real_player.modules.demo.echo_count >= 43)
-        assert(real_player.__dirty == nil and real_player.__stage == nil and real_player.outbox == nil)
+        for k in pairs(real_player) do
+            assert(
+                k == "_id" or k == "player_id" or k == "_save_seq" or k == "data" or k == "modules",
+                "players 顶层不应存在多余字段: " .. tostring(k)
+            )
+        end
 
         -- 2. 使用 mongodb-orm 自带工具离线编译包含 struct/map<int32,msg>/map<string,bool>/repeated 的测试 Schema
         local tmp_dir = os.tmpname()
