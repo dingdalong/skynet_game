@@ -1,0 +1,55 @@
+name: Server Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: '发版版本号（X.Y.Z，例如 1.0.0）'
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Resolve release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.app_version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            ver="$INPUT_VERSION"
+          else
+            ver="${REF_NAME#v}"
+          fi
+          if ! printf '%s\n' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            printf '无效的发版版本号: %s（期望 X.Y.Z）\n' "$ver" >&2
+            exit 1
+          fi
+          printf 'app_version=%s\n' "$ver" >> "$GITHUB_OUTPUT"
+      - name: Pull test MongoDB image
+        run: docker pull mongo:8.0
+      - name: Run release gate and build versioned images
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+        run: make -C server release-check APP_VERSION="$APP_VERSION"
+      # 后续对接正式镜像仓库（Harbor / ACR / GHCR）时，在此追加登录并推送：
+      #   skynet-game-gate:${APP_VERSION}
+      #   skynet-game-game:${APP_VERSION}
+      # 或运行 make -C server export-release APP_VERSION="$APP_VERSION" 归档离线镜像包。

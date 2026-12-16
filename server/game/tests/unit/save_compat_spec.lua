@@ -385,12 +385,16 @@ describe("player save schema backward compatibility", function()
         end
     end)
 
-    it("export_schema_release 导出快照并在协议与迁移无变化时自动跳过，变更后正常生成新版本快照", function()
+    it("export_schema_release 支持导出、无变化跳过及 --check 发版防漏校验", function()
         local tmp_root = os.tmpname()
         os.remove(tmp_root)
         assert(os.execute("mkdir -p " .. shell_quote(tmp_root)))
+        local tmp_schema = os.tmpname()
+        os.remove(tmp_schema)
+        assert(os.execute("cp -R schema " .. shell_quote(tmp_schema)))
         finally(function()
             os.execute("rm -rf " .. shell_quote(tmp_root))
+            os.execute("rm -rf " .. shell_quote(tmp_schema))
         end)
 
         local lua_bin = "../skynet_base/bin/lua"
@@ -399,34 +403,97 @@ describe("player save schema backward compatibility", function()
             shell_quote(package.path),
             shell_quote(package.cpath)
         )
-        local cmd1 = string.format(
-            "%s%s tools/export_schema_release.lua 1.0.0 schema %s",
-            env_prefix,
-            shell_quote(lua_bin),
-            shell_quote(tmp_root)
+        local function run_exporter(args_str)
+            local cmd = string.format(
+                "%s%s tools/export_schema_release.lua %s 2>&1",
+                env_prefix,
+                shell_quote(lua_bin),
+                args_str
+            )
+            local p = assert(io.popen(cmd, "r"))
+            local out = p:read("a")
+            local ok = p:close()
+            return ok == true, out
+        end
+
+        -- 0. 拒绝非 X.Y.Z 格式版本号（如误带 v 前缀）；尚未导出任何快照时 --check 必须报错拦阻
+        local ok_bad_ver, out_bad_ver = run_exporter(
+            string.format("v1.0.0 %s %s", shell_quote(tmp_schema), shell_quote(tmp_root))
         )
-        local p1 = assert(io.popen(cmd1, "r"))
-        local out1 = p1:read("a")
-        local ok1 = p1:close()
-        assert.is_truthy(ok1, out1)
+        assert.is_false(ok_bad_ver)
+        assert.matches("X%.Y%.Z", out_bad_ver)
+
+        local ok_empty_chk, out_empty_chk = run_exporter(
+            string.format("--check %s %s", shell_quote(tmp_schema), shell_quote(tmp_root))
+        )
+        assert.is_false(ok_empty_chk)
+        assert.matches("未找到任何已发布的存档快照", out_empty_chk)
+
+        -- 1. 导出 1.0.0 快照后，--check 必须通过
+        local ok1, out1 = run_exporter(string.format("1.0.0 %s %s", shell_quote(tmp_schema), shell_quote(tmp_root)))
+        assert.is_true(ok1, out1)
         assert.matches("已导出存档快照", out1)
 
         local meta1 = assert(loadfile(tmp_root .. "/1.0.0/meta.lua", "t", {}))()
         assert.are.equal("1.0.0", meta1.version)
         assert.are.equal("DemoData", meta1.modules.demo)
 
-        -- 协议与迁移无变化时导出 1.0.1 必须直接跳过，不生成重复目录
-        local cmd2 = string.format(
-            "%s%s tools/export_schema_release.lua 1.0.1 schema %s",
-            env_prefix,
-            shell_quote(lua_bin),
-            shell_quote(tmp_root)
+        local ok_chk1, out_chk1 = run_exporter(
+            string.format("--check %s %s 1.0.0", shell_quote(tmp_schema), shell_quote(tmp_root))
         )
-        local p2 = assert(io.popen(cmd2, "r"))
-        local out2 = p2:read("a")
-        local ok2 = p2:close()
-        assert.is_truthy(ok2, out2)
+        assert.is_true(ok_chk1, out_chk1)
+        assert.matches("存档快照校验通过", out_chk1)
+        assert.matches("1.0.0", out_chk1)
+
+        -- 2. 协议与迁移无变化时导出 1.0.1 必须直接跳过，不生成重复目录，且 --check 1.0.1（最新快照 1.0.0 <= 1.0.1）通过
+        local ok2, out2 = run_exporter(string.format("1.0.1 %s %s", shell_quote(tmp_schema), shell_quote(tmp_root)))
+        assert.is_true(ok2, out2)
         assert.matches("跳过导出", out2)
         assert.is_nil(io.open(tmp_root .. "/1.0.1/meta.lua", "r"))
+
+        local ok_chk_patch, out_chk_patch = run_exporter(
+            string.format("--check %s %s 1.0.1", shell_quote(tmp_schema), shell_quote(tmp_root))
+        )
+        assert.is_true(ok_chk_patch, out_chk_patch)
+
+        -- 3. 修改 proto 后未导出新快照，--check 必须失败并指出 schema/*.proto 变化
+        local f_demo = assert(io.open(tmp_schema .. "/demo.proto", "a"))
+        f_demo:write("\n// schema changed\n")
+        f_demo:close()
+
+        local ok_chk_dirty, out_chk_dirty = run_exporter(
+            string.format("--check %s %s 1.1.0", shell_quote(tmp_schema), shell_quote(tmp_root))
+        )
+        assert.is_false(ok_chk_dirty)
+        assert.matches("schema/%*%.proto", out_chk_dirty)
+
+        -- 4. 补拍 1.1.0 快照后，--check 1.1.0 通过，而用更低发版号 1.0.9 必须因最新快照 > APP_VERSION 失败
+        local ok3, out3 = run_exporter(string.format("1.1.0 %s %s", shell_quote(tmp_schema), shell_quote(tmp_root)))
+        assert.is_true(ok3, out3)
+        assert.matches("已导出存档快照", out3)
+
+        local ok_chk2, out_chk2 = run_exporter(
+            string.format("--check %s %s 1.1.0", shell_quote(tmp_schema), shell_quote(tmp_root))
+        )
+        assert.is_true(ok_chk2, out_chk2)
+        assert.matches("1.1.0", out_chk2)
+
+        local ok_chk_older, out_chk_older = run_exporter(
+            string.format("--check %s %s 1.0.9", shell_quote(tmp_schema), shell_quote(tmp_root))
+        )
+        assert.is_false(ok_chk_older)
+        assert.matches("大于本次发版号", out_chk_older)
+
+        -- 5. 模拟新增迁移但未补拍快照（篡改最新快照 meta.lua 里的 migrations），--check 必须报错指出迁移列表不一致
+        local f_meta = assert(io.open(tmp_root .. "/1.1.0/meta.lua", "w"))
+        f_meta:write(
+            'return {\n    version = "1.1.0",\n    migrations = { "legacy_only" },\n    modules = { demo = "DemoData" },\n}\n')
+        f_meta:close()
+
+        local ok_chk_mig, out_chk_mig = run_exporter(
+            string.format("--check %s %s", shell_quote(tmp_schema), shell_quote(tmp_root))
+        )
+        assert.is_false(ok_chk_mig)
+        assert.matches("迁移列表", out_chk_mig)
     end)
 end)

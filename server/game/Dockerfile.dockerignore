@@ -1,4 +1,5 @@
 **
+!server/VERSION
 !server/game/**
 **/.git
 **/.git/**

@@ -1,19 +1,54 @@
----发版期导出存档 Schema 快照：复制全部 `.proto` 并记录当时迁移 ID 列表及「模块名 → 存档消息名」映射。
----若协议与迁移/模块映射跟上一份快照完全一致，直接跳过不产生重复快照。
----用法：lua tools/export_schema_release.lua <version> [schema_dir] [releases_dir]
+---发版期导出或校验存档 Schema 快照：复制全部 `.proto` 并记录当时迁移 ID 列表及「模块名 → 存档消息名」映射。
+---若协议与迁移/模块映射跟上一份快照完全一致，导出时直接跳过不产生重复快照。
+---用法：
+---  导出：lua tools/export_schema_release.lua <X.Y.Z> [schema_dir] [releases_dir]
+---  校验：lua tools/export_schema_release.lua --check [schema_dir] [releases_dir] [app_version]
 
-local version = arg[1]
+local check_mode = arg[1] == "--check"
+local version = check_mode and nil or arg[1]
 local schema_dir = arg[2] or "schema"
 local releases_dir = arg[3] or "tests/schema_releases"
+local check_app_version = check_mode and arg[4] or nil
+if check_app_version == "" then
+    check_app_version = nil
+end
 
-assert(
-    type(version) == "string"
-    and version ~= ""
-    and version ~= "."
-    and version ~= ".."
-    and version:match("^[A-Za-z0-9._-]+$") ~= nil,
-    "VERSION 必须是非空且仅含字母、数字、'.'、'_'、'-' 的版本号: " .. tostring(version)
-)
+---@param v any
+---@return integer[]?
+local function parse_semver(v)
+    if type(v) ~= "string" then
+        return nil
+    end
+    local major, minor, patch = v:match("^(%d+)%.(%d+)%.(%d+)$")
+    if not major then
+        return nil
+    end
+    return { tonumber(major), tonumber(minor), tonumber(patch) }
+end
+
+---@param a integer[]
+---@param b integer[]
+---@return integer
+local function compare_semver(a, b)
+    for i = 1, 3 do
+        if a[i] ~= b[i] then
+            return a[i] < b[i] and -1 or 1
+        end
+    end
+    return 0
+end
+
+if not check_mode then
+    assert(
+        parse_semver(version) ~= nil,
+        "VERSION 必须是 X.Y.Z 三段式数字版本号（不要带 v 前缀）: " .. tostring(version)
+    )
+elseif check_app_version ~= nil then
+    assert(
+        parse_semver(check_app_version) ~= nil,
+        "APP_VERSION 必须是 X.Y.Z 三段式数字版本号: " .. tostring(check_app_version)
+    )
+end
 
 ---@param path string
 ---@return string
@@ -72,34 +107,19 @@ local function list_release_dirs(dir)
     end
     p:close()
 
-    local function split_parts(v)
-        local parts = {}
-        for seg in v:gmatch("[^%.%-_]+") do
-            local n = tonumber(seg)
-            parts[#parts + 1] = n or seg
-        end
-        return parts
+    local parsed = {}
+    for i = 1, #names do
+        local name = names[i]
+        local sv = parse_semver(name)
+        assert(
+            sv ~= nil,
+            "快照目录名必须是 X.Y.Z 三段式数字版本号（发现非法目录）: " .. tostring(name)
+        )
+        parsed[name] = sv
     end
 
     table.sort(names, function(a, b)
-        local pa, pb = split_parts(a), split_parts(b)
-        local limit = math.max(#pa, #pb)
-        for i = 1, limit do
-            local va, vb = pa[i], pb[i]
-            if va ~= vb then
-                if va == nil then
-                    return true
-                end
-                if vb == nil then
-                    return false
-                end
-                if type(va) == "number" and type(vb) == "number" then
-                    return va < vb
-                end
-                return tostring(va) < tostring(vb)
-            end
-        end
-        return a < b
+        return compare_semver(parsed[a], parsed[b]) < 0
     end)
     return names
 end
@@ -229,6 +249,61 @@ local current_protos = read_proto_map(schema_dir)
 assert(next(current_protos) ~= nil, "schema 目录未找到任何 .proto 文件: " .. schema_dir)
 
 local existing_dirs = list_release_dirs(releases_dir)
+
+if check_mode then
+    if #existing_dirs == 0 then
+        io.stderr:write(
+            "存档快照校验失败：未找到任何已发布的存档快照，发版前请先执行 make -C server/game schema-release VERSION=<版本号>\n"
+        )
+        os.exit(1)
+    end
+    local latest = existing_dirs[#existing_dirs]
+    local latest_dir = releases_dir .. "/" .. latest
+    local latest_protos = read_proto_map(latest_dir)
+    local meta_loader = loadfile(latest_dir .. "/meta.lua", "t", {})
+    local latest_meta = meta_loader and meta_loader() or nil
+    if type(latest_meta) ~= "table" then
+        io.stderr:write(string.format("存档快照校验失败：最新快照 %s 缺少有效的 meta.lua\n", latest))
+        os.exit(1)
+    end
+    local diffs = {}
+    if not deep_equal(current_protos, latest_protos) then
+        diffs[#diffs + 1] = "schema/*.proto"
+    end
+    if not deep_equal(current_migrations, latest_meta.migrations or {}) then
+        diffs[#diffs + 1] = "迁移列表"
+    end
+    if not deep_equal(current_modules, latest_meta.modules or {}) then
+        diffs[#diffs + 1] = "模块映射"
+    end
+    if #diffs > 0 then
+        io.stderr:write(
+            string.format(
+                "存档快照校验失败：当前存档定义（%s）与最新快照 %s 不一致，发版前请先执行 make -C server/game schema-release VERSION=<版本号>\n",
+                table.concat(diffs, "、"),
+                latest
+            )
+        )
+        os.exit(1)
+    end
+    if check_app_version ~= nil then
+        local latest_sv = assert(parse_semver(latest))
+        local app_sv = assert(parse_semver(check_app_version))
+        if compare_semver(latest_sv, app_sv) > 0 then
+            io.stderr:write(
+                string.format(
+                    "存档快照校验失败：最新快照版本 %s 大于本次发版号 %s（最新快照版本必须 <= APP_VERSION）\n",
+                    latest,
+                    check_app_version
+                )
+            )
+            os.exit(1)
+        end
+    end
+    io.stdout:write(string.format("存档快照校验通过：当前协议、迁移与模块映射与最新快照 %s 一致\n", latest))
+    return
+end
+
 if #existing_dirs > 0 then
     local latest = existing_dirs[#existing_dirs]
     local latest_dir = releases_dir .. "/" .. latest

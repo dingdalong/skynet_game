@@ -7,8 +7,10 @@ COPY server/game/etc ./etc
 COPY server/game/schema ./schema
 COPY server/game/tools ./tools
 COPY server/game/src ./src
-COPY server/game/VERSION ./VERSION
-RUN sh tools/gen_save_schema.sh \
+COPY server/VERSION ./VERSION
+ARG APP_VERSION=
+RUN if [ -n "$APP_VERSION" ]; then printf '%s\n' "$APP_VERSION" > ./VERSION; fi \
+    && sh tools/gen_save_schema.sh \
     && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua \
     && sh ../skynet_base/deploy/stamp-version.sh VERSION
 CMD ["etc/config"]
@@ -20,5 +22,5 @@ COPY server/game/schema ./schema
 COPY server/game/tools ./tools
 COPY server/game/src ./src
 COPY server/game/tests ./tests
-COPY server/game/VERSION ./VERSION
+COPY server/VERSION ./VERSION
 RUN sh tools/gen_save_schema.sh

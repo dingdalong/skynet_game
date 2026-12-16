@@ -5,8 +5,10 @@ FROM ${GAME_SDK_RUNTIME_IMAGE} AS gate
 WORKDIR /opt/skynet/server/gate
 COPY server/gate/etc ./etc
 COPY server/gate/src ./src
-COPY server/gate/VERSION ./VERSION
-RUN ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua \
+COPY server/VERSION ./VERSION
+ARG APP_VERSION=
+RUN if [ -n "$APP_VERSION" ]; then printf '%s\n' "$APP_VERSION" > ./VERSION; fi \
+    && ../skynet_base/bin/lua ../skynet_base/deploy/check_modules.lua \
     && sh ../skynet_base/deploy/stamp-version.sh VERSION
 CMD ["etc/config"]
 
@@ -15,4 +17,4 @@ WORKDIR /opt/skynet/server/gate
 COPY server/gate/etc ./etc
 COPY server/gate/src ./src
 COPY server/gate/tests ./tests
-COPY server/gate/VERSION ./VERSION
+COPY server/VERSION ./VERSION

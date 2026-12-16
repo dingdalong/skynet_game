@@ -12,7 +12,13 @@ BASE_TAG := $(shell $(ENV_IMAGES) tag)
 FORMAT_IMAGE := $(shell $(ENV_IMAGES) image formatter)
 DOCKER_BUILD := BUILD_NETWORK=none sh server/skynet_base/deploy/docker-build.sh
 DEV_IMAGE := skynet-game-server-dev:local
+APP_VERSION ?=
+IMAGE_TAG ?= $(if $(APP_VERSION),$(APP_VERSION),local)
+APP_VERSION_BUILD_ARG := $(if $(APP_VERSION),--build-arg APP_VERSION="$(APP_VERSION)",)
+GATE_IMAGE := skynet-game-gate:$(IMAGE_TAG)
+GAME_IMAGE := skynet-game-game:$(IMAGE_TAG)
 ENV_ARCHIVE ?= $(REPOSITORY)/build/skynet-game-env-$(BASE_TAG).tar.gz
+RELEASE_ARCHIVE ?= $(REPOSITORY)/build/skynet-game-release-$(APP_VERSION).tar.gz
 MONGO_TEST_IMAGE ?= mongo:8.0
 REDIS_TEST_IMAGE ?= redis:7.2
 export MONGO_TEST_IMAGE REDIS_TEST_IMAGE
@@ -28,20 +34,22 @@ DEV_IMAGE_DEP ?= dev-image
 
 .NOTPARALLEL:
 .PHONY: help base-images game-sdk-images build dev-image formatter-image \
-	export-env import-env dev-shell \
-	test test-two-node test-fault test-integration check-basic check \
+	export-env import-env export-release dev-shell \
+	test test-two-node test-fault test-integration check-basic check release-check \
 	format format-changed check-format
 
 help:
 	@printf '%s\n' \
-		'  make build             构建底座、游戏公共层及 gate / game 运行镜像（业务层零联网）' \
-		'  make check-basic       格式检查、SDK 自检与全部离线单元测试' \
-		'  make test-integration  运行双节点 WS + Protobuf + MongoDB 功能冒烟与故障演练' \
-		'  make check             完整门禁（基础检查 + 集成冒烟，与 GitHub Actions CI 一致）' \
-		'  make export-env        导出预制环境与测试 MongoDB 离线包（供无网内网开发）' \
-		'  make import-env        在无网内网导入预制环境离线包' \
-		'  make dev-shell         以离线 dev 容器打开交互式开发终端' \
-		'  make format            格式化自有 Lua 与 proto 文件'
+		'  make build [APP_VERSION=X.Y.Z]           构建底座、游戏公共层及 gate / game 运行镜像（业务层零联网）' \
+		'  make check-basic                         格式检查、SDK 自检与全部离线单元测试' \
+		'  make test-integration                    运行双节点 WS + Protobuf + MongoDB 功能冒烟与故障演练' \
+		'  make check                               完整门禁（基础检查 + 集成冒烟，与 GitHub Actions CI 一致）' \
+		'  make release-check APP_VERSION=X.Y.Z     发版总门禁（防漏快照校验 + 全量 check + 构建并核验版本镜像）' \
+		'  make export-release APP_VERSION=X.Y.Z    构建并导出离线发版镜像归档（gate + game + 清单）' \
+		'  make export-env                          导出预制环境与测试 MongoDB 离线包（供无网内网开发）' \
+		'  make import-env                          在无网内网导入预制环境离线包' \
+		'  make dev-shell                           以离线 dev 容器打开交互式开发终端' \
+		'  make format                              格式化自有 Lua 与 proto 文件'
 
 base-images:
 	@$(MAKE) -C skynet_base runtime-image
@@ -50,8 +58,12 @@ game-sdk-images: base-images
 	@$(MAKE) -C game_sdk BASE_IMAGE_DEP= images
 
 build: game-sdk-images
-	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load -f server/gate/Dockerfile --target gate -t skynet-game-gate:local .
-	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load -f server/game/Dockerfile --target game -t skynet-game-game:local .
+	@if [ -n "$(APP_VERSION)" ] && ! printf '%s\n' "$(APP_VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
+		printf 'APP_VERSION 必须是 X.Y.Z 三段式数字版本号，当前值: %s\n' "$(APP_VERSION)" >&2; \
+		exit 1; \
+	fi
+	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load $(APP_VERSION_BUILD_ARG) -f server/gate/Dockerfile --target gate -t "$(GATE_IMAGE)" .
+	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load $(APP_VERSION_BUILD_ARG) -f server/game/Dockerfile --target game -t "$(GAME_IMAGE)" .
 
 dev-image:
 	@$(MAKE) -C skynet_base dev-image
@@ -68,6 +80,38 @@ export-env:
 
 import-env:
 	@$(ENV_IMAGES) import "$(ENV_ARCHIVE)"
+
+export-release:
+	@if ! printf '%s\n' "$(APP_VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
+		printf '用法: make -C server export-release APP_VERSION=<X.Y.Z>\n' >&2; \
+		exit 1; \
+	fi
+	@$(MAKE) build APP_VERSION="$(APP_VERSION)"
+	@mkdir -p "$$(dirname "$(RELEASE_ARCHIVE)")"
+	@set -eu; \
+		tmp_tar="$(RELEASE_ARCHIVE).tar.tmp.$$$$"; \
+		tmp_gz="$(RELEASE_ARCHIVE).gz.tmp.$$$$"; \
+		trap 'rm -f "$$tmp_tar" "$$tmp_gz"' EXIT INT TERM; \
+		docker save -o "$$tmp_tar" "$(GATE_IMAGE)" "$(GAME_IMAGE)"; \
+		gzip -c "$$tmp_tar" > "$$tmp_gz"; \
+		rm -f "$$tmp_tar"; \
+		mv -f "$$tmp_gz" "$(RELEASE_ARCHIVE)"
+	@set -eu; \
+		manifest="$(RELEASE_ARCHIVE).manifest.txt"; \
+		tmp_manifest="$$manifest.tmp.$$$$"; \
+		trap 'rm -f "$$tmp_manifest"' EXIT INT TERM; \
+		{ \
+			printf 'created_at=%s\n' "$$(date -u '+%Y-%m-%dT%H:%M:%SZ')"; \
+			printf 'app_version=%s\n' "$(APP_VERSION)"; \
+			for img in "$(GATE_IMAGE)" "$(GAME_IMAGE)"; do \
+				ver="$$(docker run --rm --network none --entrypoint cat "$$img" VERSION)"; \
+				plat="$$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$$img")"; \
+				id="$$(docker image inspect --format '{{.Id}}' "$$img")"; \
+				printf 'image=%s version=%s platform=%s id=%s\n' "$$img" "$$ver" "$$plat" "$$id"; \
+			done; \
+		} > "$$tmp_manifest"; \
+		mv -f "$$tmp_manifest" "$$manifest"; \
+		printf '已导出离线发版镜像包: %s\n清单文件: %s\n' "$(RELEASE_ARCHIVE)" "$$manifest"
 
 dev-shell:
 	@$(MAKE) -C game_sdk dev-image
@@ -101,6 +145,26 @@ check-basic: format-changed check-format
 check: check-basic
 	@$(MAKE) DEV_IMAGE_DEP= test-two-node
 	@$(MAKE) DEV_IMAGE_DEP= test-fault
+
+release-check:
+	@if ! printf '%s\n' "$(APP_VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
+		printf '用法: make -C server release-check APP_VERSION=<X.Y.Z>\n' >&2; \
+		exit 1; \
+	fi
+	@$(MAKE) -C game schema-release-check APP_VERSION="$(APP_VERSION)"
+	@$(MAKE) check
+	@$(MAKE) build APP_VERSION="$(APP_VERSION)"
+	@set -eu; \
+		for img in "$(GATE_IMAGE)" "$(GAME_IMAGE)"; do \
+			ver="$$(docker run --rm --network none --entrypoint cat "$$img" VERSION)"; \
+			case "$$ver" in \
+				"$(APP_VERSION)+"[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) \
+					printf '版本校验通过: %s -> %s\n' "$$img" "$$ver" ;; \
+				*) \
+					printf '版本校验失败: %s 镜像内 VERSION=%s，期望 %s+<12位摘要>\n' "$$img" "$$ver" "$(APP_VERSION)" >&2; \
+					exit 1 ;; \
+			esac; \
+		done
 
 format: formatter-image
 	@$(FORMAT_RUN) lua tools/format_sources.lua --root "$(REPOSITORY)" --scope "$(SCOPE)"
