@@ -15,3 +15,4 @@ luaclib/
 logs/
 .agents/experience/
 .plan/
+server/game/src/lualib/player/save_schema.lua

@@ -14,7 +14,7 @@
 | BSON 键类型转换与安全存档结构校验（非 ORM 文档与改名校验） | `require("game.bson_util")` | [bson_util.lua](../src/lualib/game/bson_util.lua) |
 | 纯 Lua MongoDB ORM（自动脏追踪、写入期校验、`$set`/`$unset` 增量与导出） | `require("orm")` | [orm/init.lua](../3rd/mongodb-orm/orm/init.lua) |
 | MongoDB 游戏库子类（索引、`dev` 写守卫、玩家顺序写/故障重试/`BUSY`/关服排空与指标） | `database.game` 服务 | [database/game.lua](../src/service/database/game.lua) |
-| 玩家存档 Protobuf 定义入口与编译产物 | `server/game/schema/` · `require("player.save_schema")` | [player.proto](../../game/schema/player.proto) · [gen_save_schema.sh](../../game/tools/gen_save_schema.sh) · [save_schema.lua](../../game/src/lualib/player/save_schema.lua) |
+| 玩家存档 Protobuf 定义入口与编译脚本 | `server/game/schema/` · `require("player.save_schema")`（构建期生成，不入仓） | [player.proto](../../game/schema/player.proto) · [gen_save_schema.sh](../../game/tools/gen_save_schema.sh) · [export_schema_release.lua](../../game/tools/export_schema_release.lua) |
 | 节点引导（协议、配表、DB/Redis、公共服务、`agent×N`、`login`、`admin`） | `game` 主入口 | [game/src/main.lua](../../game/src/main.lua) |
 | 鉴权、建号、封禁/维护、网关保活与服级 GM | `login` 服务 | [login/init.lua](../../game/src/service/login/init.lua) |
 | 玩家分片承载、串行队列、回放重连与存盘调度 | `agent` 服务（`agent_1..N`） | [agent/init.lua](../../game/src/service/agent/init.lua) |
@@ -74,7 +74,7 @@ flowchart LR
 玩家持久化遵循**「ORM 决定保存什么，Agent 决定什么时候保存，Database 负责顺序写入与故障重试」**三层分工，玩家模块严禁直接访问 `.database` 或手动标脏：
 
 1. **按模块独立 ORM 根对象与离线 Schema 生成**：
-   - 玩家存档结构由 `server/game/schema/*.proto` 独立维护（与客户端通信协议 `proto/` 解耦），通过 `mongodb-orm` 自带工具经 `make -C server/game schema`（及镜像构建阶段离线生成）产出 [save_schema.lua](../../game/src/lualib/player/save_schema.lua)。
+   - 玩家存档结构由 `server/game/schema/*.proto` 独立维护（与客户端通信协议 `proto/` 解耦），在镜像构建阶段由 `mongodb-orm` 自带工具离线生成 `save_schema.lua`（不入仓，发版时通过 `make -C server/game schema-release VERSION=<版本号>` 导出快照供兼容测试）。
    - `Player` 持有玩家顶层公共元数据根对象 `player.data`（`save_schema.PlayerSave`），每个声明 `Mod.schema` 的持久化模块各自持有独立的 ORM 根对象 `self.data`（无需在公共消息中集中登记所有模块），直接读写字段即自动标脏；纯运行时模块不声明 `schema`（`self.data == nil`）。文档顶层只读标识（`_id`、`player_id`、`_save_seq`）与唯一索引字段 `name` 独立于 `PlayerSave` 外维护。
 2. **单模块异常隔离与增量采集交接**：
    - `Agent` 负责定时存盘（首次上线错峰抖动，正常在线周期触发）与 `player:save()` 触发的即时异步存盘；先在 `keyed_queue` 内零让出逐个独立根对象通过 `xpcall` 两阶段异常安全提取独立 `$set`/`$unset` 快照，按 `modules.<mod>.` 前缀合并为一次 MongoDB 单文档更新并分配单玩家递增写序号 `_save_seq`，暂存 `pending_save`。
