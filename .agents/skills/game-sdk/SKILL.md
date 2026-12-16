@@ -25,8 +25,8 @@ metadata:
 
 ## 易混淆的入口与边界
 
-- **玩家模块与事件范本**：新增玩家模块直接对照 [demo.lua](../../../server/game/src/lualib/player/modules/demo.lua) 与事件常量 [events.lua](../../../server/game/src/lualib/player/events.lua)；持久化模块在 `server/game/schema/` 定义 `.proto`、运行 `make -C server/game schema` 生成 `save_schema.lua` 并声明 `Mod.schema` 直接操作 `self.data`；新增请求或配表校验须补对应单测。
+- **玩家模块与事件范本**：新增玩家模块直接对照 [demo.lua](../../../server/game/src/lualib/player/modules/demo.lua) 与事件常量 [events.lua](../../../server/game/src/lualib/player/events.lua)；持久化模块在 `server/game/schema/` 定义 `.proto`（镜像构建自动生成 `save_schema.lua`，不入仓）并声明 `Mod.schema` 直接操作 `self.data`；发版时执行 `make -C server/game schema-release VERSION=<版本号>` 留存兼容测试快照；新增请求或配表校验须补对应单测。
 - **离线投递分工**：离线奖励发一次普通邮件，绑定玩家档的发信及背包溢出在对应存档成功后只尝试一次，不设持久化发件箱或重投。业务源头防重复发奖，邮件附件原子认领；仅静默离线变更走 `game.inbox`。
 - **配表与校验范本**：参考 [data/demo.lua](../../../data/demo.lua) 与 [datacheck/demo.lua](../../../server/game/src/lualib/datacheck/demo.lua)；概率与权重配置严禁浮点数。
-- **静态门禁红线**：网络、文档与玩家模块修改核对 [静态门禁](scripts/check_game_sdk.py)。仅 `.http_client` 可用 `http.httpc`，公网 HTTPS/域名走 Sidecar；玩家模块禁直接调用 `.database`/`.redis`/`.http_client`/裸 `skynet.call`/裸 `skynet.sleep`/`os.time`/`print`/`mark_dirty`。
+- **静态门禁红线**：网络、文档与玩家模块修改核对 [静态门禁](scripts/check_game_sdk.py)。仅 `.http_client` 可用 `http.httpc`，公网 HTTPS/域名走 Sidecar；玩家模块禁直接调用 `.database`/`.redis`/`.http_client`/裸 `skynet.call`/裸 `skynet.sleep`/`os.time`/`print`/`mark_dirty`/`orm.clear_dirty`/`orm.commit_mongo`。
 - **文档与验收**：改动设计边界时同步更新对应主题手册（禁写行号与详尽配置表），新增 `game_sdk` 模块须登记到 `server/game_sdk/README.md` 与对应主题手册；验收范围见 [仓库规范](../../../AGENTS.md)。

@@ -59,6 +59,7 @@ REDIS_ADDR_RE = re.compile(r"""["']\.redis["']""")
 HTTP_CLIENT_ADDR_RE = re.compile(r"""["']\.http_client["']""")
 OS_TIME_RE = re.compile(r"\bos\.time\s*\(")
 MARK_DIRTY_RE = re.compile(r"\bmark_dirty\s*\(")
+ORM_INTERNAL_CALL_RE = re.compile(r"\borm\.(?:clear_dirty|commit_mongo)\s*\(")
 
 
 def rel_repo_str(path: Path) -> str:
@@ -310,6 +311,10 @@ def check_lua_source_redlines(rel_repo: str, raw_text: str, errors: list[str]) -
             if MARK_DIRTY_RE.search(code_line):
                 errors.append(
                     f"禁止在玩家模块内手动调用 mark_dirty()（已由 mongodb-orm 自动追踪 self.data 变更）: {rel_repo}:{lineno}: {raw_line}"
+                )
+            if ORM_INTERNAL_CALL_RE.search(code_line):
+                errors.append(
+                    f"禁止在玩家模块内调用 orm.clear_dirty / orm.commit_mongo（脏状态由存档框架统一管理）: {rel_repo}:{lineno}: {raw_line}"
                 )
             if REDIS_ADDR_RE.search(code_line):
                 errors.append(

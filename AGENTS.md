@@ -23,10 +23,11 @@ Talk to me ELI5 by default and go deeper if I ask.
   - 直接向 `@gate` 发送 `deliver` / `kick` 仅允许在 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/` 内使用；其余服务推送与踢人一律走 `game.push`，玩家模块内用 `self:send()`。
 - **玩家并发、过渡态忙守卫、定时器与持久化**：
   - 修改玩家状态一律在 `agent` 的按 `player_id` 分键串行队列（`keyed_queue`）内执行；登录、重连与宽限期卸载等含异步 IO 的过渡态必须采用 Lua 5.5 `<close>` 忙守卫 + 快速失败 `ErrorCode.BUSY`（可重试），绝不阻塞堆叠。
-  - `server/game/src/lualib/player/modules/` 玩家模块内**禁止**直接调用 `.database`、裸 `skynet.call`、`print(`、`os.time(` 或手动 `mark_dirty(`；持久化模块声明 `Mod.schema` 并直接修改各自独立 `mongodb-orm` 根对象 `self.data`，由框架按模块隔离采集字段级增量合并为一次玩家更新，经 `Agent` 调度、`Database` 顺序落库（单模块采集异常跳过该模块并严重告警，不阻断正常模块与关服；数据库故障期间由 `.database` 保留待写并退避重试，待写未排空前重登返回 `ErrorCode.BUSY`，关服排空落库后退出）。
+  - `server/game/src/lualib/player/modules/` 玩家模块内**禁止**直接调用 `.database`、裸 `skynet.call`、`print(`、`os.time(`、手动 `mark_dirty(` 或 `orm.clear_dirty` / `orm.commit_mongo`；持久化模块声明 `Mod.schema` 并直接修改各自独立 `mongodb-orm` 根对象 `self.data`，由框架按模块隔离采集字段级增量合并为一次玩家更新，经 `Agent` 调度、`Database` 顺序落库（单模块采集异常跳过该模块并严重告警，不阻断正常模块与关服；外部故障期间由 `.database` 保留待写并退避重试，待写未排空前重登返回 `ErrorCode.BUSY`，关服排空落库后退出；确定性写入失败时，审计原文后丢弃这一批并告警，不隔离，不阻断登录和关服）。
+  - **存档演进**：字段只加不删，不改类型，不改含义；确实要删或改，就写迁移，由兼容测试覆盖；发版时执行 `make -C server/game schema-release VERSION=<版本号>`；上线后版本只往前更新，不回退；存档里只放有上限的数据。
   - **定时器与协程挂起红线**：定时回调内禁止裸 `skynet.sleep`；玩家定时器原则上纯内存同步不让出；确需跨服务/外部 HTTP/DB 慢 IO 的操作必须放 `keyed_queue` 外执行，挂起唤醒后再入队并复查对象存活与定时器取消态；周期任务须防重入叠协程。
 - **[防御分级与人工处置](server/game_sdk/docs/reliability-and-defense-levels.md)**：先看能否删掉引入风险的步骤或直接快速失败，再决定加什么防御；同时结合错误后果与输入来源可信度定防御成本（客户端/公开 HTTP 严检；自有后台/可信第三方保契约、超时与资产/验签/防重；内部调用与已校验配表不层层重复校验），接入底层库前先确认已有保障。区分普通业务异常与单模块存盘采集异常（隔离跳过、留痕告警、正常保存其余变更且不阻断关服，禁止因框架重试重跑一次性业务）与底层持久化未接管/故障（未接管由 Agent 保留待交接增量，已接管由 Database 保留并在关服暂停退出直至排空）。守住不多发、不白领、不丢档、不卡死、不失控崩溃。允许展示偏差和可核实的漏发，优先复用部署约束、现有存档和日志。
-  - **L1 资产与存档**：先校验，后扣减或记领取凭证，再发放。扣费、发放和充值发货回调必须明确返回 `true` 才算成功；购买、消耗、发奖等执行异常或返回非 `true` 时立即停止并留痕，禁止自动回滚、退款或重发。客服核实缺口后在外部 GM 后台补偿。未交接或未落库的正常存档保留待写，绝不静默丢弃。
+  - **L1 资产与存档**：先校验，后扣减或记领取凭证，再发放。扣费、发放和充值发货回调必须明确返回 `true` 才算成功；购买、消耗、发奖等执行异常或返回非 `true` 时立即停止并留痕，禁止自动回滚、退款或重发。客服核实缺口后在外部 GM 后台补偿。未交接或未落库的正常存档保留待写，绝不静默丢弃（确定性写入失败除外，审计后丢弃）。
   - **L2 登录与会话**：允许重登和短暂时序差异。完整登录按 `LoginRes → ReadyReq → 全量同步 → 增量` 设计，就绪前视为未上线，重复 Ready 可重入。封号先写账号表再踢人，角色存档不得覆盖账号字段。
   - **L3 统计与展示**：允许近似和短暂缺失，缓存与队列有界。在线人数软上限配合令牌桶，不做精确占位或高频全服轮询。
 - **数据库与缓存分工原则（少用数据库，不在数据库中做业务逻辑）**：
@@ -44,7 +45,7 @@ Talk to me ELI5 by default and go deeper if I ask.
 - **配表、业务时间、文本合规与 BSON 安全**：
   - 每次读取配表必须即时调用 `game.datatable.get("<name>")`，**严禁**将返回表或子条目缓存在模块 upvalue 或长期对象字段中；配表热重载坚持按需局部重载，与起服共用同一套 `datacheck` 校验与二次处理；**概率与权重配置禁止浮点数，统一使用万分比整数**（`datacheck` 强断言整数）。
   - 业务时间一律通过 `game.clock.now()` / `now_ms()` 获取，禁止在玩家模块直接调用 `os.time()`（安全验签、TTL、UUID 等基础设施保持使用真实 `os.time()`）；开服时间按动态持久化配置管理（允许未设置起服）。
-  - **改名**：前置格式、外部敏感词、重名和改名卡校验。名字与扣卡复用同一玩家存档，唯一索引兜底，成功发事件。榜单、名片允许滞后。异常留痕可人工补卡，不阻断普通存档或重登。
+  - **改名**：前置校验格式、敏感词、重名和改名卡；扣卡后改 `data.name` 并调用 `player:save()`；普通索引查重，偶尔重名可以接受；成功后发事件。榜单、名片允许滞后；扣卡失败或异常留痕告警，交客服人工补卡。
   - 玩家存档由 `mongodb-orm` 在写入期自动完成类型/保留前缀（`__`）/BSON 键与字符串安全校验及整数键 Map / 空容器转换；非 ORM 持久化文档须满足 BSON 规则（整数键映射经 `game.bson_util.to_string_keys` / `to_int_keys` 转换，严禁稀疏数组与混合键表）。
 - **[分层文档与门禁同步](server/game_sdk/docs/docs-and-skills-guide.md)（面向人与 Agent 协作）**：`AGENTS.md` 只沉淀跨任务必守的铁律与红线（保持简短）；`SKILL.md` 与 `README.md` 只做按需导航与归属索引；`server/game_sdk/docs/*.md` 与 `proto/README.md` 聚焦**设计思想、契约边界、协作模式与踩坑经验**，**禁止出现源码行号、完整枚举副本或详尽配置默认值表**，具体参数、默认值与实现细节以源码、配表、`.proto` 和单测为唯一真源；能静态扫描的红线优先固化进 [check_game_sdk.py](.agents/skills/game-sdk/scripts/check_game_sdk.py) 随 `make -C server check` 强制拦阻。
 - **类与并发**：有状态对象使用 `require("class")()` 并在 `ctor` 显式声明全部字段，补齐具体 Sumneko 类型注释；按实体主键并发防重入须用 `skynet.queue` + `<close>` 守卫；严禁在 Skynet 服务内对子进程管道调用 `skynet.socket.bind`（见底座 [SB-004](server/skynet_base/LESSONS.md#sb-004)）。

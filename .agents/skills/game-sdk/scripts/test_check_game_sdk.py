@@ -72,6 +72,33 @@ class PlayerModuleRedlineTests(unittest.TestCase):
         )
         self.assertEqual(errors, [])
 
+    def test_reject_orm_clear_dirty_and_commit_mongo_in_player_module(self):
+        for code in (
+            "function M:reset()\n    orm.clear_dirty(self.data)\nend\n",
+            "function M:save_now()\n    orm.commit_mongo(self.data)\nend\n",
+        ):
+            with self.subTest(code=code):
+                errors: list[str] = []
+                check_lua_source_redlines("server/game/src/lualib/player/modules/bag.lua", code, errors)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("orm.clear_dirty / orm.commit_mongo", errors[0])
+
+    def test_allow_orm_internal_calls_in_framework_or_comments(self):
+        errors: list[str] = []
+        check_lua_source_redlines(
+            "server/game/src/lualib/player/modules/bag.lua",
+            "-- 禁止 orm.clear_dirty(self.data) 与 orm.commit_mongo(self.data)\nlocal x = 1\n",
+            errors,
+        )
+        self.assertEqual(errors, [])
+
+        check_lua_source_redlines(
+            "server/game/src/lualib/player/player.lua",
+            "orm.clear_dirty(self.data)\norm.commit_mongo(self.data)\n",
+            errors,
+        )
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
