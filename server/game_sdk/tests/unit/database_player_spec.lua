@@ -749,6 +749,46 @@ describe("database.game player persistence resilience", function()
         assert.is_truthy(text:find('database_player_load_duration_seconds_count{service="database"}', 1, true))
     end)
 
+    it("save_player 与 load_player 耗时直方图按真实耗时落桶并累加 sum", function()
+        local env = make_db_env({
+            docs = {
+                ["100010"] = { player_id = "100010", _save_seq = 0, data = { gold = 1 } },
+            },
+        })
+        finally(function()
+            env.scope:restore()
+        end)
+
+        env.set_find_hook(function()
+            env.advance(5) -- 50ms
+        end)
+        env.set_mongo_handler(function()
+            env.advance(3) -- 30ms
+            return false
+        end)
+
+        local ctx = { source = 1, session = 1 }
+        assert.is_true(env.db:load_player(ctx, "100010").ok)
+        local save_job = env.spawn(function()
+            return env.db:save_player(ctx, "100010", 1, { ["$set"] = { ["data.gold"] = 2 } }, true)
+        end)
+        env.run_ready()
+        assert.is_true(save_job.done)
+        assert.is_true(save_job.value.ok)
+
+        local families = env.db:metrics("database")
+        local by_name = {}
+        for _, f in ipairs(families) do
+            by_name[f.name] = f
+        end
+        local load_s = by_name.database_player_load_duration_seconds.samples[1]
+        local write_s = by_name.database_player_write_duration_seconds.samples[1]
+        assert.are.equal(1, load_s.count)
+        assert.is_true(math.abs(load_s.sum - 0.05) < 1e-6)
+        assert.are.equal(1, write_s.count)
+        assert.is_true(math.abs(write_s.sum - 0.03) < 1e-6)
+    end)
+
     it("load_player 读盘后估算文档体积：超过 1MB 记警告，超过 4MB 上报告警且不阻塞登录", function()
         local env = make_db_env({
             docs = {

@@ -26,5 +26,5 @@ jobs:
         run: docker pull mongo:8.0
       - name: Build production images
         run: make -C server build
-      - name: Run format, SDK checks, unit and two-node integration tests
+      - name: Run format, SDK checks, monitoring rules, unit and two-node integration tests
         run: make -C server check

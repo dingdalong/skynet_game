@@ -1,12 +1,12 @@
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
 
-export BASE_IMAGE_MODE BASE_IMAGE_REGISTRY BASE_IMAGE_TAG BASE_IMAGE_PULL_ALWAYS OFFLINE BUILD_NETWORK BUILD_PLATFORM EXPORT_PLATFORM
+export BASE_IMAGE_MODE BASE_IMAGE_REGISTRY BASE_IMAGE_TAG BASE_IMAGE_PULL_ALWAYS OFFLINE BUILD_NETWORK BUILD_PLATFORM EXPORT_PLATFORM ENV_INCLUDE_MONITORING
 
 REPOSITORY := $(abspath ..)
 GIT_COMMON_DIR := $(shell dir="$$(git -C "$(REPOSITORY)" rev-parse --git-common-dir 2>/dev/null || true)"; if [ -n "$$dir" ]; then cd "$(REPOSITORY)" && cd "$$dir" 2>/dev/null && pwd -P; fi)
 EXTRA_GIT_MOUNT := $(if $(GIT_COMMON_DIR),$(if $(filter $(REPOSITORY) $(REPOSITORY)/%,$(GIT_COMMON_DIR)),,--mount "type=bind,src=$(GIT_COMMON_DIR),dst=$(GIT_COMMON_DIR),readonly"))
-ENV_IMAGE_ENV := BASE_IMAGE_MODE="$(BASE_IMAGE_MODE)" BASE_IMAGE_REGISTRY="$(BASE_IMAGE_REGISTRY)" BASE_IMAGE_TAG="$(BASE_IMAGE_TAG)" BASE_IMAGE_PULL_ALWAYS="$(BASE_IMAGE_PULL_ALWAYS)" OFFLINE="$(OFFLINE)" BUILD_PLATFORM="$(BUILD_PLATFORM)" EXPORT_PLATFORM="$(EXPORT_PLATFORM)"
+ENV_IMAGE_ENV := BASE_IMAGE_MODE="$(BASE_IMAGE_MODE)" BASE_IMAGE_REGISTRY="$(BASE_IMAGE_REGISTRY)" BASE_IMAGE_TAG="$(BASE_IMAGE_TAG)" BASE_IMAGE_PULL_ALWAYS="$(BASE_IMAGE_PULL_ALWAYS)" OFFLINE="$(OFFLINE)" BUILD_PLATFORM="$(BUILD_PLATFORM)" EXPORT_PLATFORM="$(EXPORT_PLATFORM)" ENV_INCLUDE_MONITORING="$(ENV_INCLUDE_MONITORING)"
 ENV_IMAGES := $(ENV_IMAGE_ENV) sh skynet_base/deploy/env-images.sh
 BASE_TAG := $(shell $(ENV_IMAGES) tag)
 FORMAT_IMAGE := $(shell $(ENV_IMAGES) image formatter)
@@ -44,7 +44,7 @@ help:
 		'  make build [APP_VERSION=X.Y.Z]           构建底座、游戏公共层及 gate / game 运行镜像（业务层零联网）' \
 		'  make check-basic                         格式检查、SDK 自检与全部离线单元测试' \
 		'  make test-integration                    运行双节点 WS + Protobuf + MongoDB 功能冒烟与故障演练' \
-		'  make check                               完整门禁（基础检查 + 集成冒烟，与 GitHub Actions CI 一致）' \
+		'  make check                               完整门禁（基础检查 + 监控配置/规则单测 + 集成冒烟，与 GitHub Actions CI 一致）' \
 		'  make release-check APP_VERSION=X.Y.Z     发版总门禁（防漏快照校验 + 全量 check + 构建并核验版本镜像）' \
 		'  make export-release APP_VERSION=X.Y.Z    构建并导出离线发版镜像归档（gate + game + 清单）' \
 		'  make export-env                          导出预制环境、测试 MongoDB/Redis 与监控镜像离线包（供无网内网开发）' \
@@ -52,7 +52,7 @@ help:
 		'  make monitor-up                          构建镜像并拉起本地监控栈与 gate/game/mongo/redis' \
 		'  make monitor-down                        停止并移除本地监控栈与游戏节点容器' \
 		'  make monitor-check                       离线校验底座与游戏监控配置、告警规则单测及看板 JSON' \
-		'  make console [NODE=game] [CMD="top"]     通过 skynet-console 连接本地节点执行诊断命令或进入 REPL' \
+		'  make console [NODE=game] [OPTS="-w 2"] [CMD="top"] 通过 skynet-console 连接本地节点执行诊断命令或进入 REPL' \
 		'  make dev-shell                           以离线 dev 容器打开交互式开发终端' \
 		'  make format                              格式化自有 Lua 与 proto 文件'
 
@@ -120,6 +120,7 @@ export-release:
 
 MONITOR_SECRETS_DIR := $(REPOSITORY)/build/monitoring
 NODE ?= game
+OPTS ?=
 CMD ?=
 
 monitor-up: build
@@ -130,10 +131,17 @@ monitor-up: build
 			if [ ! -s "$$target" ]; then \
 				od -An -N 24 -tx1 /dev/urandom | tr -d ' \n' > "$$target"; \
 				printf '\n' >> "$$target"; \
-				chmod 644 "$$target"; \
+				if [ "$$f" = "mongo.password" ]; then \
+					chmod 644 "$$target"; \
+				else \
+					chmod 600 "$$target"; \
+				fi; \
 			fi; \
 		done
-	@docker compose -f monitoring/compose.yaml up -d
+	@pull_flag=""; \
+		case "${OFFLINE:-0}" in 1|true|TRUE|yes|YES) pull_flag="--pull never" ;; esac; \
+		GATE_IMAGE="$(GATE_IMAGE)" GAME_IMAGE="$(GAME_IMAGE)" \
+			docker compose -f monitoring/compose.yaml up -d $$pull_flag
 	@printf '%s\n' \
 		'监控栈与游戏节点已启动：' \
 		'  Grafana:      http://127.0.0.1:3000  (admin / admin)' \
@@ -150,14 +158,18 @@ monitor-check:
 	@sh skynet_base/deploy/monitoring/check.sh monitoring
 
 console:
-	@CMD='$(subst ','\'',$(CMD))' sh -eu -c ' \
-		if [ -n "$$CMD" ]; then \
-			exec docker compose -f monitoring/compose.yaml exec -T "$(NODE)" \
+	@NODE='$(subst ','\'',$(NODE))' OPTS='$(subst ','\'',$(OPTS))' CMD='$(subst ','\'',$(CMD))' sh -eu -c ' \
+		if [ -n "$$CMD" ] && [ -z "$$OPTS" ]; then \
+			exec docker compose -f monitoring/compose.yaml exec -T "$$NODE" \
 				../skynet_base/3rd/skynet-console/bin/skynet-console "$$CMD"; \
+		elif [ -n "$$CMD" ]; then \
+			tty_flags="-T"; if [ -t 0 ] && [ -t 1 ]; then tty_flags="-it"; fi; \
+			exec docker compose -f monitoring/compose.yaml exec $$tty_flags "$$NODE" \
+				../skynet_base/3rd/skynet-console/bin/skynet-console $$OPTS -- "$$CMD"; \
 		else \
 			tty_flags="-i"; if [ -t 0 ] && [ -t 1 ]; then tty_flags="-it"; fi; \
-			exec docker compose -f monitoring/compose.yaml exec $$tty_flags "$(NODE)" \
-				../skynet_base/3rd/skynet-console/bin/skynet-console; \
+			exec docker compose -f monitoring/compose.yaml exec $$tty_flags "$$NODE" \
+				../skynet_base/3rd/skynet-console/bin/skynet-console $$OPTS; \
 		fi'
 
 dev-shell:

@@ -430,7 +430,14 @@
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": { "min": 0, "unit": "ops" },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": { "id": "byFrameRefID", "options": "C" },
+            "properties": [
+              { "id": "unit", "value": "short" }
+            ]
+          }
+        ]
       },
       "gridPos": { "h": 7, "w": 12, "x": 12, "y": 33 },
       "id": 20,
@@ -478,7 +485,7 @@
       "targets": [
         {
           "datasource": { "type": "loki", "uid": "loki" },
-          "expr": "{compose_service=~\"game|gate\", kind=~\"alert|audit\"}",
+          "expr": "{compose_service=~\"$instance\", kind=~\"alert|audit\"}",
           "refId": "A"
         }
       ],

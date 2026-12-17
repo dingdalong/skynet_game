@@ -32,7 +32,7 @@ services:
           "CMD",
           "sh",
           "-c",
-          "test \"$(cat /proc/1/comm)\" = mongod && mongosh --quiet --eval 'quit(db.runCommand({ping:1}).ok ? 0 : 1)'",
+          "test \"$$(cat /proc/1/comm)\" = mongod && mongosh --quiet --eval 'quit(db.runCommand({ping:1}).ok ? 0 : 1)'",
         ]
       interval: 10s
       timeout: 5s

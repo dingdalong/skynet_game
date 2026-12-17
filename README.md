@@ -36,7 +36,7 @@ flowchart LR
 # 1. 递归拉取底座与 3rd 子模块
 git submodule update --init --recursive
 
-# 2. 运行完整验证门禁（格式检查、双层 SDK 自检、全部单元测试与双节点真实集成/故障测试）
+# 2. 运行完整验证门禁（格式检查、双层 SDK 自检、监控配置/规则单测、全部单元测试与双节点真实集成/故障测试）
 make -C server check
 
 # 3. 构建全部运行镜像（skynet-game-gate:local / skynet-game-game:local）
