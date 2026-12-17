@@ -27,6 +27,7 @@ flowchart LR
 | `server/game_sdk` | 第 2 层：游戏领域多节点公共层（协议路由、玩法基础包、商业化风控、配表/收件箱/GM/游戏库与运维 HTTP），模块索引见 [server/game_sdk/README.md](server/game_sdk/README.md) |
 | `server/gate` | 第 3 层：WebSocket 接入节点（`ws_gate` + `gate.session` + `admin`），承载连接防护、限流、保活与 `gate_boot` 隔离 |
 | `server/game` | 第 3 层：游戏逻辑节点（`login` + `agent×N` + `player` 模块体系 + `datacheck` + `database.game` + Redis 依赖 + 节点公共服务），按 `player_id` 串行队列执行业务与增量存盘 |
+| `server/monitoring` | 本地开发监控编排（`include` 底座中心栈与 Alloy 采集端 + `mongo`/`redis`/`game`/`gate`）、游戏告警规则/单测与游戏总览 Grafana 看板（接入说明见 [gm-admin-and-metrics.md](server/game_sdk/docs/gm-admin-and-metrics.md) 与底座 [monitoring.md](server/skynet_base/docs/monitoring.md)） |
 | `server/tests` | 隔离 MongoDB / Redis 容器 + 真实 `game` / `gate` 双节点集成冒烟与故障演练测试套件（容器镜像版本见 [server/makefile](server/makefile)） |
 
 ## 快速开始
@@ -48,11 +49,15 @@ make -C server build
 | --- | --- |
 | `make -C server check-basic` | 自动格式化变更、格式检查、双层 SDK 自检与 `game_sdk` / `gate` / `game` 全部单测 |
 | `make -C server test-integration` | 启动隔离 MongoDB / Redis 容器并运行真实双节点 WebSocket + Protobuf 集成冒烟与故障演练 |
-| `make -C server check` | 完整门禁（基础检查 + 全部真实集成测试，与 GitHub Actions `Server CI` 一致） |
+| `make -C server check` | 完整门禁（基础检查 + 监控规则/配置校验 + 全部真实集成测试，与 GitHub Actions `Server CI` 一致） |
 | `make -C server build` | 构建底座、`game_sdk`、`gate` 与 `game` 运行镜像（同 tag 底座本机自动跨项目复用，业务层强制 `--network=none`；可传 `APP_VERSION=X.Y.Z` 注入发版号） |
+| `make -C server monitor-up` | 构建镜像、自动生成本地开发密钥到 `build/monitoring/` 并拉起本地监控栈与 `gate`/`game`/`mongo`/`redis` |
+| `make -C server monitor-down` | 停止并移除本地监控栈与游戏节点容器 |
+| `make -C server monitor-check` | 容器内 `--network none` 校验底座与游戏 Prometheus/Alertmanager/Loki/Alloy 配置、规则单测及看板 JSON |
+| `make -C server console NODE=game CMD="top"` | 通过 `skynet-console` 连接本地节点执行现场诊断命令（如 `top`/`diagnose`/`task .agent_1`）或进入 REPL（排查手册见 [diagnostics.md](server/skynet_base/docs/diagnostics.md)） |
 | `make -C server release-check APP_VERSION=X.Y.Z` | 发版总门禁（防漏存档快照校验 `schema-release-check` + 全量 `check` + 构建并核验带版本号镜像，供 `vX.Y.Z` tag CI 或任意打包机调用） |
 | `make -C server export-release APP_VERSION=X.Y.Z` | 构建并导出 `gate` + `game` 离线发版镜像归档与清单（输出到 `build/`） |
-| `make -C server export-env` | 将底座预制环境与测试容器镜像打包为离线归档（可选环境变量见 [server/makefile](server/makefile)） |
+| `make -C server export-env` | 将底座预制环境、测试 MongoDB/Redis 与监控栈镜像打包为离线归档（可选环境变量见 [server/makefile](server/makefile)） |
 | `make -C server import-env` | 在无网内网导入离线环境包，随后可带 `OFFLINE=1` 全程断网执行 `build` / `check` / `format` |
 | `make -C server dev-shell` | 以离线 `dev` 容器打开交互式开发终端 |
 | `make -C server format SCOPE=all` | 格式化全部自有 Lua 与 `.proto` 文件 |

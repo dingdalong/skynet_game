@@ -13,7 +13,8 @@
 | 客户端协议契约 | 16B 固定帧头、FNV-1a ID、`ErrorCode` 号段、重连与上行幂等、Skynet WS 子协议约束 | [proto/README.md](../../proto/README.md) |
 | 协议、路由推送与网关接入 | `game.protocol` / `game.error` / `game.route` / `game.push` / `game.player_call` 与 `ws_gate` | [protocol-and-push.md](docs/protocol-and-push.md) |
 | 玩家体系、ORM 存档与故障排空 | `game.config` / `auth` / `id` / `clock` / `calendar` / `bson_util`、`mongodb-orm`、`database.game`（顺序写入/故障重试/重登 `BUSY`/关服排空）、`login` + `agent×N`、`player` 模块与 `<close>` 忙守卫 | [player-and-modules.md](docs/player-and-modules.md) |
-| GM、管理 HTTP、审计与指标 | `admin` HTTP、`game.signed_request`、GM 分层与 `GmReq` 隔离、`game.audit` 与 O(1) 有界指标 | [gm-admin-and-metrics.md](docs/gm-admin-and-metrics.md) |
+| GM、管理 HTTP、审计与监控指标 | `admin` HTTP、`game.signed_request`、GM 分层与 `GmReq` 隔离、`game.audit`、直方图/有界指标与监控栈接入 | [gm-admin-and-metrics.md](docs/gm-admin-and-metrics.md) |
+| 底座通用监控栈与现场排障 | 三层观测（机器/Docker、Skynet、业务）、Alloy 自动发现、日志保留与 `skynet-console` 排障流程 | [monitoring.md](../skynet_base/docs/monitoring.md) · [diagnostics.md](../skynet_base/docs/diagnostics.md) |
 | 配表热载与离线收件箱 | `game.datatable`（两段式跨表 `datacheck` + `sharetable` + `multicast`）与 `game.inbox`（`pending_ops` 至多一次原子认领） | [datatable-and-inbox.md](docs/datatable-and-inbox.md) |
 | 玩法核心基础包 | `game.uuid` / `quota` / `cooldown` / `server_meta` / `condition` / `item_util` / `drop` / `mail` / `economy` / `alert` 与 `.uuid_mgr` / `.mail` / `.alert` | [gameplay-core.md](docs/gameplay-core.md) |
 | 出站 HTTP、商业化与风控 | `.http_client`（SB-005 Sidecar 代理）、`game.payment`（验签与防重账本）、`game.text`（`lua-utf8` + 外部敏感词）、`game.name_registry` 与 `game.profile_cache` | [external-and-commerce.md](docs/external-and-commerce.md) |

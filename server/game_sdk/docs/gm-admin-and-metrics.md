@@ -1,6 +1,6 @@
 # GM 控制台、管理 HTTP 服务、审计日志与监控指标
 
-本手册说明 `admin` 运维 HTTP 服务的暴露边界、`game.signed_request` 签名规范、GM 命令分层与 `GmReq` 权限隔离、`game.audit` 审计规范，以及 O(1) 有界基数监控指标设计。底座 HTTP 与 Prometheus 渲染细节见 [http-and-metrics.md](../../skynet_base/docs/http-and-metrics.md)，端口与超时配置见各节点 `etc/cfg/common.lua` 与 `schema.lua`。
+本手册说明 `admin` 运维 HTTP 服务的暴露边界、`game.signed_request` 签名规范、GM 命令分层与 `GmReq` 权限隔离、`game.audit` 审计规范，以及 O(1) 有界基数监控指标与游戏监控接入流程。底座 HTTP 与 Prometheus 渲染细节见 [http-and-metrics.md](../../skynet_base/docs/http-and-metrics.md)，三层通用监控栈与接入约定见 [monitoring.md](../../skynet_base/docs/monitoring.md)，现场排障手册见 [diagnostics.md](../../skynet_base/docs/diagnostics.md)，端口与超时配置见各节点 `etc/cfg/common.lua` 与 `schema.lua`。
 
 ## 能力与源码入口
 
@@ -18,7 +18,7 @@
 
 ## 一、`admin` HTTP 服务与暴露边界
 
-- **仅内网回环暴露**：每个节点启动独立 `.admin` 服务，默认仅绑定回环地址，不面向公网暴露。`gate` 仅挂载 `GET /healthz` 与 `GET /metrics`；`game` 额外挂载签名 `POST /gm/:command` 并转发至 `.login:gm_execute`。
+- **仅内网或回环暴露**：每个节点启动独立 `.admin` 服务，默认仅绑定回环地址，不面向公网暴露。在 Docker 容器部署时，可通过 `GATE_ADMIN_HOST` / `GAME_ADMIN_HOST` 将容器内监听地址设为 `0.0.0.0`，供同宿主机 Alloy 经容器内网 IP 抓取 `/metrics`，**严禁将 admin 端口映射到宿主机或公网**。`gate` 仅挂载 `GET /healthz` 与 `GET /metrics`；`game` 额外挂载签名 `POST /gm/:command` 并转发至 `.login:gm_execute`。
 - **入站请求体保护**：底层复用了底座 `helper.http_server` 与 Skynet 原生 `httpd.read_request` 的接收期请求体大小限制（超限直接返回 `413`）及读超时保护，GM 接口仅接受 JSON Object 或空体。具体 HTTP 状态码映射以 [admin/init.lua](../src/service/admin/init.lua) 为准。
 
 ---
@@ -77,10 +77,19 @@ SHA256_HEX(BODY)
 
 ---
 
-## 五、O(1) 有界基数监控指标与 `/metrics` 单飞保护
+## 五、O(1) 有界基数监控指标、直方图与监控栈接入
 
 - **`/metrics` 防打爆保护**：`admin` 对 Prometheus 抓取结果做短周期缓存，缓存过期期间的并发抓取通过**单飞合并（Single-Flight）**共享同一次带超时透传的 `.main:metrics` 采集，底座 `Node:metrics` 自动跳过 `.admin` 防自调用死锁，采集失败返回 `503`。
-- **热路径与基数铁律**：
+- **热路径、直方图与基数铁律**：
   - 所有业务指标在热路径只做 O(1) 内存计数，`metrics()` 钩子绝不让出；
-  - **所有标签严格限定为有界枚举集合**（如 `service`、已注册消息名、`ErrorCode` 名称、`status = "ok" | "fail"`），**严禁将 `player_id`、`account`、`session_id` 或 `ip` 等无界高基数字段放入标签**。
+  - 延迟分布使用底座 `helper.metrics` 的 `histogram`：热路径通过 `Metrics.new_histogram()` 与 `Metrics.observe(state, sec)` 零分配累加，采集时经 `reg:set_histogram(name, labels, state)` 导出，并保持同一指标族桶边界一致、禁用保留标签名 `le`；
+  - **所有标签严格限定为有界枚举集合**（如 `service`、已注册消息名、`ErrorCode` 名称、`status = "ok" | "fail"`），**严禁将 `player_id`、`account`、`session_id` 或 `ip` 等无界高基数字段放入标签**。直方图会按桶数放大时间序列，更应克制标签维度（例如仅按已注册消息名区分或无额外业务标签）。
   - 各服务暴露的具体指标名称以 `ws_gate`、`login`、`agent`、`database`、`uuid_mgr`、`mail`、`alert`、`http_client` 源码中的 `metrics()` 实现为准。
+- **Docker 内 admin 绑定与自动发现标签约定**：
+  - 容器内节点通过 `GATE_ADMIN_HOST=0.0.0.0` / `GAME_ADMIN_HOST=0.0.0.0` 仅向容器网络暴露 admin HTTP，**绝不在 compose 或生产编排中映射 admin 端口到宿主机或公网**；
+  - 容器按底座 [monitoring.md](../../skynet_base/docs/monitoring.md) 约定打上 `skynet.metrics.port`（必填）、`skynet.metrics.path`（可选）与 `skynet.node`（可选）标签，由同机 Alloy 自动发现并经容器内网 IP 抓取，具体编排见 [server/monitoring/compose.yaml](../../monitoring/compose.yaml)。
+- **新增业务指标到看板与告警的流程**：
+  1. 在目标服务的 `metrics()` 钩子新增有界 `counter`/`gauge`/`histogram` 指标，并补齐对应单测；
+  2. 在 `server/monitoring/grafana/dashboards/game-overview.json`（或同目录新看板）补充对应面板（数据源引用预置 UID `prometheus` / `loki`）；
+  3. 若需告警，在 `server/monitoring/prometheus/rules/game.yml` 新增规则，并在 `server/monitoring/prometheus/tests/game.test.yml` 补齐 `promtool` 规则单测；
+  4. 运行 `make -C server monitor-check`（已纳入 `make -C server check`）离线校验配置、规则单测与看板 JSON。
