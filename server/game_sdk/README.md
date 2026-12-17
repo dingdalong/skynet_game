@@ -4,10 +4,11 @@
 
 ## 专题手册导航
 
-设计评审先读[防御分级与人工处置](docs/reliability-and-defense-levels.md)。客户端接入参考 [Ready 就绪设计](docs/protocol-and-push.md#ready-flow)，充值接入参考[外部 GM 后台职责](docs/external-and-commerce.md#gm-payment)。
+了解全局架构与多机部署先读[系统架构与部署运维指南](docs/architecture-and-deployment.md)，设计评审先读[防御分级与人工处置](docs/reliability-and-defense-levels.md)；客户端接入见 [Ready 就绪设计](docs/protocol-and-push.md#ready-flow)，充值接入见[外部 GM 后台职责](docs/external-and-commerce.md#gm-payment)。
 
 | 主题 | 涵盖内容 | 手册 |
 | --- | --- | --- |
+| 系统架构与部署运维 | 三层代码与镜像继承、运行时全景图、多机拓扑与端口红线、发版/离线交付与启停排障主线 | [architecture-and-deployment.md](docs/architecture-and-deployment.md) |
 | 防御分级与务实容错规范 | L1/L2/L3、输入可信度分级、经济异常不自动回滚、人工核账、数据库克制 | [reliability-and-defense-levels.md](docs/reliability-and-defense-levels.md) |
 | 文档、Skill 与门禁编写规范 | 四级文档分工、外部契约与内部实现界限、禁行号/配置表与提交自检 | [docs-and-skills-guide.md](docs/docs-and-skills-guide.md) |
 | 客户端协议契约 | 16B 固定帧头、FNV-1a ID、`ErrorCode` 号段、重连与上行幂等、Skynet WS 子协议约束 | [proto/README.md](../../proto/README.md) |
@@ -72,6 +73,4 @@ make -C server/game_sdk dev-image  # 构建 skynet-game-sdk-dev:local
 make -C server/game_sdk test       # 运行游戏公共层单元测试
 ```
 
-## 分层预制环境扩展约定
-
-当前 `game_sdk` 零额外系统依赖，直接继承 `skynet_base` 预制环境镜像（`BASE_RUNTIME_IMAGE` / `BASE_DEV_IMAGE`）。后续若需引入游戏专属系统包或第三方 C 库，在 `server/env/Dockerfile` 中继承 `skynet-base-*` 冻结外部下载，并保持 `game_sdk` 及所有业务节点构建强制 `BUILD_NETWORK=none`。
+> 分层镜像继承、预制环境扩展约定与离线交付流程统一见 [architecture-and-deployment.md](docs/architecture-and-deployment.md)。

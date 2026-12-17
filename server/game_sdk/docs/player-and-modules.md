@@ -90,7 +90,7 @@ flowchart LR
    - **故障保障边界**：Database 待写队列保存在进程内存中，覆盖正常运行、正常下线、正常关服与 MongoDB 瞬态断连恢复，依赖确定性路由保证同玩家唯一写入归属；进程意外崩溃仍可能丢失尚未落盘的内存变更。
 5. **存档演进规范、整服发版号与自动兼容测试**：
    - 字段只加不删、不改类型、不改含义；确实需要删除或改造结构时编写迁移，并由 `save_compat_spec.lua` 自动兼容测试覆盖（对所有已发布快照及当前协议生成满字段与空存档，验证 `Player:load`、无冲突路径落盘与二次重载一致）。
-   - 整服 `gate` / `game` 共用同一发版号：仓库内 `server/VERSION` 保持开发默认占位不动，避免分支合并冲突；正式发版在发版分支按需执行 `make -C server/game schema-release VERSION=<X.Y.Z>`（导出 `.proto` 与元信息快照至 `server/game/tests/schema_releases/<X.Y.Z>/`，无变化自动跳过且不打入运行镜像），随后打 `vX.Y.Z` tag 或运行 `make -C server release-check APP_VERSION=<X.Y.Z>` 完成防漏快照校验（`schema-release-check`）、全量门禁与构建期版本号注入；需要离线分发时可执行 `make -C server export-release APP_VERSION=<X.Y.Z>`。上线后版本只往前演进，不回退；存档内仅存放有界数据。
+   - 整服 `gate` / `game` 共用同一发版号：仓库内 `server/VERSION` 保持开发默认占位不动，避免分支合并冲突；正式发版在发版分支按需执行 `make -C server/game schema-release VERSION=<X.Y.Z>`（导出 `.proto` 与元信息快照至 `server/game/tests/schema_releases/<X.Y.Z>/`，无变化自动跳过且不打入运行镜像），完整发版与离线交付步骤见 [architecture-and-deployment.md](architecture-and-deployment.md)。上线后版本只往前演进，不回退；存档内仅存放有界数据。
 
 ---
 

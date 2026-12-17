@@ -11,7 +11,9 @@ metadata:
 
 | 你要做什么 | 按需查阅 |
 | --- | --- |
+| 全景架构、多机部署拓扑、端口暴露边界、发版/离线交付与启停运维 | [architecture-and-deployment.md](../../../server/game_sdk/docs/architecture-and-deployment.md) |
 | 通用 Skynet 节点/服务/RPC/热修/配置/数据库/Redis/集群/`helper/*` | [skynet-base Skill](../../../server/skynet_base/.agents/skills/skynet-base/SKILL.md) 与 `server/skynet_base/docs/` |
+| 三层监控栈部署接入（Alloy/Prometheus/Loki/Grafana）与 `skynet-console` 现场排障 | [monitoring.md](../../../server/skynet_base/docs/monitoring.md) · [diagnostics.md](../../../server/skynet_base/docs/diagnostics.md) |
 | 架构评审、容错取舍、防御分级（L1/L2/L3）、输入可信度与反过度防御自查 | [reliability-and-defense-levels.md](../../../server/game_sdk/docs/reliability-and-defense-levels.md) |
 | 新增或整理文档、Skill、协议契约与静态门禁规则 | [docs-and-skills-guide.md](../../../server/game_sdk/docs/docs-and-skills-guide.md) · 精简时保留契约，依据源码或测试核实行为保证 |
 | 客户端线协议契约（16B 帧头、FNV-1a ID、`ErrorCode` 号段、重连补帧、上行幂等、WS 子协议怪癖） | [proto/README.md](../../../proto/README.md) · [proto/schema.proto](../../../proto/schema.proto) |
