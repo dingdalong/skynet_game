@@ -88,6 +88,8 @@ local LOADING_GUARD_MT = {
 ---@field pending_batch_count integer 待写增量批次数
 ---@field pending_bytes integer 待写数据估算总字节数
 ---@field write_failures { recoverable: integer, deterministic: integer, rejected: integer }
+---@field player_write_duration helper.HistogramState
+---@field player_load_duration helper.HistogramState
 ---@field max_pending_players integer
 ---@field max_pending_batches integer
 ---@field max_pending_bytes integer
@@ -245,6 +247,37 @@ local function await_waiter(waiter, timeout_sec)
     end
 end
 
+---@return integer
+---@return number
+local function clock_start()
+    if type(skynet.hpc) == "function" then
+        return skynet.hpc(), 1e9
+    end
+    if type(skynet.now) == "function" then
+        return skynet.now(), 100
+    end
+    return 0, 1
+end
+
+---@param started integer
+---@param scale number
+---@return number
+local function clock_elapsed(started, scale)
+    local now
+    if scale == 1e9 and type(skynet.hpc) == "function" then
+        now = skynet.hpc()
+    elseif scale == 100 and type(skynet.now) == "function" then
+        now = skynet.now()
+    else
+        return 0
+    end
+    local delta = now - started
+    if delta <= 0 then
+        return 0
+    end
+    return delta / scale
+end
+
 function Database:ctor()
     Base.ctor(self)
     self.enforce_known_collections = false
@@ -258,6 +291,8 @@ function Database:ctor()
         deterministic = 0,
         rejected = 0,
     }
+    self.player_write_duration = Metrics.new_histogram()
+    self.player_load_duration = Metrics.new_histogram()
     self.max_pending_players = DEFAULT_MAX_PENDING_PLAYERS
     self.max_pending_batches = DEFAULT_MAX_PENDING_BATCHES
     self.max_pending_bytes = DEFAULT_MAX_PENDING_BYTES
@@ -558,7 +593,9 @@ function Database:load_player(context, player_id)
     local _load_guard <close> = setmetatable({ db = self, player_id = player_id, token = token }, LOADING_GUARD_MT)
     local _ = _load_guard
 
+    local started, scale = clock_start()
     local ok_find, doc = pcall(self.find_one, self, context, "players", { player_id = player_id })
+    Metrics.observe(self.player_load_duration, clock_elapsed(started, scale))
     if not ok_find then
         return {
             ok = false,
@@ -628,6 +665,7 @@ function Database:_execute_player_batch(batch)
     end
 
     batch.attempts = batch.attempts + 1
+    local started, scale = clock_start()
     local ok_cmd, reply = pcall(
         self.db.runCommand,
         self.db,
@@ -638,6 +676,7 @@ function Database:_execute_player_batch(batch)
         "writeConcern",
         WRITE_CONCERN
     )
+    Metrics.observe(self.player_write_duration, clock_elapsed(started, scale))
     if not ok_cmd then
         return "recoverable", tostring(reply), nil
     end
@@ -967,6 +1006,16 @@ function Database:metrics(service_label)
         "Wait time in seconds of the oldest pending player write batch"
     )
     reg:define("database_write_failures_total", "counter", "Total player write failures by kind")
+    reg:define(
+        "database_player_write_duration_seconds",
+        "histogram",
+        "Duration in seconds of MongoDB player batch write operations"
+    )
+    reg:define(
+        "database_player_load_duration_seconds",
+        "histogram",
+        "Duration in seconds of MongoDB player load operations"
+    )
 
     local oldest_wait = self:_collect_pending_summary()
     reg:set("database_pending_players", nil, self.pending_player_count)
@@ -976,6 +1025,8 @@ function Database:metrics(service_label)
     reg:inc("database_write_failures_total", { kind = "recoverable" }, self.write_failures.recoverable)
     reg:inc("database_write_failures_total", { kind = "deterministic" }, self.write_failures.deterministic)
     reg:inc("database_write_failures_total", { kind = "rejected" }, self.write_failures.rejected)
+    reg:set_histogram("database_player_write_duration_seconds", nil, self.player_write_duration)
+    reg:set_histogram("database_player_load_duration_seconds", nil, self.player_load_duration)
     return reg:export()
 end
 

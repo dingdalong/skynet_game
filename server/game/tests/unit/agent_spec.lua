@@ -1586,7 +1586,8 @@ describe("agent service", function()
         assert.is_not_nil(by_name.agent_players_loaded)
         assert.is_not_nil(by_name.agent_requests_total)
         assert.is_not_nil(by_name.agent_request_errors_total)
-        assert.is_not_nil(by_name.agent_request_duration_seconds_sum)
+        assert.is_not_nil(by_name.agent_request_duration_seconds)
+        assert.are.equal("histogram", by_name.agent_request_duration_seconds.type)
         assert.is_not_nil(by_name.agent_pushes_total)
         assert.is_not_nil(by_name.agent_saves_total)
 
@@ -1612,20 +1613,28 @@ describe("agent service", function()
             ["__unknown__:NOT_FOUND"] = 2,
         }, err_counts)
 
-        -- 校验 agent_request_duration_seconds_sum 非零累加
+        -- 校验 agent_request_duration_seconds 直方图计数与耗时非零累加
         local dur_by_msg = {}
-        for _, s in ipairs(by_name.agent_request_duration_seconds_sum.samples) do
-            dur_by_msg[s.labels.msg] = s.value
+        local count_by_msg = {}
+        for _, s in ipairs(by_name.agent_request_duration_seconds.samples) do
+            dur_by_msg[s.labels.msg] = s.sum
+            count_by_msg[s.labels.msg] = s.count
         end
         assert.is_true(dur_by_msg.EchoReq > 0)
         assert.is_true(dur_by_msg.__unknown__ > 0)
+        assert.are.equal(2, count_by_msg.EchoReq)
+        assert.are.equal(2, count_by_msg.__unknown__)
 
         -- 校验 Prometheus 文本渲染有效且无未知 msg_id 泄漏
         local rendered = Metrics.render(families)
         assert.is_truthy(rendered:find("agent_players_online", 1, true))
         assert.is_truthy(rendered:find('agent_requests_total{msg="EchoReq"', 1, true))
         assert.is_truthy(rendered:find('agent_request_errors_total{code="DEMO_INVALID_TEXT",msg="EchoReq"', 1, true))
+        assert.is_truthy(rendered:find("# TYPE agent_request_duration_seconds histogram", 1, true))
+        assert.is_truthy(rendered:find(
+            'agent_request_duration_seconds_bucket{msg="EchoReq",service=".agent_1",le="+Inf"} 2', 1, true))
         assert.is_truthy(rendered:find("agent_request_duration_seconds_sum", 1, true))
+        assert.is_truthy(rendered:find("agent_request_duration_seconds_count", 1, true))
         assert.is_truthy(rendered:find("agent_pushes_total", 1, true))
         assert.is_truthy(rendered:find('agent_saves_total{service=".agent_1",status="ok"} 1', 1, true))
         assert.is_truthy(rendered:find('agent_saves_total{service=".agent_1",status="fail"} 1', 1, true))

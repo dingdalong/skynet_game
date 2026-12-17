@@ -723,7 +723,17 @@ describe("database.game player persistence resilience", function()
         assert.are.equal("capacity_limit", cap_rej.reason)
 
         env.advance(100)
+        local load_res = env.db:load_player(ctx, "100001")
+        assert.is_true(load_res.ok)
         local families = env.db:metrics("database")
+        local by_name = {}
+        for _, f in ipairs(families) do
+            by_name[f.name] = f
+        end
+        assert.are.equal("histogram", by_name.database_player_write_duration_seconds.type)
+        assert.are.equal("histogram", by_name.database_player_load_duration_seconds.type)
+        assert.is_true(by_name.database_player_write_duration_seconds.samples[1].count >= 1)
+        assert.is_true(by_name.database_player_load_duration_seconds.samples[1].count >= 1)
         local text = Metrics.render(families)
         assert.matches("database_pending_players", text)
         assert.matches("database_pending_batches", text)
@@ -733,6 +743,10 @@ describe("database.game player persistence resilience", function()
         assert.matches('database_write_failures_total{kind="recoverable",service="database"}', text)
         assert.matches('database_write_failures_total{kind="deterministic",service="database"}', text)
         assert.matches('database_write_failures_total{kind="rejected",service="database"}', text)
+        assert.is_truthy(text:find("# TYPE database_player_write_duration_seconds histogram", 1, true))
+        assert.is_truthy(text:find("# TYPE database_player_load_duration_seconds histogram", 1, true))
+        assert.is_truthy(text:find('database_player_write_duration_seconds_bucket{service="database",le="+Inf"}', 1, true))
+        assert.is_truthy(text:find('database_player_load_duration_seconds_count{service="database"}', 1, true))
     end)
 
     it("load_player 读盘后估算文档体积：超过 1MB 记警告，超过 4MB 上报告警且不阻塞登录", function()

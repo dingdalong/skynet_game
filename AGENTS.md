@@ -17,7 +17,7 @@ Talk to me ELI5 by default and go deeper if I ask.
 ## 编码与协作红线
 
 - 通用 Skynet 编码、目录归纳、热更新与 `SB-*` 避坑规范统一以 [skynet_base 底座文档](server/skynet_base/README.md) 与 [skynet-base Skill](server/skynet_base/.agents/skills/skynet-base/SKILL.md) 为准，配合本仓 [game-sdk Skill](.agents/skills/game-sdk/SKILL.md) 与 `server/game_sdk/docs/` 按需查阅。
-- **配置入口**：各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`；除 `etc/cfg/` 与 `game/config.lua` 外，禁止在业务代码中直接调用 `os.getenv` / `skynet.getenv`；生产环境严禁 `auth.mode = "dev"`、`gm.client_enabled = true` 或 `http_client.allow_unsafe_direct = true`。
+- **配置入口**：各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`；除 `etc/cfg/` 与 `game/config.lua` 外，禁止在业务代码中直接调用 `os.getenv` / `skynet.getenv`；生产环境严禁 `auth.mode = "dev"`、`gm.client_enabled = true` 或 `http_client.allow_unsafe_direct = true`；Docker 内可将 `GATE_ADMIN_HOST` / `GAME_ADMIN_HOST` 设为 `0.0.0.0` 供同机 Alloy 经容器内网 IP 抓取，**严禁将 admin 端口映射到宿主机或公网**。
 - **网关与推送通道隔离**：
   - `http.websocket` 仅允许在 `server/gate/src/` 内使用；
   - 直接向 `@gate` 发送 `deliver` / `kick` 仅允许在 `server/game/src/service/agent/` 与 `server/game/src/lualib/player/` 内使用；其余服务推送与踢人一律走 `game.push`，玩家模块内用 `self:send()`。

@@ -333,6 +333,7 @@ describe("gate node", function()
         assert.are.equal(65536, built.gate.ws.max_frame_bytes)
         assert.are.equal(5, built.gate.liveness.ping_interval_sec)
         assert.are.equal(3, built.gate.liveness.fail_threshold)
+        assert.are.equal("127.0.0.1", built.admin.host)
 
         local overridden = game_config.build(common, nil, schema, {
             admin = { port = 19991 },
@@ -346,6 +347,7 @@ describe("gate node", function()
         assert.are.equal("10.0.0.2:19002", overridden.cluster.peers.game)
 
         local env_map = {
+            GATE_ADMIN_HOST = "0.0.0.0",
             GATE_ADMIN_PORT = "19301",
             GATE_WS_HOST = "0.0.0.0",
             GATE_WS_PORT = "19110",
@@ -374,6 +376,7 @@ describe("gate node", function()
             end,
         }
         local parsed_env = schema.env(fake_loader)
+        assert.are.equal("0.0.0.0", parsed_env.admin.host)
         assert.are.equal(19301, parsed_env.admin.port)
         assert.is_true(parsed_env.gate.ws.trust_proxy)
         assert.are.equal(1024, parsed_env.gate.ws.max_connections)

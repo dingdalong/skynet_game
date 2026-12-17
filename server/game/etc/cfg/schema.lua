@@ -25,9 +25,11 @@ function Schema.env(loader)
         }
     end
 
+    local admin_host = loader.env("GAME_ADMIN_HOST")
     local admin_port = loader.env_number("GAME_ADMIN_PORT")
-    if admin_port ~= nil then
+    if admin_host ~= nil or admin_port ~= nil then
         env.admin = {
+            host = admin_host,
             port = admin_port,
         }
     end

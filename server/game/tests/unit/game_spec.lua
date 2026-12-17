@@ -147,6 +147,7 @@ describe("game config and main", function()
             CLUSTER_BIND_HOST = "0.0.0.0",
             GAME_CLUSTER_PORT = "29002",
             GATE_ADDR = "10.0.0.2:29001",
+            GAME_ADMIN_HOST = "0.0.0.0",
             GAME_ADMIN_PORT = "29202",
             GAME_SESSION_TIMEOUT_SEC = "15",
             GAME_SAVE_INTERVAL_SEC = "120",
@@ -176,6 +177,7 @@ describe("game config and main", function()
         assert.are.equal("0.0.0.0", env.cluster.bind_host)
         assert.are.equal(29002, env.cluster.port)
         assert.are.equal("10.0.0.2:29001", env.cluster.peers.gate)
+        assert.are.equal("0.0.0.0", env.admin.host)
         assert.are.equal(29202, env.admin.port)
         assert.are.equal(15, env.game.session_timeout_sec)
         assert.are.equal(120, env.game.save_interval_sec)

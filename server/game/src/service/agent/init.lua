@@ -59,7 +59,7 @@ local TIMER_CLOSE_WAIT_SEC = 5
 
 ---@class game.AgentRequestMetric
 ---@field count integer
----@field duration_seconds number
+---@field duration_hist helper.HistogramState
 
 ---@class game.AgentService
 ---@field new fun(self: game.AgentService): game.AgentService
@@ -321,11 +321,11 @@ function Agent:_record_request(msg_label, elapsed_seconds, err_code)
     self.requests_total = self.requests_total + 1
     local stat = self.request_metrics[msg_label]
     if not stat then
-        stat = { count = 0, duration_seconds = 0 }
+        stat = { count = 0, duration_hist = Metrics.new_histogram() }
         self.request_metrics[msg_label] = stat
     end
     stat.count = stat.count + 1
-    stat.duration_seconds = stat.duration_seconds + elapsed_seconds
+    Metrics.observe(stat.duration_hist, elapsed_seconds)
 
     if err_code ~= nil then
         local code_name = game_error.name(err_code)
@@ -2300,9 +2300,9 @@ function Agent:metrics(service_label)
     reg:define("agent_request_errors_total", "counter",
         "Total number of failed client requests by message and error code")
     reg:define(
-        "agent_request_duration_seconds_sum",
-        "counter",
-        "Total time spent handling client requests in seconds by message name"
+        "agent_request_duration_seconds",
+        "histogram",
+        "Client request handling duration in seconds by message name"
     )
     reg:define("agent_pushes_total", "counter", "Total number of push messages sent by this agent")
     reg:define("agent_saves_total", "counter", "Total number of player save attempts by status")
@@ -2311,7 +2311,7 @@ function Agent:metrics(service_label)
     reg:set("agent_players_loaded", nil, self.loaded_count)
     for msg_label, stat in pairs(self.request_metrics) do
         reg:inc("agent_requests_total", { msg = msg_label }, stat.count)
-        reg:inc("agent_request_duration_seconds_sum", { msg = msg_label }, stat.duration_seconds)
+        reg:set_histogram("agent_request_duration_seconds", { msg = msg_label }, stat.duration_hist)
     end
     for msg_label, by_code in pairs(self.request_error_counts) do
         for code_name, count in pairs(by_code) do

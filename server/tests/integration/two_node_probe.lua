@@ -118,7 +118,7 @@ local function verify_prometheus_metrics(body, required_metrics, label)
                     string.format("%s /metrics 出现重复 # TYPE 头: %s", label, type_name)
                 )
                 assert(
-                    type_kind == "counter" or type_kind == "gauge",
+                    type_kind == "counter" or type_kind == "gauge" or type_kind == "histogram",
                     string.format("%s /metrics 非法指标类型: %s=%s", label, type_name, tostring(type_kind))
                 )
                 seen_type[type_name] = type_kind
@@ -133,7 +133,13 @@ local function verify_prometheus_metrics(body, required_metrics, label)
     for i = 1, #required_metrics do
         local name = required_metrics[i]
         assert(seen_type[name] ~= nil, string.format("%s /metrics 缺少 # TYPE 定义: %s", label, name))
-        assert(seen_samples[name] == true, string.format("%s /metrics 缺少指标采样: %s", label, name))
+        if seen_type[name] == "histogram" then
+            assert(seen_samples[name .. "_bucket"] == true, string.format("%s /metrics 缺少直方图桶采样: %s", label, name))
+            assert(seen_samples[name .. "_sum"] == true, string.format("%s /metrics 缺少直方图 sum 采样: %s", label, name))
+            assert(seen_samples[name .. "_count"] == true, string.format("%s /metrics 缺少直方图 count 采样: %s", label, name))
+        else
+            assert(seen_samples[name] == true, string.format("%s /metrics 缺少指标采样: %s", label, name))
+        end
     end
 end
 
@@ -785,7 +791,7 @@ local function run_phase1(
             "agent_players_loaded",
             "agent_requests_total",
             "agent_request_errors_total",
-            "agent_request_duration_seconds_sum",
+            "agent_request_duration_seconds",
             "agent_pushes_total",
             "agent_saves_total",
             "database_pending_players",
@@ -793,6 +799,8 @@ local function run_phase1(
             "database_pending_bytes",
             "database_pending_oldest_wait_seconds",
             "database_write_failures_total",
+            "database_player_write_duration_seconds",
+            "database_player_load_duration_seconds",
             "uuid_allocated_total",
             "uuid_rpc_calls_total",
             "uuid_node_fix_id",
