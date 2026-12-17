@@ -1,0 +1,74 @@
+rule_files:
+  - ../rules/game.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'database_pending_oldest_wait_seconds{instance="game",service=".database"}'
+        values: '0 65 70 75 80'
+      - series: 'database_write_failures_total{instance="game",service=".database",kind="deterministic"}'
+        values: '0 0 1 1 1'
+      - series: 'database_write_failures_total{instance="game",service=".database",kind="recoverable"}'
+        values: '0 1 2 3 4'
+      - series: 'alert_sent_total{instance="game",service=".alert"}'
+        values: '0 0 2 2 2'
+      # SlowReq: 所有请求落在 (0.5, 1] 桶，p99 > 0.5s
+      - series: 'agent_request_duration_seconds_bucket{instance="game",service=".agent_1",msg="SlowReq",le="0.5"}'
+        values: '0x12'
+      - series: 'agent_request_duration_seconds_bucket{instance="game",service=".agent_1",msg="SlowReq",le="1"}'
+        values: '0+10x12'
+      - series: 'agent_request_duration_seconds_bucket{instance="game",service=".agent_1",msg="SlowReq",le="+Inf"}'
+        values: '0+10x12'
+      # FastReq: 所有请求落在 <= 0.05 桶，不触发告警
+      - series: 'agent_request_duration_seconds_bucket{instance="game",service=".agent_1",msg="FastReq",le="0.05"}'
+        values: '0+10x12'
+      - series: 'agent_request_duration_seconds_bucket{instance="game",service=".agent_1",msg="FastReq",le="0.5"}'
+        values: '0+10x12'
+      - series: 'agent_request_duration_seconds_bucket{instance="game",service=".agent_1",msg="FastReq",le="1"}'
+        values: '0+10x12'
+      - series: 'agent_request_duration_seconds_bucket{instance="game",service=".agent_1",msg="FastReq",le="+Inf"}'
+        values: '0+10x12'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: DatabaseWriteStuck
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: game
+              service: .database
+            exp_annotations:
+              summary: "玩家存档写入积压超时 (game)"
+              description: "节点 game 最老待写玩家存档已等待 75.0s（超过 60s 持续 1 分钟），请立即检查 MongoDB 连通性与磁盘状态。"
+      - eval_time: 3m
+        alertname: DatabaseDeterministicWriteFailure
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: game
+              service: .database
+              kind: deterministic
+            exp_annotations:
+              summary: "发生确定性玩家存档写入失败 (game)"
+              description: "节点 game 近 5 分钟出现确定性 MongoDB 写入失败（增量 1），失败批次已审计丢弃，请到 Loki 查询 [audit] 交客服核查。"
+      - eval_time: 3m
+        alertname: ErrorAlertLogged
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: game
+              service: .alert
+            exp_annotations:
+              summary: "游戏节点上报错误告警 (game)"
+              description: "节点 game 近 5 分钟触发了 .alert 错误告警（增量 2），请到 Loki 查询 {compose_service=\"game\", kind=\"alert\"}。"
+      - eval_time: 10m
+        alertname: PlayerRequestSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: game
+              msg: SlowReq
+            exp_annotations:
+              summary: "玩家请求 p99 耗时过高 (game SlowReq)"
+              description: "节点 game 消息 SlowReq 的 p99 延迟持续 5 分钟超过 0.5s（当前 0.995s）。"

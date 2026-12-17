@@ -35,6 +35,7 @@ DEV_IMAGE_DEP ?= dev-image
 .NOTPARALLEL:
 .PHONY: help base-images game-sdk-images build dev-image formatter-image \
 	export-env import-env export-release dev-shell \
+	monitor-up monitor-down monitor-check console \
 	test test-two-node test-fault test-integration check-basic check release-check \
 	format format-changed check-format
 
@@ -46,8 +47,12 @@ help:
 		'  make check                               完整门禁（基础检查 + 集成冒烟，与 GitHub Actions CI 一致）' \
 		'  make release-check APP_VERSION=X.Y.Z     发版总门禁（防漏快照校验 + 全量 check + 构建并核验版本镜像）' \
 		'  make export-release APP_VERSION=X.Y.Z    构建并导出离线发版镜像归档（gate + game + 清单）' \
-		'  make export-env                          导出预制环境与测试 MongoDB 离线包（供无网内网开发）' \
+		'  make export-env                          导出预制环境、测试 MongoDB/Redis 与监控镜像离线包（供无网内网开发）' \
 		'  make import-env                          在无网内网导入预制环境离线包' \
+		'  make monitor-up                          构建镜像并拉起本地监控栈与 gate/game/mongo/redis' \
+		'  make monitor-down                        停止并移除本地监控栈与游戏节点容器' \
+		'  make monitor-check                       离线校验底座与游戏监控配置、告警规则单测及看板 JSON' \
+		'  make console [NODE=game] [CMD="top"]     通过 skynet-console 连接本地节点执行诊断命令或进入 REPL' \
 		'  make dev-shell                           以离线 dev 容器打开交互式开发终端' \
 		'  make format                              格式化自有 Lua 与 proto 文件'
 
@@ -113,6 +118,48 @@ export-release:
 		mv -f "$$tmp_manifest" "$$manifest"; \
 		printf '已导出离线发版镜像包: %s\n清单文件: %s\n' "$(RELEASE_ARCHIVE)" "$$manifest"
 
+MONITOR_SECRETS_DIR := $(REPOSITORY)/build/monitoring
+NODE ?= game
+CMD ?=
+
+monitor-up: build
+	@mkdir -p "$(MONITOR_SECRETS_DIR)"
+	@set -eu; \
+		for f in mongo.password auth.secret admin.secret; do \
+			target="$(MONITOR_SECRETS_DIR)/$$f"; \
+			if [ ! -s "$$target" ]; then \
+				od -An -N 24 -tx1 /dev/urandom | tr -d ' \n' > "$$target"; \
+				printf '\n' >> "$$target"; \
+				chmod 644 "$$target"; \
+			fi; \
+		done
+	@docker compose -f monitoring/compose.yaml up -d
+	@printf '%s\n' \
+		'监控栈与游戏节点已启动：' \
+		'  Grafana:      http://127.0.0.1:3000  (admin / admin)' \
+		'  Prometheus:   http://127.0.0.1:9090' \
+		'  Alertmanager: http://127.0.0.1:9093' \
+		'  Loki:         http://127.0.0.1:3100' \
+		'  Gate WS:      ws://127.0.0.1:19100/ws' \
+		'  控制台示例:   make -C server console NODE=game CMD="top"'
+
+monitor-down:
+	@docker compose -f monitoring/compose.yaml down
+
+monitor-check:
+	@sh skynet_base/deploy/monitoring/check.sh monitoring
+
+console:
+	@CMD='$(subst ','\'',$(CMD))' sh -eu -c ' \
+		if [ -n "$$CMD" ]; then \
+			exec docker compose -f monitoring/compose.yaml exec -T "$(NODE)" \
+				../skynet_base/3rd/skynet-console/bin/skynet-console "$$CMD"; \
+		else \
+			tty_flags="-i"; if [ -t 0 ] && [ -t 1 ]; then tty_flags="-it"; fi; \
+			exec docker compose -f monitoring/compose.yaml exec $$tty_flags "$(NODE)" \
+				../skynet_base/3rd/skynet-console/bin/skynet-console; \
+		fi'
+
 dev-shell:
 	@$(MAKE) -C game_sdk dev-image
 	@tty_flags="-i"; if [ -t 0 ] && [ -t 1 ]; then tty_flags="-it"; fi; \
@@ -142,7 +189,7 @@ check-basic: format-changed check-format
 	@python3 "$(REPOSITORY)/.agents/skills/game-sdk/scripts/check_game_sdk.py"
 	@$(MAKE) test
 
-check: check-basic
+check: check-basic monitor-check
 	@$(MAKE) DEV_IMAGE_DEP= test-two-node
 	@$(MAKE) DEV_IMAGE_DEP= test-fault
 

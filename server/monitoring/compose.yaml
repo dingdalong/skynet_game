@@ -1,0 +1,139 @@
+include:
+  - path: ../skynet_base/deploy/monitoring/compose.center.yaml
+    env_file:
+      - ../skynet_base/deploy/monitoring/images.env
+      - ./monitoring.env
+  - path: ../skynet_base/deploy/monitoring/compose.agent.yaml
+    env_file:
+      - ../skynet_base/deploy/monitoring/images.env
+      - ./monitoring.env
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+services:
+  mongo:
+    image: ${MONGO_TEST_IMAGE:-mongo:8.0}
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/mongo.password
+    volumes:
+      - ../../build/monitoring/mongo.password:/run/secrets/mongo.password:ro
+      - mongo_data:/data/db
+    mem_limit: ${MONGO_MEM_LIMIT:-1g}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "sh",
+          "-c",
+          "test \"$(cat /proc/1/comm)\" = mongod && mongosh --quiet --eval 'quit(db.runCommand({ping:1}).ok ? 0 : 1)'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  redis:
+    image: ${REDIS_TEST_IMAGE:-redis:7.2}
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    mem_limit: ${REDIS_MEM_LIMIT:-256m}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  game:
+    image: ${GAME_IMAGE:-skynet-game-game:local}
+    init: true
+    environment:
+      GAME_ENV: dev
+      MONGO_HOST: mongo
+      MONGO_PORT: "27017"
+      MONGO_ROOT_PASSWORD_FILE: /run/secrets/mongo.password
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      AUTH_MODE: hmac
+      AUTH_SECRET_FILE: /run/secrets/auth.secret
+      ADMIN_SECRET_FILE: /run/secrets/admin.secret
+      GAME_ADMIN_HOST: 0.0.0.0
+      GAME_ADMIN_PORT: "19202"
+      CLUSTER_BIND_HOST: 0.0.0.0
+      GAME_CLUSTER_PORT: "19002"
+      GATE_ADDR: gate:19001
+      SKYNET_DEBUG_CONSOLE_PORT: "18002"
+    labels:
+      skynet.metrics.port: "19202"
+      skynet.metrics.path: "/metrics"
+      skynet.node: "game"
+    volumes:
+      - ../../data:/opt/skynet/data:ro
+      - ../../build/monitoring/mongo.password:/run/secrets/mongo.password:ro
+      - ../../build/monitoring/auth.secret:/run/secrets/auth.secret:ro
+      - ../../build/monitoring/admin.secret:/run/secrets/admin.secret:ro
+    mem_limit: ${GAME_MEM_LIMIT:-1g}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "../skynet_base/bin/lua", "../skynet_base/deploy/healthcheck.lua", "19202"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  gate:
+    image: ${GATE_IMAGE:-skynet-game-gate:local}
+    init: true
+    environment:
+      GAME_ENV: dev
+      ADMIN_SECRET_FILE: /run/secrets/admin.secret
+      GATE_ADMIN_HOST: 0.0.0.0
+      GATE_ADMIN_PORT: "19201"
+      CLUSTER_BIND_HOST: 0.0.0.0
+      GATE_CLUSTER_PORT: "19001"
+      GAME_ADDR: game:19002
+      GATE_WS_HOST: 0.0.0.0
+      GATE_WS_PORT: "19100"
+      GATE_WS_PATH: /ws
+      SKYNET_DEBUG_CONSOLE_PORT: "18001"
+    ports:
+      - "127.0.0.1:${GATE_WS_PORT:-19100}:19100"
+    labels:
+      skynet.metrics.port: "19201"
+      skynet.metrics.path: "/metrics"
+      skynet.node: "gate"
+    volumes:
+      - ../../data:/opt/skynet/data:ro
+      - ../../build/monitoring/admin.secret:/run/secrets/admin.secret:ro
+    mem_limit: ${GATE_MEM_LIMIT:-512m}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "../skynet_base/bin/lua", "../skynet_base/deploy/healthcheck.lua", "19201"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    depends_on:
+      game:
+        condition: service_healthy
+
+volumes:
+  mongo_data:
+  redis_data:
