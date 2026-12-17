@@ -124,7 +124,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | WebSocket 客户端入口 | `gate`（`.ws_gate`） | 公网（生产前置 TLS/LB 终结 `wss://`） | 入口限流、帧长/握手超时与连接上限保护 |
 | Skynet Cluster 节点互通 | `gate` / `game` | 仅受信任私网 / 安全组白名单 | 内网互信显式声明 `cluster.auth = "none"`，**严禁暴露公网**（见 [network.md](../../skynet_base/docs/network.md)） |
-| 运维 HTTP（`/healthz`、`/metrics`、`POST /gm/:cmd`） | `gate` / `game`（`.admin`） | 仅容器内网（供同机 Alloy 抓取）或受控私网 GM 网关 | 容器内可绑 `0.0.0.0`，**严禁将 admin 端口映射到宿主机或公网**（由 [check_game_sdk.py](../../../.agents/skills/game-sdk/scripts/check_game_sdk.py) 静态拦截）；GM 强制 HMAC 验签 |
+| 运维 HTTP（`/healthz`、`/metrics`、`POST /gm/:cmd`） | `gate` / `game`（`.admin`） | 仅容器内网（供同机 Alloy 抓取）或受控私网 GM 网关 | 容器内可绑 `0.0.0.0`，**严禁将 admin 端口映射到宿主机或公网，也禁止该服务使用 `network_mode: host`**（由底座 [check.sh](../../skynet_base/deploy/monitoring/check.sh) 基于展开后的 compose JSON 强制拦截）；GM 强制 HMAC 验签 |
 | 现场诊断控制台 | `gate` / `game`（`skynet_console`） | 仅容器内 `127.0.0.1` | 源码硬断言仅绑回环，不映射宿主机；经容器 `exec` 进入操作 |
 | 数据库与缓存 | `MongoDB` / `Redis` | 仅业务机可访问的内网段 | 启用认证密钥，绝不开放公网 |
 | 监控接收端口（`remote_write` / `Loki push`） | 监控中心 `Prometheus` / `Loki` | 仅允许各宿主机 Alloy 所在内网访问 | 默认只绑 `127.0.0.1`，多机部署通过 `CENTER_BIND_HOST`（或 `PROMETHEUS_BIND_HOST` / `LOKI_BIND_HOST`）改为内网 IP 并按安全组放行；未启用 Prometheus lifecycle 关闭接口 |
@@ -181,4 +181,5 @@ flowchart LR
 - **逻辑代码热修**：按底座控制文件机制触发受控文件热修，编码时遵守底座热修规范（详见 [patterns.md](../../skynet_base/docs/patterns.md)）。
 - **告警、日志与现场排查**：
   - 发现告警或指标异常时，先按三层看板（主机与容器 → Skynet 节点 → 游戏总览）定位层级，再进入目标容器使用 `skynet-console` 执行 `top`、`task`、`netstat`、`cmem` 或一次性 `diagnose` 留存工单现场；完整「症状 → 看板 → 命令」排查路径见 [diagnostics.md](../../skynet_base/docs/diagnostics.md)。
+  - **主动下线或改名节点**：由于 `TargetMissing` 回看 24 小时历史目标，主动下线或改名节点时请在 Alertmanager / Grafana 为对应 `instance` 添加 24 小时静默。
   - 涉及经济/邮件/支付/确定性存盘丢弃等 L1 异常，严禁依赖自动回滚或补发，统一结合 Loki `{kind="audit"}` 审计日志、存档与业务记录人工核账处置（见 [reliability-and-defense-levels.md](reliability-and-defense-levels.md) 与 [gm-admin-and-metrics.md](gm-admin-and-metrics.md)）。

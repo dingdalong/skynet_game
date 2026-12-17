@@ -145,7 +145,7 @@ monitor-up: build
 			docker compose -f monitoring/compose.yaml up -d $$pull_flag
 	@printf '%s\n' \
 		'监控栈与游戏节点已启动：' \
-		'  Grafana:      http://127.0.0.1:3000  (admin / 见 build/monitoring/grafana.password)' \
+		'  Grafana:      http://127.0.0.1:3000  (admin / 见 build/monitoring/grafana.password；旧卷口令不匹配时可删卷 docker volume rm monitoring_grafana_data 重建)' \
 		'  Prometheus:   http://127.0.0.1:9090' \
 		'  Alertmanager: http://127.0.0.1:9093' \
 		'  Loki:         http://127.0.0.1:3100' \

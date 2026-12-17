@@ -2,11 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_game_sdk import (
-    check_compose_admin_ports_text,
-    check_lua_source_redlines,
-    check_no_line_refs,
-)
+from check_game_sdk import check_lua_source_redlines, check_no_line_refs
 
 
 class LineReferenceTests(unittest.TestCase):
@@ -102,74 +98,6 @@ class PlayerModuleRedlineTests(unittest.TestCase):
             errors,
         )
         self.assertEqual(errors, [])
-
-
-class ComposeAdminPortRedlineTests(unittest.TestCase):
-    def test_allow_non_admin_ports_published(self):
-        compose = """
-services:
-  gate:
-    ports:
-      - "127.0.0.1:${GATE_WS_PORT:-19100}:19100"
-    labels:
-      skynet.metrics.port: "19201"
-  game:
-    labels:
-      - "skynet.metrics.port=19202"
-"""
-        errors: list[str] = []
-        check_compose_admin_ports_text("server/monitoring/compose.yaml", compose, errors)
-        self.assertEqual(errors, [])
-
-    def test_reject_published_admin_port_variants(self):
-        cases = [
-            """
-services:
-  game:
-    ports:
-      - "127.0.0.1:19202:19202"
-    labels:
-      skynet.metrics.port: "19202"
-""",
-            """
-services:
-  gate:
-    ports:
-      - "19201:19201/tcp"
-    labels:
-      - "skynet.metrics.port=19201"
-""",
-            """
-services:
-  game:
-    ports:
-      - target: 19202
-        published: 19202
-    labels:
-      skynet.metrics.port: "19202"
-""",
-            """
-services:
-  game:
-    ports:
-      - "${GAME_ADMIN_PORT:-19202}:19202"
-    labels:
-      skynet.metrics.port: "${GAME_ADMIN_PORT:-19202}"
-""",
-            """
-services:
-  game:
-    ports: ["19200-19205:19200-19205"]
-    labels:
-      skynet.metrics.port: "19202"
-""",
-        ]
-        for idx, compose in enumerate(cases):
-            with self.subTest(case=idx):
-                errors: list[str] = []
-                check_compose_admin_ports_text("server/monitoring/compose.yaml", compose, errors)
-                self.assertEqual(len(errors), 1)
-                self.assertIn("skynet.metrics.port", errors[0])
 
 
 if __name__ == "__main__":
