@@ -19,11 +19,252 @@
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
   "id": null,
-  "links": [],
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "dashboard",
+      "includeVars": false,
+      "keepTime": true,
+      "tags": ["skynet"],
+      "targetBlank": false,
+      "title": "监控看板",
+      "type": "dashboards"
+    },
+    {
+      "asDropdown": false,
+      "icon": "bolt",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false,
+      "title": "告警规则与状态",
+      "type": "link",
+      "url": "/alerting/list"
+    },
+    {
+      "asDropdown": false,
+      "icon": "doc",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false,
+      "title": "告警静默",
+      "type": "link",
+      "url": "/alerting/silences"
+    },
+    {
+      "asDropdown": false,
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false,
+      "title": "Loki 日志探索",
+      "type": "link",
+      "url": "/explore?schemaVersion=1&panes=%7B%22loki%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22expr%22%3A%22%7Bcompose_service%3D~%5C%22game%7Cgate%5C%22%7D%22%7D%5D%7D%7D"
+    }
+  ],
   "panels": [
     {
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "游戏实时概览",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "id": 101,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum(agent_players_online{instance=~\"$instance\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "在线玩家",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "id": 102,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum(gate_connections_active{instance=~\"$instance\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "活跃 WS 连接",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "id": 103,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum(increase(login_requests_total{instance=~\"$instance\"}[5m])) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "近 5m 登录请求",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 10 },
+              { "color": "red", "value": 100 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "id": 104,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum(database_pending_players{instance=~\"$instance\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "存盘待写玩家",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "id": 105,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum(increase(database_write_failures_total{instance=~\"$instance\"}[5m])) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "近 5m 存盘失败",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "id": 106,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "count(ALERTS{alertstate=\"firing\",host=~\"$host\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "触发中告警",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
       "id": 1,
       "title": "在线人数、连接数与网关吞吐",
       "type": "row"
@@ -34,7 +275,7 @@
         "defaults": { "min": 0, "unit": "short" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 1 },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 6 },
       "id": 2,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -63,7 +304,7 @@
         "defaults": { "min": 0, "unit": "short" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 1 },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 6 },
       "id": 3,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -86,7 +327,7 @@
         "defaults": { "min": 0, "unit": "ops" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 1 },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 6 },
       "id": 4,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -111,7 +352,7 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 8 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 13 },
       "id": 5,
       "title": "客户端请求量、延迟分布（p50 / p95 / p99）与错误",
       "type": "row"
@@ -119,10 +360,10 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
-        "defaults": { "min": 0, "unit": "ops" },
+        "defaults": { "min": 0, "noValue": "暂无客户端请求", "unit": "ops" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 9 },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 14 },
       "id": 6,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -142,10 +383,10 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
-        "defaults": { "min": 0, "unit": "s" },
+        "defaults": { "min": 0, "noValue": "暂无客户端请求", "unit": "s" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 10, "x": 8, "y": 9 },
+      "gridPos": { "h": 7, "w": 10, "x": 8, "y": 14 },
       "id": 7,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -177,10 +418,10 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
-        "defaults": { "min": 0, "unit": "ops" },
+        "defaults": { "min": 0, "noValue": "无业务错误", "unit": "ops" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 9 },
+      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 14 },
       "id": 8,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -199,7 +440,7 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 16 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 21 },
       "id": 9,
       "title": "登录、踢人原因与网关错误",
       "type": "row"
@@ -210,7 +451,7 @@
         "defaults": { "min": 0, "unit": "ops" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 17 },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 22 },
       "id": 10,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -230,10 +471,10 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
-        "defaults": { "min": 0, "unit": "ops" },
+        "defaults": { "min": 0, "noValue": "无踢人记录", "unit": "ops" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 17 },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 22 },
       "id": 11,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -253,10 +494,10 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
-        "defaults": { "min": 0, "unit": "ops" },
+        "defaults": { "min": 0, "noValue": "无协议错误", "unit": "ops" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 17 },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 22 },
       "id": 12,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -275,7 +516,7 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 29 },
       "id": 13,
       "title": "玩家存档持久化（积压 / 等待 / 失败 / 读写 p99）",
       "type": "row"
@@ -286,7 +527,7 @@
         "defaults": { "min": 0, "unit": "short" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 6, "x": 0, "y": 25 },
+      "gridPos": { "h": 7, "w": 6, "x": 0, "y": 30 },
       "id": 14,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -315,7 +556,7 @@
         "defaults": { "min": 0, "unit": "s" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 6, "x": 6, "y": 25 },
+      "gridPos": { "h": 7, "w": 6, "x": 6, "y": 30 },
       "id": 15,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -338,7 +579,7 @@
         "defaults": { "min": 0, "unit": "short" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 6, "x": 12, "y": 25 },
+      "gridPos": { "h": 7, "w": 6, "x": 12, "y": 30 },
       "id": 16,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -358,10 +599,10 @@
     {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
-        "defaults": { "min": 0, "unit": "s" },
+        "defaults": { "min": 0, "noValue": "暂无存档读写", "unit": "s" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 25 },
+      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 30 },
       "id": 17,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -386,9 +627,9 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 37 },
       "id": 18,
-      "title": "告警服务、出站 HTTP 与审计/告警日志",
+      "title": "告警服务、出站 HTTP 与游戏节点日志",
       "type": "row"
     },
     {
@@ -397,7 +638,7 @@
         "defaults": { "min": 0, "unit": "short" },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 33 },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 38 },
       "id": 19,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -439,7 +680,7 @@
           }
         ]
       },
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 33 },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 38 },
       "id": 20,
       "options": {
         "legend": { "displayMode": "list", "placement": "bottom" },
@@ -470,7 +711,7 @@
     },
     {
       "datasource": { "type": "loki", "uid": "loki" },
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 40 },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 45 },
       "id": 21,
       "options": {
         "dedupStrategy": "none",
@@ -485,17 +726,17 @@
       "targets": [
         {
           "datasource": { "type": "loki", "uid": "loki" },
-          "expr": "{instance=~\"$host\", kind=~\"alert|audit\"}",
+          "expr": "{instance=~\"$host\", compose_service=~\"$log_service\", kind=~\"$kind\"} |= \"$search\"",
           "refId": "A"
         }
       ],
-      "title": "游戏告警与审计日志流（Loki）",
+      "title": "游戏节点日志流（Loki，可按服务 / 分类 alert|audit|log / 关键字筛选）",
       "type": "logs"
     }
   ],
   "refresh": "15s",
   "schemaVersion": 39,
-  "tags": ["skynet-game", "game"],
+  "tags": ["skynet", "skynet-game", "game"],
   "templating": {
     "list": [
       {
@@ -529,6 +770,45 @@
         },
         "refresh": 2,
         "type": "query"
+      },
+      {
+        "allValue": "game|gate",
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "includeAll": true,
+        "label": "Log Service",
+        "multi": true,
+        "name": "log_service",
+        "options": [
+          { "selected": true, "text": "All", "value": "$__all" },
+          { "selected": false, "text": "game", "value": "game" },
+          { "selected": false, "text": "gate", "value": "gate" }
+        ],
+        "query": "game,gate",
+        "type": "custom"
+      },
+      {
+        "allValue": "log|alert|audit",
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "includeAll": true,
+        "label": "Log Kind",
+        "multi": true,
+        "name": "kind",
+        "options": [
+          { "selected": true, "text": "All", "value": "$__all" },
+          { "selected": false, "text": "log", "value": "log" },
+          { "selected": false, "text": "alert", "value": "alert" },
+          { "selected": false, "text": "audit", "value": "audit" }
+        ],
+        "query": "log,alert,audit",
+        "type": "custom"
+      },
+      {
+        "current": { "selected": false, "text": "", "value": "" },
+        "label": "Log Search",
+        "name": "search",
+        "options": [{ "selected": true, "text": "", "value": "" }],
+        "query": "",
+        "type": "textbox"
       }
     ]
   },

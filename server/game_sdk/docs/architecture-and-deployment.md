@@ -180,6 +180,6 @@ flowchart LR
 - **配表局部热重载**：更新共享 `data/` 文件后调用签名 `POST /gm/reload_data`，经两段式校验原子发布并尝试同步其他 `game` 节点，失败不污染线上快照（详见 [datatable-and-inbox.md](datatable-and-inbox.md) 与 [gm-admin-and-metrics.md](gm-admin-and-metrics.md)）。
 - **逻辑代码热修**：按底座控制文件机制触发受控文件热修，编码时遵守底座热修规范（详见 [patterns.md](../../skynet_base/docs/patterns.md)）。
 - **告警、日志与现场排查**：
-  - 发现告警或指标异常时，先按三层看板（主机与容器 → Skynet 节点 → 游戏总览）定位层级，再进入目标容器使用 `skynet-console` 执行 `top`、`task`、`netstat`、`cmem` 或一次性 `diagnose` 留存工单现场；完整「症状 → 看板 → 命令」排查路径见 [diagnostics.md](../../skynet_base/docs/diagnostics.md)。
+  - 发现告警或指标异常时，统一从 Grafana 默认首页「监控总览」进入，经顶部导航切换三层看板（游戏总览 / Skynet 节点 / 主机与容器）、内置告警与 Loki 实时日志定位层级，再进入目标容器使用 `skynet-console` 执行 `top`、`task`、`netstat`、`cmem` 或一次性 `diagnose` 留存工单现场；完整「症状 → 看板 → 命令」排查路径见 [diagnostics.md](../../skynet_base/docs/diagnostics.md)。
   - **主动下线或改名节点**：由于 `TargetMissing` 回看 24 小时历史目标，主动下线或改名节点时请在 Alertmanager / Grafana 为对应 `instance` 添加 24 小时静默。
   - 涉及经济/邮件/支付/确定性存盘丢弃等 L1 异常，严禁依赖自动回滚或补发，统一结合 Loki `{kind="audit"}` 审计日志、存档与业务记录人工核账处置（见 [reliability-and-defense-levels.md](reliability-and-defense-levels.md) 与 [gm-admin-and-metrics.md](gm-admin-and-metrics.md)）。

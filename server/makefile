@@ -145,12 +145,12 @@ monitor-up: build
 			docker compose -f monitoring/compose.yaml up -d $$pull_flag
 	@printf '%s\n' \
 		'监控栈与游戏节点已启动：' \
-		'  Grafana:      http://127.0.0.1:3000  (admin / 见 build/monitoring/grafana.password；旧卷口令不匹配时可删卷 docker volume rm monitoring_grafana_data 重建)' \
-		'  Prometheus:   http://127.0.0.1:9090' \
-		'  Alertmanager: http://127.0.0.1:9093' \
-		'  Loki:         http://127.0.0.1:3100' \
-		'  Gate WS:      ws://127.0.0.1:19100/ws' \
-		'  控制台示例:   make -C server console NODE=game CMD="top"'
+		'  Grafana（统一看板/告警/日志入口）: http://127.0.0.1:3000  (admin / 见 build/monitoring/grafana.password；旧卷口令不匹配时可删卷 docker volume rm monitoring_grafana_data 重建)' \
+		'  Prometheus（排障/规则引擎）:       http://127.0.0.1:9090/alerts' \
+		'  Alertmanager（静默辅助）:          http://127.0.0.1:9093' \
+		'  Loki（无网页界面，查日志走 Grafana）: http://127.0.0.1:3100/ready' \
+		'  Gate WS:                           ws://127.0.0.1:19100/ws' \
+		'  控制台示例:                        make -C server console NODE=game CMD="top"'
 
 monitor-down:
 	@GRAFANA_ADMIN_PASSWORD="$${GRAFANA_ADMIN_PASSWORD:-unused}" \
