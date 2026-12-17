@@ -789,7 +789,6 @@ local function run_phase1(
             "skynet_service_up",
             "agent_players_online",
             "agent_players_loaded",
-            "agent_requests_total",
             "agent_request_errors_total",
             "agent_request_duration_seconds",
             "agent_pushes_total",

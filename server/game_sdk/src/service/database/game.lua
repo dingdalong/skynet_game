@@ -247,37 +247,6 @@ local function await_waiter(waiter, timeout_sec)
     end
 end
 
----@return integer
----@return number
-local function clock_start()
-    if type(skynet.hpc) == "function" then
-        return skynet.hpc(), 1e9
-    end
-    if type(skynet.now) == "function" then
-        return skynet.now(), 100
-    end
-    return 0, 1
-end
-
----@param started integer
----@param scale number
----@return number
-local function clock_elapsed(started, scale)
-    local now
-    if scale == 1e9 and type(skynet.hpc) == "function" then
-        now = skynet.hpc()
-    elseif scale == 100 and type(skynet.now) == "function" then
-        now = skynet.now()
-    else
-        return 0
-    end
-    local delta = now - started
-    if delta <= 0 then
-        return 0
-    end
-    return delta / scale
-end
-
 function Database:ctor()
     Base.ctor(self)
     self.enforce_known_collections = false
@@ -593,9 +562,9 @@ function Database:load_player(context, player_id)
     local _load_guard <close> = setmetatable({ db = self, player_id = player_id, token = token }, LOADING_GUARD_MT)
     local _ = _load_guard
 
-    local started, scale = clock_start()
+    local started, scale = Metrics.clock_start()
     local ok_find, doc = pcall(self.find_one, self, context, "players", { player_id = player_id })
-    Metrics.observe(self.player_load_duration, clock_elapsed(started, scale))
+    Metrics.observe(self.player_load_duration, Metrics.clock_elapsed(started, scale))
     if not ok_find then
         return {
             ok = false,
@@ -665,7 +634,7 @@ function Database:_execute_player_batch(batch)
     end
 
     batch.attempts = batch.attempts + 1
-    local started, scale = clock_start()
+    local started, scale = Metrics.clock_start()
     local ok_cmd, reply = pcall(
         self.db.runCommand,
         self.db,
@@ -676,7 +645,7 @@ function Database:_execute_player_batch(batch)
         "writeConcern",
         WRITE_CONCERN
     )
-    Metrics.observe(self.player_write_duration, clock_elapsed(started, scale))
+    Metrics.observe(self.player_write_duration, Metrics.clock_elapsed(started, scale))
     if not ok_cmd then
         return "recoverable", tostring(reply), nil
     end

@@ -26,10 +26,17 @@ groups:
           severity: warning
         annotations:
           summary: "游戏节点上报错误告警 ({{ $labels.instance }})"
-          description: "节点 {{ $labels.instance }} 近 5 分钟触发了 .alert 错误告警（增量 {{ $value | printf \"%.0f\" }}），请到 Loki 查询 {compose_service=\"{{ $labels.instance }}\", kind=\"alert\"}。"
+          description: "节点 {{ $labels.instance }} 近 5 分钟触发了 .alert 错误告警（增量 {{ $value | printf \"%.0f\" }}），请到 Loki 查询 {instance=\"{{ $labels.host }}\", container=\"{{ $labels.container }}\", kind=\"alert\"}。"
 
       - alert: PlayerRequestSlow
-        expr: histogram_quantile(0.99, sum by (instance, msg, le) (rate(agent_request_duration_seconds_bucket[5m]))) > 0.5
+        expr: |
+          (
+            histogram_quantile(0.99, sum by (instance, msg, le) (rate(agent_request_duration_seconds_bucket[5m]))) > 0.5
+          )
+          and
+          (
+            sum by (instance, msg) (increase(agent_request_duration_seconds_count[5m])) >= 20
+          )
         for: 5m
         labels:
           severity: warning

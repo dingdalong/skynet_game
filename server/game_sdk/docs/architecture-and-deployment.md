@@ -124,22 +124,22 @@ flowchart LR
 | --- | --- | --- | --- |
 | WebSocket 客户端入口 | `gate`（`.ws_gate`） | 公网（生产前置 TLS/LB 终结 `wss://`） | 入口限流、帧长/握手超时与连接上限保护 |
 | Skynet Cluster 节点互通 | `gate` / `game` | 仅受信任私网 / 安全组白名单 | 内网互信显式声明 `cluster.auth = "none"`，**严禁暴露公网**（见 [network.md](../../skynet_base/docs/network.md)） |
-| 运维 HTTP（`/healthz`、`/metrics`、`POST /gm/:cmd`） | `gate` / `game`（`.admin`） | 仅容器内网（供同机 Alloy 抓取）或受控私网 GM 网关 | 容器内可绑 `0.0.0.0`，**严禁将 admin 端口映射到宿主机或公网**；GM 强制 HMAC 验签 |
+| 运维 HTTP（`/healthz`、`/metrics`、`POST /gm/:cmd`） | `gate` / `game`（`.admin`） | 仅容器内网（供同机 Alloy 抓取）或受控私网 GM 网关 | 容器内可绑 `0.0.0.0`，**严禁将 admin 端口映射到宿主机或公网**（由 [check_game_sdk.py](../../../.agents/skills/game-sdk/scripts/check_game_sdk.py) 静态拦截）；GM 强制 HMAC 验签 |
 | 现场诊断控制台 | `gate` / `game`（`skynet_console`） | 仅容器内 `127.0.0.1` | 源码硬断言仅绑回环，不映射宿主机；经容器 `exec` 进入操作 |
 | 数据库与缓存 | `MongoDB` / `Redis` | 仅业务机可访问的内网段 | 启用认证密钥，绝不开放公网 |
-| 监控接收端口（`remote_write` / `Loki push`） | 监控中心 `Prometheus` / `Loki` | 仅允许各宿主机 Alloy 所在内网访问 | 默认只绑 `127.0.0.1`，多机部署按安全组放行内网；未启用 Prometheus lifecycle 关闭接口 |
-| Grafana / Alertmanager Web | 监控中心 `Grafana` / `Alertmanager` | 仅内网 / VPN | 开放前须通过 `GRAFANA_ADMIN_PASSWORD` 替换默认口令 |
+| 监控接收端口（`remote_write` / `Loki push`） | 监控中心 `Prometheus` / `Loki` | 仅允许各宿主机 Alloy 所在内网访问 | 默认只绑 `127.0.0.1`，多机部署通过 `CENTER_BIND_HOST`（或 `PROMETHEUS_BIND_HOST` / `LOKI_BIND_HOST`）改为内网 IP 并按安全组放行；未启用 Prometheus lifecycle 关闭接口 |
+| Grafana / Alertmanager Web | 监控中心 `Grafana` / `Alertmanager` | 仅内网 / VPN | `GRAFANA_ADMIN_PASSWORD` 为必填项（缺省直接启动失败，无默认弱口令）；多机可通过 `GRAFANA_BIND_HOST` / `CENTER_BIND_HOST` 绑定内网地址 |
 | Alloy 自身 HTTP | 每台宿主机 `Alloy` | 仅宿主机 `127.0.0.1` | 仅供本机健康检查，不对外开放 |
 
 ---
 
 ## 四、部署前置准备与生产红线
 
-1. **只读密钥文件注入**：通过 `*_FILE` 环境变量挂载只读密钥文件（不在命令行或镜像层明文固化密钥），生产须准备 `MONGO_ROOT_PASSWORD_FILE`、`AUTH_SECRET_FILE` 与 `ADMIN_SECRET_FILE`（本地联调由 `make -C server monitor-up` 自动生成至被忽略的 `build/monitoring/`）。
+1. **只读密钥文件注入与必填管理口令**：业务密钥通过 `*_FILE` 环境变量挂载只读密钥文件（不在命令行或镜像层明文固化），生产须准备 `MONGO_ROOT_PASSWORD_FILE`、`AUTH_SECRET_FILE`、`ADMIN_SECRET_FILE`，并显式配置 `GRAFANA_ADMIN_PASSWORD`（本地联调由 `make -C server monitor-up` 自动生成至被忽略的 `build/monitoring/`，含 `grafana.password`）。
 2. **只读共享配表**：业务容器只读挂载 `data/` 目录，确保配表变更受控发布并通过两段式 `datacheck` 校验。
 3. **生产环境自动阻断项**：`GAME_ENV=prod` 下 [game/config.lua](../src/lualib/game/config.lua) 在启动期强制拦截 `auth.mode = "dev"`、`gm.client_enabled = true` 与 `http_client.allow_unsafe_direct = true`。
 4. **节点与数据唯一性前提**：
-   - 同一拓扑内每个 `game` 节点名（`node.name` / `skynet.node`）全局唯一且保持单实例运行，路由表（`topology.game_nodes` / `agents_per_game`）在所有 `gate` 与 `game` 节点间必须一致（见 [protocol-and-push.md](protocol-and-push.md)）；
+   - 同一拓扑内每个 `game` 节点名（`node.name`）保持单实例运行，路由表（`topology.game_nodes` / `agents_per_game`）在所有 `gate` 与 `game` 节点间必须一致（见 [protocol-and-push.md](protocol-and-push.md)）；监控侧 `instance` 自动合成 `<host>/<node>` 防止多机同名节点冲突；
    - 凡要求内部 UUID 全局唯一的节点，必须共享同一份固定节点编号登记源或预先划分互不重叠的编号段（见 [gameplay-core.md](gameplay-core.md#uuid-lifetime)）；
    - 生产宿主机按 [monitoring.md](../../skynet_base/docs/monitoring.md) 配置全局 Docker `json-file` 日志轮转并为各业务容器设置合理 `mem_limit`。
 

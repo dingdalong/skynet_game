@@ -57,10 +57,6 @@ local TIMER_CLOSE_WAIT_SEC = 5
 ---@field pid string
 ---@field player game.Player
 
----@class game.AgentRequestMetric
----@field count integer
----@field duration_hist helper.HistogramState
-
 ---@class game.AgentService
 ---@field new fun(self: game.AgentService): game.AgentService
 ---@field index integer
@@ -91,7 +87,7 @@ local TIMER_CLOSE_WAIT_SEC = 5
 ---@field online_count integer
 ---@field loaded_count integer
 ---@field requests_total integer
----@field request_metrics table<string, game.AgentRequestMetric>
+---@field request_metrics table<string, helper.HistogramState>
 ---@field request_error_counts table<string, table<string, integer>>
 ---@field pushes_total integer
 ---@field saves_ok integer
@@ -156,37 +152,6 @@ local function to_exact_integer(value)
         return nil
     end
     return math.tointeger(value)
-end
-
----@return integer
----@return number
-local function clock_start()
-    if type(skynet.hpc) == "function" then
-        return skynet.hpc(), 1e9
-    end
-    if type(skynet.now) == "function" then
-        return skynet.now(), 100
-    end
-    return 0, 1
-end
-
----@param started integer
----@param scale number
----@return number
-local function clock_elapsed(started, scale)
-    local now
-    if scale == 1e9 and type(skynet.hpc) == "function" then
-        now = skynet.hpc()
-    elseif scale == 100 and type(skynet.now) == "function" then
-        now = skynet.now()
-    else
-        return 0
-    end
-    local delta = now - started
-    if delta <= 0 then
-        return 0
-    end
-    return delta / scale
 end
 
 ---@param value any
@@ -319,13 +284,12 @@ end
 ---@param err_code integer?
 function Agent:_record_request(msg_label, elapsed_seconds, err_code)
     self.requests_total = self.requests_total + 1
-    local stat = self.request_metrics[msg_label]
-    if not stat then
-        stat = { count = 0, duration_hist = Metrics.new_histogram() }
-        self.request_metrics[msg_label] = stat
+    local hist = self.request_metrics[msg_label]
+    if not hist then
+        hist = Metrics.new_histogram()
+        self.request_metrics[msg_label] = hist
     end
-    stat.count = stat.count + 1
-    Metrics.observe(stat.duration_hist, elapsed_seconds)
+    Metrics.observe(hist, elapsed_seconds)
 
     if err_code ~= nil then
         local code_name = game_error.name(err_code)
@@ -1636,7 +1600,7 @@ function Agent:client(_, pid, gate_node, gate_service, gate_boot, session_id, ms
     end
     -- 严禁在进入 keyed_queue 前产生任何让出，保证单玩家客户端消息严格保序。
     self.queue:run(pid, function()
-        local started, scale = clock_start()
+        local started, scale = Metrics.clock_start()
         local msg_label, err_code = self:_dispatch_client_request(
             pid,
             gate_node,
@@ -1647,7 +1611,7 @@ function Agent:client(_, pid, gate_node, gate_service, gate_boot, session_id, ms
             seq or 0,
             payload or ""
         )
-        self:_record_request(msg_label, clock_elapsed(started, scale), err_code)
+        self:_record_request(msg_label, Metrics.clock_elapsed(started, scale), err_code)
     end)
     self:_maybe_trigger_immediate_save(pid)
 end
@@ -2296,7 +2260,6 @@ function Agent:metrics(service_label)
     local reg = Metrics:new({ service = service_label })
     reg:define("agent_players_online", "gauge", "Number of currently connected online players on this agent")
     reg:define("agent_players_loaded", "gauge", "Number of players currently loaded in memory on this agent")
-    reg:define("agent_requests_total", "counter", "Total number of client requests processed by message name")
     reg:define("agent_request_errors_total", "counter",
         "Total number of failed client requests by message and error code")
     reg:define(
@@ -2309,9 +2272,8 @@ function Agent:metrics(service_label)
 
     reg:set("agent_players_online", nil, self.online_count)
     reg:set("agent_players_loaded", nil, self.loaded_count)
-    for msg_label, stat in pairs(self.request_metrics) do
-        reg:inc("agent_requests_total", { msg = msg_label }, stat.count)
-        reg:set_histogram("agent_request_duration_seconds", { msg = msg_label }, stat.duration_hist)
+    for msg_label, hist in pairs(self.request_metrics) do
+        reg:set_histogram("agent_request_duration_seconds", { msg = msg_label }, hist)
     end
     for msg_label, by_code in pairs(self.request_error_counts) do
         for code_name, count in pairs(by_code) do

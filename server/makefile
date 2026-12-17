@@ -126,7 +126,7 @@ CMD ?=
 monitor-up: build
 	@mkdir -p "$(MONITOR_SECRETS_DIR)"
 	@set -eu; \
-		for f in mongo.password auth.secret admin.secret; do \
+		for f in mongo.password auth.secret admin.secret grafana.password; do \
 			target="$(MONITOR_SECRETS_DIR)/$$f"; \
 			if [ ! -s "$$target" ]; then \
 				od -An -N 24 -tx1 /dev/urandom | tr -d ' \n' > "$$target"; \
@@ -140,11 +140,12 @@ monitor-up: build
 		done
 	@pull_flag=""; \
 		case "${OFFLINE:-0}" in 1|true|TRUE|yes|YES) pull_flag="--pull never" ;; esac; \
-		GATE_IMAGE="$(GATE_IMAGE)" GAME_IMAGE="$(GAME_IMAGE)" \
+		grafana_pw="$${GRAFANA_ADMIN_PASSWORD:-$$(tr -d '\r\n' < "$(MONITOR_SECRETS_DIR)/grafana.password")}"; \
+		GRAFANA_ADMIN_PASSWORD="$$grafana_pw" GATE_IMAGE="$(GATE_IMAGE)" GAME_IMAGE="$(GAME_IMAGE)" \
 			docker compose -f monitoring/compose.yaml up -d $$pull_flag
 	@printf '%s\n' \
 		'监控栈与游戏节点已启动：' \
-		'  Grafana:      http://127.0.0.1:3000  (admin / admin)' \
+		'  Grafana:      http://127.0.0.1:3000  (admin / 见 build/monitoring/grafana.password)' \
 		'  Prometheus:   http://127.0.0.1:9090' \
 		'  Alertmanager: http://127.0.0.1:9093' \
 		'  Loki:         http://127.0.0.1:3100' \
@@ -152,13 +153,15 @@ monitor-up: build
 		'  控制台示例:   make -C server console NODE=game CMD="top"'
 
 monitor-down:
-	@docker compose -f monitoring/compose.yaml down
+	@GRAFANA_ADMIN_PASSWORD="$${GRAFANA_ADMIN_PASSWORD:-unused}" \
+		docker compose -f monitoring/compose.yaml down
 
 monitor-check:
 	@sh skynet_base/deploy/monitoring/check.sh monitoring
 
 console:
-	@NODE='$(subst ','\'',$(NODE))' OPTS='$(subst ','\'',$(OPTS))' CMD='$(subst ','\'',$(CMD))' sh -eu -c ' \
+	@NODE='$(subst ','\'',$(NODE))' OPTS='$(subst ','\'',$(OPTS))' CMD='$(subst ','\'',$(CMD))' \
+		GRAFANA_ADMIN_PASSWORD="$${GRAFANA_ADMIN_PASSWORD:-unused}" sh -eu -c ' \
 		if [ -n "$$CMD" ] && [ -z "$$OPTS" ]; then \
 			exec docker compose -f monitoring/compose.yaml exec -T "$$NODE" \
 				../skynet_base/3rd/skynet-console/bin/skynet-console "$$CMD"; \
