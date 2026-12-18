@@ -309,4 +309,86 @@ describe("game config and main", function()
             start_cb(failing_node)
         end, "redis connect refused")
     end)
+
+    it("deploy/config 下每份分层配置都能经 game 真实加载器校验，且 prod 误开 GM/dev 鉴权会被阻断", function()
+        local p = assert(io.popen('ls -1 ../deploy/config/*.lua', "r"))
+        local files = {}
+        for line in p:lines() do
+            if line ~= "" then
+                files[#files + 1] = line
+            end
+        end
+        p:close()
+        table.sort(files)
+        assert.is_true(#files >= 2)
+
+        local secret_path = os.tmpname()
+        local f = assert(io.open(secret_path, "wb"))
+        f:write("test-prod-auth-secret\n")
+        f:close()
+        local orig_getenv = os.getenv
+        local env_map = {}
+        finally(function()
+            os.getenv = orig_getenv
+            os.remove(secret_path)
+        end)
+        os.getenv = function(key)
+            return env_map[key]
+        end
+
+        for _, path in ipairs(files) do
+            local name = path:match("([^/]+)$")
+            env_map = {
+                SKYNET_CFG_OVERRIDE = path,
+                AREA_ID = "1",
+                SERVER_ID = "1",
+                AUTH_SECRET_FILE = secret_path,
+            }
+            local scope = Scope.new(make_loader_env({}))
+            local game_config = require("game.config")
+            local schema = require("etc.cfg.schema")
+            local ok, loaded = pcall(game_config.load, schema)
+            scope:restore()
+            assert.is_true(ok, string.format("game 加载 %s 失败: %s", name, tostring(loaded)))
+            assert.are.equal("game", loaded.node.name)
+            assert.are.equal("skynet_game_1", loaded.database.name)
+            assert.are.equal("skynet_game_1:", loaded.redis.key_prefix)
+            if name == "dev.lua" then
+                assert.are.equal("dev", loaded.runtime.env)
+                assert.is_true(loaded.gm.client_enabled)
+                assert.are.equal("dev", loaded.auth.mode)
+            elseif name == "prod.lua" then
+                assert.are.equal("prod", loaded.runtime.env)
+                assert.is_false(loaded.gm.client_enabled)
+                assert.are.equal("hmac", loaded.auth.mode)
+                assert.is_false(loaded.http_client.allow_unsafe_direct)
+            end
+        end
+
+        -- 篡改 prod.lua 打开客户端 GM 或 dev 鉴权时，真实加载校验必须拒绝
+        local scope = Scope.new(make_loader_env({}))
+        finally(function()
+            scope:restore()
+        end)
+        local game_config = require("game.config")
+        local common = require("etc.cfg.common")
+        local schema = require("etc.cfg.schema")
+        local prod_override = assert(loadfile("../deploy/config/prod.lua", "t", {}))()
+        local bad_gm = table.deep_copy(prod_override)
+        bad_gm.gm.client_enabled = true
+        assert.error_matches(function()
+            game_config.build(common, bad_gm, schema, {
+                server = { area_id = 1, server_id = 1 },
+                auth = { secret = "test-prod-auth-secret" },
+            })
+        end, "gm.client_enabled")
+
+        local bad_auth = table.deep_copy(prod_override)
+        bad_auth.auth.mode = "dev"
+        assert.error_matches(function()
+            game_config.build(common, bad_auth, schema, {
+                server = { area_id = 1, server_id = 1 },
+            })
+        end, "auth.mode=dev")
+    end)
 end)

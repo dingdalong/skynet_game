@@ -3,6 +3,8 @@
 !data/
 !data/**
 !server/game_sdk/**
+!server/deploy/config/
+!server/deploy/config/**
 **/.git
 **/.git/**
 **/*.o

@@ -2180,4 +2180,62 @@ describe("gate node", function()
         assert.are.equal("NoticePush", protocol.name_of(f3.id))
         assert.are.equal(3, f3.sid)
     end)
+
+    it("deploy/config 下每份分层配置都能经 gate 真实加载器校验通过", function()
+        local p = assert(io.popen('ls -1 ../deploy/config/*.lua', "r"))
+        local files = {}
+        for line in p:lines() do
+            if line ~= "" then
+                files[#files + 1] = line
+            end
+        end
+        p:close()
+        table.sort(files)
+        assert.is_true(#files >= 2)
+
+        local orig_getenv = os.getenv
+        local env_map = {}
+        finally(function()
+            os.getenv = orig_getenv
+        end)
+        os.getenv = function(key)
+            return env_map[key]
+        end
+
+        for _, path in ipairs(files) do
+            local name = path:match("([^/]+)$")
+            env_map = {
+                SKYNET_CFG_OVERRIDE = path,
+                AREA_ID = "1",
+                SERVER_ID = "1",
+            }
+            local scope = Scope.new({
+                skynet = {
+                    getenv = function(key)
+                        local values = {
+                            thread = "4",
+                            base_root = "../skynet_base/",
+                            skynet_root = "../skynet_base/3rd/skynet/",
+                            proto_root = "../../proto/",
+                            data_root = "../../data/",
+                        }
+                        return values[key]
+                    end,
+                },
+                ["etc.cfg.common"] = false,
+            })
+            local ok, loaded = pcall(game_config.load, schema)
+            scope:restore()
+            assert.is_true(ok, string.format("gate 加载 %s 失败: %s", name, tostring(loaded)))
+            assert.are.equal("gate", loaded.node.name)
+            assert.is_false(loaded.auth.required)
+            if name == "dev.lua" then
+                assert.are.equal("dev", loaded.runtime.env)
+                assert.is_false(loaded.gate.ws.trust_proxy)
+            elseif name == "prod.lua" then
+                assert.are.equal("prod", loaded.runtime.env)
+                assert.is_true(loaded.gate.ws.trust_proxy)
+            end
+        end
+    end)
 end)

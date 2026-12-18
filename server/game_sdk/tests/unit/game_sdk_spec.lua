@@ -537,4 +537,80 @@ describe("game_sdk", function()
         assert.is_true(server_meta.attach())
         assert.are.equal(boot_from_init, server_meta.get_boot_id())
     end)
+
+    it("deploy/config 分层配置字段完全对齐，非 dev 配置必须为 prod/staging 且容量上限一致", function()
+        local config_dir = "../deploy/config"
+        local p = assert(io.popen('ls -1 "' .. config_dir .. '"/*.lua', "r"))
+        local files = {}
+        for line in p:lines() do
+            if line ~= "" then
+                files[#files + 1] = line
+            end
+        end
+        p:close()
+        table.sort(files)
+        assert.is_true(#files >= 2, "deploy/config 至少应包含 dev.lua 与 prod.lua")
+
+        local function collect_keys(tbl, prefix, out)
+            for k, v in pairs(tbl) do
+                local key_path = prefix == "" and tostring(k) or (prefix .. "." .. tostring(k))
+                if type(v) == "table" then
+                    out[key_path] = "table"
+                    collect_keys(v, key_path, out)
+                else
+                    out[key_path] = "leaf"
+                end
+            end
+        end
+
+        local loaded = {}
+        local base_name, base_keys
+        for _, path in ipairs(files) do
+            local name = path:match("([^/]+)$")
+            local chunk = assert(loadfile(path, "t", {}), "加载分层配置失败: " .. path)
+            local cfg = assert(chunk(), "分层配置必须返回 table: " .. path)
+            assert.are.equal("table", type(cfg), "分层配置必须返回 table: " .. path)
+
+            local keys = {}
+            collect_keys(cfg, "", keys)
+            loaded[name] = { cfg = cfg, keys = keys }
+
+            if base_keys == nil then
+                base_name = name
+                base_keys = keys
+            else
+                for field, kind in pairs(base_keys) do
+                    assert.are.equal(
+                        kind,
+                        keys[field],
+                        string.format("分层配置 %s 缺少字段或类型与 %s 不一致: %s", name, base_name, field)
+                    )
+                end
+                for field, kind in pairs(keys) do
+                    assert.are.equal(
+                        kind,
+                        base_keys[field],
+                        string.format("分层配置 %s 多出字段或类型与 %s 不一致: %s", name, base_name, field)
+                    )
+                end
+            end
+
+            if name ~= "dev.lua" then
+                assert.is_true(
+                    cfg.runtime and (cfg.runtime.env == "prod" or cfg.runtime.env == "staging"),
+                    string.format("非 dev 配置 %s 的 runtime.env 必须是 prod 或 staging", name)
+                )
+            else
+                assert.are.equal("dev", cfg.runtime and cfg.runtime.env)
+            end
+
+            assert.is_true(
+                cfg.game.max_online <= cfg.gate.ws.max_connections,
+                string.format("分层配置 %s 的 game.max_online 不能大于 gate.ws.max_connections", name)
+            )
+        end
+
+        assert.is_not_nil(loaded["dev.lua"], "deploy/config 缺少 dev.lua")
+        assert.is_not_nil(loaded["prod.lua"], "deploy/config 缺少 prod.lua")
+    end)
 end)

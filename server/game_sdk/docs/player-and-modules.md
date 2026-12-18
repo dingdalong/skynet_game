@@ -30,7 +30,7 @@
 
 ## 一、配置入口、鉴权与数据库基类
 
-- **配置红线（`game.config`）**：各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`；业务源码禁直接调用 `os.getenv` / `skynet.getenv`；`server.area_id`（`AREA_ID`）与 `server.server_id`（`SERVER_ID`）为必填正整数，无默认值，并在归一化阶段统一推导 `database.name`（`skynet_game_<area_id>`）与 `redis.key_prefix`（`skynet_game_<area_id>:`），避免漏配写串库；`runtime.env == "prod"` 启动期强阻断 `auth.mode == "dev"`、`gm.client_enabled == true` 与 `http_client.allow_unsafe_direct == true`。
+- **配置红线（`game.config`）**：各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`，配置按「`common.lua` → `server/deploy/config/<环境>.lua`（`SKYNET_CFG_OVERRIDE`，随环境变化的游戏设置统一写在此处，不再为此新增环境变量）→ 环境变量（ID、地址、密码文件）→ 统一校验」四层叠加；业务源码禁直接调用 `os.getenv` / `skynet.getenv`；`server.area_id`（`AREA_ID`）与 `server.server_id`（`SERVER_ID`）为必填正整数，无默认值，并在归一化阶段统一推导 `database.name`（`skynet_game_<area_id>`）与 `redis.key_prefix`（`skynet_game_<area_id>:`），避免漏配写串库；`runtime.env == "prod"` 启动期强阻断 `auth.mode == "dev"`、`gm.client_enabled == true` 与 `http_client.allow_unsafe_direct == true`。
 - **登录鉴权（`game.auth`）**：默认 `hmac` 票据为 `account:expire:hex_sig`，`expire` 是到期时间（Unix 整数秒），`hex_sig = HMAC_SHA256_HEX(auth.secret, account .. ":" .. expire)`。服务端先常数时间验签，再按真实时钟校验有效期。`dev` 仅限非生产测试，外部账号平台可接入 `auth.verifier`。
 - **ID 分工**：`game.id` 基于 MongoDB `counters` 预取号段，专供对外展示的短数字 ID（如 `player_id`）；海量内部实体走运行期零 DB 的 [game.uuid](gameplay-core.md#uuid-lifetime)。
 - **MongoDB 游戏库（`database.game`）**：继承底座 `database.base`（见 [config-and-database.md](../../skynet_base/docs/config-and-database.md)），启动期幂等预建全部业务集合与索引（完整集合与索引定义以 `database/game.lua` 为准）。不在数据库内做业务逻辑，且在 `dev` 环境拦截未登记集合的写操作，倒逼新增集合先规划索引再上线。
