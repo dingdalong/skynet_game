@@ -15,6 +15,7 @@ DEV_IMAGE := skynet-game-server-dev:local
 APP_VERSION ?=
 IMAGE_TAG ?= $(if $(APP_VERSION),$(APP_VERSION),local)
 APP_VERSION_BUILD_ARG := $(if $(APP_VERSION),--build-arg APP_VERSION="$(APP_VERSION)",)
+GAME_SDK_RUNTIME_IMAGE := skynet-game-sdk-runtime:$(IMAGE_TAG)
 GATE_IMAGE := skynet-game-gate:$(IMAGE_TAG)
 GAME_IMAGE := skynet-game-game:$(IMAGE_TAG)
 ENV_ARCHIVE ?= $(REPOSITORY)/build/skynet-game-env-$(BASE_TAG).tar.gz
@@ -35,7 +36,7 @@ DEV_IMAGE_DEP ?= dev-image
 .NOTPARALLEL:
 .PHONY: help base-images game-sdk-images build dev-image formatter-image \
 	export-env import-env export-release dev-shell \
-	monitor-up monitor-down monitor-check console \
+	up down monitor-check deploy-check console \
 	test test-two-node test-fault test-integration check-basic check release-check \
 	format format-changed check-format
 
@@ -44,15 +45,16 @@ help:
 		'  make build [APP_VERSION=X.Y.Z]           构建底座、游戏公共层及 gate / game 运行镜像（业务层零联网）' \
 		'  make check-basic                         格式检查、SDK 自检与全部离线单元测试' \
 		'  make test-integration                    运行双节点 WS + Protobuf + MongoDB 功能冒烟与故障演练' \
-		'  make check                               完整门禁（基础检查 + 监控配置/规则单测 + 集成冒烟，与 GitHub Actions CI 一致）' \
+		'  make check                               完整门禁（基础检查 + 监控与部署清单校验 + 集成冒烟，与 GitHub Actions CI 一致）' \
 		'  make release-check APP_VERSION=X.Y.Z     发版总门禁（防漏快照校验 + 全量 check + 构建并核验版本镜像）' \
 		'  make export-release APP_VERSION=X.Y.Z    构建并导出离线发版镜像归档（gate + game + 清单）' \
 		'  make export-env                          导出预制环境、测试 MongoDB/Redis 与监控镜像离线包（供无网内网开发）' \
 		'  make import-env                          在无网内网导入预制环境离线包' \
-		'  make monitor-up                          构建镜像并拉起本地监控栈与 gate/game/mongo/redis' \
-		'  make monitor-down                        停止并移除本地监控栈与游戏节点容器' \
+		'  make up [ENV=all-in-one]                 按 server/deploy 清单构建对应镜像并启动（默认本机全套 all-in-one）' \
+		'  make down [ENV=all-in-one]               按 server/deploy 清单优雅停服并移除容器' \
 		'  make monitor-check                       离线校验底座与游戏监控配置、告警规则单测及看板 JSON' \
-		'  make console [NODE=game] [OPTS="-w 2"] [CMD="top"] 通过 skynet-console 连接本地节点执行诊断命令或进入 REPL' \
+		'  make deploy-check                        校验 server/deploy/envs 下全部部署清单配置完整合法' \
+		'  make console [ENV=all-in-one] [NODE=game] [OPTS="-w 2"] [CMD="top"] 连接运行中节点执行诊断命令或进入 REPL' \
 		'  make dev-shell                           以离线 dev 容器打开交互式开发终端' \
 		'  make format                              格式化自有 Lua 与 proto 文件'
 
@@ -60,15 +62,19 @@ base-images:
 	@$(MAKE) -C skynet_base runtime-image
 
 game-sdk-images: base-images
-	@$(MAKE) -C game_sdk BASE_IMAGE_DEP= images
+	@$(MAKE) -C game_sdk BASE_IMAGE_DEP= IMAGE_TAG="$(IMAGE_TAG)" images
 
 build: game-sdk-images
 	@if [ -n "$(APP_VERSION)" ] && ! printf '%s\n' "$(APP_VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
 		printf 'APP_VERSION 必须是 X.Y.Z 三段式数字版本号，当前值: %s\n' "$(APP_VERSION)" >&2; \
 		exit 1; \
 	fi
-	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load $(APP_VERSION_BUILD_ARG) -f server/gate/Dockerfile --target gate -t "$(GATE_IMAGE)" .
-	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load $(APP_VERSION_BUILD_ARG) -f server/game/Dockerfile --target game -t "$(GAME_IMAGE)" .
+	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load $(APP_VERSION_BUILD_ARG) \
+		--build-arg GAME_SDK_RUNTIME_IMAGE="$(GAME_SDK_RUNTIME_IMAGE)" \
+		-f server/gate/Dockerfile --target gate -t "$(GATE_IMAGE)" .
+	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load $(APP_VERSION_BUILD_ARG) \
+		--build-arg GAME_SDK_RUNTIME_IMAGE="$(GAME_SDK_RUNTIME_IMAGE)" \
+		-f server/game/Dockerfile --target game -t "$(GAME_IMAGE)" .
 
 dev-image:
 	@$(MAKE) -C skynet_base dev-image
@@ -118,61 +124,75 @@ export-release:
 		mv -f "$$tmp_manifest" "$$manifest"; \
 		printf '已导出离线发版镜像包: %s\n清单文件: %s\n' "$(RELEASE_ARCHIVE)" "$$manifest"
 
-MONITOR_SECRETS_DIR := $(REPOSITORY)/build/monitoring
+ENV := all-in-one
 NODE ?= game
 OPTS ?=
 CMD ?=
 
-monitor-up: build
-	@mkdir -p "$(MONITOR_SECRETS_DIR)"
+up:
 	@set -eu; \
-		for f in mongo.password auth.secret admin.secret grafana.password; do \
-			target="$(MONITOR_SECRETS_DIR)/$$f"; \
-			if [ ! -s "$$target" ]; then \
-				od -An -N 24 -tx1 /dev/urandom | tr -d ' \n' > "$$target"; \
-				printf '\n' >> "$$target"; \
-				if [ "$$f" = "mongo.password" ]; then \
-					chmod 644 "$$target"; \
-				else \
-					chmod 600 "$$target"; \
-				fi; \
-			fi; \
-		done
-	@pull_flag=""; \
+		tag="$$(sh deploy/run.sh "$(ENV)" config --environment | sed -n 's/^IMAGE_TAG=//p' | tail -n 1)"; \
+		if [ -n "$$tag" ]; then \
+			$(MAKE) build IMAGE_TAG="$$tag"; \
+		fi; \
+		pull_flag=""; \
 		case "${OFFLINE:-0}" in 1|true|TRUE|yes|YES) pull_flag="--pull never" ;; esac; \
-		grafana_pw="$${GRAFANA_ADMIN_PASSWORD:-$$(tr -d '\r\n' < "$(MONITOR_SECRETS_DIR)/grafana.password")}"; \
-		GRAFANA_ADMIN_PASSWORD="$$grafana_pw" GATE_IMAGE="$(GATE_IMAGE)" GAME_IMAGE="$(GAME_IMAGE)" \
-			docker compose -f monitoring/compose.yaml up -d $$pull_flag
-	@printf '%s\n' \
-		'监控栈与游戏节点已启动：' \
-		'  Grafana（统一看板/告警/日志入口）: http://127.0.0.1:3000  (admin / 见 build/monitoring/grafana.password；旧卷口令不匹配时可删卷 docker volume rm monitoring_grafana_data 重建)' \
-		'  Prometheus（排障/规则引擎）:       http://127.0.0.1:9090/alerts' \
-		'  Alertmanager（静默辅助）:          http://127.0.0.1:9093' \
-		'  Loki（无网页界面，查日志走 Grafana）: http://127.0.0.1:3100/ready' \
-		'  Gate WS:                           ws://127.0.0.1:19100/ws' \
-		'  控制台示例:                        make -C server console NODE=game CMD="top"'
+		sh deploy/run.sh "$(ENV)" up $$pull_flag
+	@if [ "$(ENV)" = "all-in-one" ]; then \
+		printf '%s\n' \
+			'本地全套服务与监控栈已启动（all-in-one）：' \
+			'  Grafana（统一看板/告警/日志入口）: http://127.0.0.1:3000  (admin / skynet-dev)' \
+			'  Prometheus（排障/规则引擎）:       http://127.0.0.1:9090/alerts' \
+			'  Alertmanager（静默辅助）:          http://127.0.0.1:9093' \
+			'  Loki（无网页界面，查日志走 Grafana）: http://127.0.0.1:3100/ready' \
+			'  Gate WS:                           ws://127.0.0.1:19100/ws' \
+			'  控制台示例:                        make -C server console NODE=game CMD="top"'; \
+	fi
 
-monitor-down:
-	@GRAFANA_ADMIN_PASSWORD="$${GRAFANA_ADMIN_PASSWORD:-unused}" \
-		docker compose -f monitoring/compose.yaml down
+down:
+	@sh deploy/run.sh "$(ENV)" down
 
 monitor-check:
-	@sh skynet_base/deploy/monitoring/check.sh monitoring
+	@sh skynet_base/deploy/monitoring/check.sh deploy/monitoring
+
+deploy-check:
+	@set -eu; \
+		for f in deploy/envs/*.env; do \
+			base="$$(basename "$$f" .env)"; \
+			case "$$base" in *.local) continue ;; esac; \
+			case "$$base" in \
+				all-in-one|dev-shared) \
+					sh deploy/run.sh "$$base" check >/dev/null ;; \
+				dev) \
+					AREA_ID=101 SERVER_ID=101 sh deploy/run.sh "$$base-99999" check >/dev/null ;; \
+				prod) \
+					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
+						REDIS_HOST=10.0.0.3 GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
+						sh deploy/run.sh "$$base-99999-1" config -q; \
+					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
+						REDIS_CLUSTER_NODES=10.0.0.3:6379 GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
+						sh deploy/run.sh "$$base-99999-1" config -q ;; \
+				*) \
+					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
+						REDIS_HOST=10.0.0.3 GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
+						CENTER_BIND_HOST=10.0.0.5 GRAFANA_ADMIN_PASSWORD=check-pw \
+						PROMETHEUS_REMOTE_WRITE_URL=http://10.0.0.5:9090/api/v1/write \
+						LOKI_PUSH_URL=http://10.0.0.5:3100/loki/api/v1/push \
+						ALLOY_HOST_INSTANCE=check-host \
+						sh deploy/run.sh "$$base-99999" config -q ;; \
+			esac; \
+		done; \
+		printf '%s\n' '部署清单 deploy-check 校验通过'
 
 console:
-	@NODE='$(subst ','\'',$(NODE))' OPTS='$(subst ','\'',$(OPTS))' CMD='$(subst ','\'',$(CMD))' \
-		GRAFANA_ADMIN_PASSWORD="$${GRAFANA_ADMIN_PASSWORD:-unused}" sh -eu -c ' \
+	@ENV='$(subst ','\'',$(ENV))' NODE='$(subst ','\'',$(NODE))' OPTS='$(subst ','\'',$(OPTS))' CMD='$(subst ','\'',$(CMD))' \
+		sh -eu -c ' \
 		if [ -n "$$CMD" ] && [ -z "$$OPTS" ]; then \
-			exec docker compose -f monitoring/compose.yaml exec -T "$$NODE" \
-				../skynet_base/3rd/skynet-console/bin/skynet-console "$$CMD"; \
+			exec sh deploy/run.sh "$$ENV" console "$$NODE" "$$CMD"; \
 		elif [ -n "$$CMD" ]; then \
-			tty_flags="-T"; if [ -t 0 ] && [ -t 1 ]; then tty_flags="-it"; fi; \
-			exec docker compose -f monitoring/compose.yaml exec $$tty_flags "$$NODE" \
-				../skynet_base/3rd/skynet-console/bin/skynet-console $$OPTS -- "$$CMD"; \
+			exec sh deploy/run.sh "$$ENV" console "$$NODE" $$OPTS -- "$$CMD"; \
 		else \
-			tty_flags="-i"; if [ -t 0 ] && [ -t 1 ]; then tty_flags="-it"; fi; \
-			exec docker compose -f monitoring/compose.yaml exec $$tty_flags "$$NODE" \
-				../skynet_base/3rd/skynet-console/bin/skynet-console $$OPTS; \
+			exec sh deploy/run.sh "$$ENV" console "$$NODE" $$OPTS; \
 		fi'
 
 dev-shell:
@@ -204,7 +224,7 @@ check-basic: format-changed check-format
 	@python3 "$(REPOSITORY)/.agents/skills/game-sdk/scripts/check_game_sdk.py"
 	@$(MAKE) test
 
-check: check-basic monitor-check
+check: check-basic monitor-check deploy-check
 	@$(MAKE) DEV_IMAGE_DEP= test-two-node
 	@$(MAKE) DEV_IMAGE_DEP= test-fault
 

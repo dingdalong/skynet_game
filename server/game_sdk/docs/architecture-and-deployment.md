@@ -19,13 +19,13 @@ flowchart TB
     subgraph L2["第 2 层：server/game_sdk（本游戏多节点公共层）"]
         SDK_CODE["协议路由 · 玩法基础包 · 商业化风控 · 配表/收件箱 · GM/审计 · mongodb-orm · database.game · admin"]
         SHARED["共享真源：proto/（客户端协议） · data/（共享配表）"]
-        SDK_IMG["skynet-game-sdk-runtime / dev:local"]
+        SDK_IMG["skynet-game-sdk-runtime / dev"]
     end
 
-    subgraph L3["第 3 层：业务节点与项目编排（节点间互不跨目录引用源码）"]
+    subgraph L3["第 3 层：业务节点与部署编排（节点间互不跨目录引用源码）"]
         GATE["server/gate → skynet-game-gate:X.Y.Z"]
         GAME["server/game → skynet-game-game:X.Y.Z"]
-        MON["server/monitoring（本地联启编排 · 游戏告警规则与单测 · 游戏总览看板）"]
+        DEP["server/deploy（run.sh · Compose 积木 · 分层配置 · 环境清单 · 监控规则与看板）"]
     end
 
     BASE_IMG --> SDK_IMG
@@ -113,7 +113,7 @@ flowchart LR
 
 - **业务机**：运行 `gate` 与 `game` 容器（规模增长时可拆分为独立网关机与逻辑机）；如需请求公网 HTTPS/第三方审核与支付接口，同机或内网部署出站代理 Sidecar（见 [external-and-commerce.md](external-and-commerce.md)）。
 - **数据机**：运行 MongoDB（持久化真源）与 Redis（AOF/RDB 持久化，减少重启回源数据库）。
-- **监控中心机**：单独部署一套中心栈（底座 [compose.center.yaml](../../skynet_base/deploy/monitoring/compose.center.yaml)），挂载本仓 [prometheus/rules](../../monitoring/prometheus/rules) 与 [grafana/dashboards](../../monitoring/grafana/dashboards)，避免与游戏争抢内存和磁盘，且业务机故障时监控仍能报出掉线。小规模阶段可暂与数据机合布，代价是同机故障时失去观测。
+- **监控中心机**：单独部署一套中心栈（底座 [compose.center.yaml](../../skynet_base/deploy/monitoring/compose.center.yaml)），挂载本仓 [prometheus/rules](../../deploy/monitoring/prometheus/rules) 与 [grafana/dashboards](../../deploy/monitoring/grafana/dashboards)，避免与游戏争抢内存和磁盘，且业务机故障时监控仍能报出掉线。小规模阶段可暂与数据机合布，代价是同机故障时失去观测。
 - **宿主机采集端（Alloy）**：**每台运行 Docker 的机器（含监控中心机自身）各部署一个独立 Alloy 容器**（底座 [compose.agent.yaml](../../skynet_base/deploy/monitoring/compose.agent.yaml)），统一采集主机指标、容器指标、全部容器 stdout 日志与打标节点的 `/metrics` 并推送中心端。容器标签约定、Docker `json-file` 轮转 `daemon.json`、日志留存与平台差异详见 [monitoring.md](../../skynet_base/docs/monitoring.md)。
 
 ### 2. 网络分区与端口暴露红线
@@ -124,7 +124,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | WebSocket 客户端入口 | `gate`（`.ws_gate`） | 公网（生产前置 TLS/LB 终结 `wss://`） | 入口限流、帧长/握手超时与连接上限保护 |
 | Skynet Cluster 节点互通 | `gate` / `game` | 仅受信任私网 / 安全组白名单 | 内网互信显式声明 `cluster.auth = "none"`，**严禁暴露公网**（见 [network.md](../../skynet_base/docs/network.md)） |
-| 运维 HTTP（`/healthz`、`/metrics`、`POST /gm/:cmd`） | `gate` / `game`（`.admin`） | 仅容器内网（供同机 Alloy 抓取）或受控私网 GM 网关 | 容器内可绑 `0.0.0.0`，**严禁将 admin 端口映射到宿主机或公网，也禁止该服务使用 `network_mode: host`**（由底座 [check.sh](../../skynet_base/deploy/monitoring/check.sh) 基于展开后的 compose JSON 强制拦截）；GM 强制 HMAC 验签 |
+| 运维 HTTP（`/healthz`、`/metrics`、`POST /gm/:cmd`） | `gate` / `game`（`.admin`） | 仅容器内网（供同机 Alloy 抓取）或受控私网 GM 网关 | 容器内可绑 `0.0.0.0`；**只有 `game` 的 admin 端口可以映射，只在 [gm-port.yaml](../../deploy/stacks/gm-port.yaml) 里写，绑内网 IP，由安全组只放行 GM 后台**，`gate` 的 admin 端口严禁映射，也禁止游戏服务使用 `network_mode: host`（由 [check_game_sdk.py](../../../.agents/skills/game-sdk/scripts/check_game_sdk.py) 强制拦截）；GM 强制 HMAC 验签 |
 | 现场诊断控制台 | `gate` / `game`（`skynet_console`） | 仅容器内 `127.0.0.1` | 源码硬断言仅绑回环，不映射宿主机；经容器 `exec` 进入操作 |
 | 数据库与缓存 | `MongoDB` / `Redis` | 仅业务机可访问的内网段 | 启用认证密钥，绝不开放公网 |
 | 监控接收端口（`remote_write` / `Loki push`） | 监控中心 `Prometheus` / `Loki` | 仅允许各宿主机 Alloy 所在内网访问 | 默认只绑 `127.0.0.1`，多机部署通过 `CENTER_BIND_HOST`（或 `PROMETHEUS_BIND_HOST` / `LOKI_BIND_HOST`）改为内网 IP 并按安全组放行；未启用 Prometheus lifecycle 关闭接口 |
@@ -135,9 +135,9 @@ flowchart LR
 
 ## 四、部署前置准备与生产红线
 
-1. **只读密钥文件注入与必填管理口令**：业务密钥通过 `*_FILE` 环境变量挂载只读密钥文件（不在命令行或镜像层明文固化），生产须准备 `MONGO_ROOT_PASSWORD_FILE`、`AUTH_SECRET_FILE`、`ADMIN_SECRET_FILE`，并显式配置 `GRAFANA_ADMIN_PASSWORD`（本地联调由 `make -C server monitor-up` 自动生成至被忽略的 `build/monitoring/`，含 `grafana.password`）。
-2. **只读共享配表**：业务容器只读挂载 `data/` 目录，确保配表变更受控发布并通过两段式 `datacheck` 校验。
-3. **生产环境自动阻断项**：`GAME_ENV=prod` 下 [game/config.lua](../src/lualib/game/config.lua) 在启动期强制拦截 `auth.mode = "dev"`、`gm.client_enabled = true` 与 `http_client.allow_unsafe_direct = true`。
+1. **只读密钥文件注入与必填管理口令**：业务密钥通过 Compose `secrets` 挂载为容器内只读文件（不在命令行或镜像层明文固化），正式服须在 `server/deploy/secrets/prod/` 准备 `mongo.password`、`redis.password`、`auth.secret`、`admin.secret`（具体部署清单与操作步骤见 [server/deploy/README.md](../../deploy/README.md)），并显式配置 `GRAFANA_ADMIN_PASSWORD`。
+2. **只读共享配表与配置分层**：业务容器只读挂载 `data/` 目录，确保配表变更受控发布并通过两段式 `datacheck` 校验；随环境变化的游戏设置写入 `server/deploy/config/` 并打入镜像（`dev.lua` / `prod.lua`）。
+3. **生产环境自动阻断项**：`runtime.env == "prod"` 下 [game/config.lua](../src/lualib/game/config.lua) 在启动期强制拦截 `auth.mode = "dev"`、`gm.client_enabled = true` 与 `http_client.allow_unsafe_direct = true`。
 4. **节点与数据唯一性前提**：
    - 同一拓扑内每个 `game` 节点名（`node.name`）保持单实例运行，路由表（`topology.game_nodes` / `agents_per_game`）在所有 `gate` 与 `game` 节点间必须一致（见 [protocol-and-push.md](protocol-and-push.md)）；监控侧 `instance` 自动合成 `<host>/<node>` 防止多机同名节点冲突；
    - 凡要求内部 UUID 全局唯一的节点，必须共享同一份固定节点编号登记源或预先划分互不重叠的编号段（见 [gameplay-core.md](gameplay-core.md#uuid-lifetime)）；
@@ -149,7 +149,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    DEV["本地开发：make -C server check / monitor-up"] --> SNAP["存档有变更：schema-release VERSION=X.Y.Z"]
+    DEV["本地开发：make -C server check / up"] --> SNAP["存档有变更：schema-release VERSION=X.Y.Z"]
     SNAP --> REL["发版门禁：vX.Y.Z tag / release-check"]
     REL --> PUSH["在线交付：推送 gate:X.Y.Z 与 game:X.Y.Z"]
     REL --> TAR["离线交付：export-release 归档镜像与清单"]
@@ -158,7 +158,7 @@ flowchart LR
 | 场景 | 标准入口 | 说明与细节入口 |
 | --- | --- | --- |
 | 本地开发与全量自检 | `make -C server check` · `make -C server build` | 格式检查、双层 SDK 自检、全部单测、监控配置/规则单测/compose 校验、真实双节点集成与故障测试，与 [server-ci.yml](../../../.github/workflows/server-ci.yml) 一致 |
-| 本地一键监控联调 | `make -C server monitor-up` / `monitor-down` | 基于 [server/monitoring/compose.yaml](../../monitoring/compose.yaml) 拉起完整监控栈与 `mongo`/`redis`/`game`/`gate`；配合 `make -C server console` 实操诊断 |
+| 本地全套 / 共享机 / 正式服运行 | `make -C server up` / `down` · `server/deploy/run.sh` | 统一部署入口、一机多开、清库、热修与运维交付清单详见 [server/deploy/README.md](../../deploy/README.md) |
 | 正式发版与防漏快照 | `schema-release` → `release-check APP_VERSION=X.Y.Z` | 整服 `gate`/`game` 共用发版号；存档结构或迁移有变更时先留存快照再发版（演进原则见 [player-and-modules.md](player-and-modules.md)，CI 流水线见 [server-release.yml](../../../.github/workflows/server-release.yml)） |
 | 离线生产镜像分发 | `make -C server export-release APP_VERSION=X.Y.Z` | 打包 `skynet-game-gate:X.Y.Z`、`skynet-game-game:X.Y.Z` 与校验清单至 `build/` |
 | 无网内网开发准备 | `make -C server export-env` → `import-env` + `OFFLINE=1` | 一次打包底座预制环境镜像、测试 `MongoDB`/`Redis` 与 `images.env` 全部监控镜像，导入后全程断网构建测试（变量详见 [skynet_base/README.md](../../skynet_base/README.md)） |

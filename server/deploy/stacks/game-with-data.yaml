@@ -1,0 +1,8 @@
+# 仅给 all-in-one 使用：确保 mongo / redis 就绪后再启动 game。
+services:
+  game:
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

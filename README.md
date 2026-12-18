@@ -24,6 +24,7 @@ flowchart LR
 | 想看什么 | 入口文档 |
 | --- | --- |
 | 全景架构、多机部署拓扑、网络端口红线、发版与日常运维 | [系统架构与部署运维指南](server/game_sdk/docs/architecture-and-deployment.md) |
+| 本地全套、共享开发机与正式服部署操作、ID 分配表与运维清单 | [部署与运维指南](server/deploy/README.md) |
 | 游戏公共层专题手册与全部模块源码索引 | [server/game_sdk/README.md](server/game_sdk/README.md) |
 | 客户端线协议、16B 帧头、错误码与重连补帧契约 | [proto/README.md](proto/README.md) · [proto/schema.proto](proto/schema.proto) |
 | 跨项目通用底座、预制镜像、监控栈接入与线上排障手册 | [server/skynet_base/README.md](server/skynet_base/README.md) · [monitoring.md](server/skynet_base/docs/monitoring.md) · [diagnostics.md](server/skynet_base/docs/diagnostics.md) |
@@ -39,7 +40,7 @@ flowchart LR
 | `server/game_sdk` | 第 2 层：游戏领域多节点公共层（协议路由、玩法基础包、商业化风控、配表/收件箱、GM/审计、`mongodb-orm`、`database.game`、`admin`） |
 | `server/gate` | 第 3 层：WebSocket 接入网关节点（`ws_gate` + `gate.session` + `admin`） |
 | `server/game` | 第 3 层：游戏逻辑节点（`login` + `agent×N` + `player` 模块体系 + `schema/` 存档 + `datacheck` + `database.game` + 节点公共服务） |
-| `server/monitoring` | 本地一键监控编排（`include` 底座中心栈与 Alloy + 游戏节点）、游戏告警规则/单测与游戏总览 Grafana 看板 |
+| `server/deploy` | 统一部署入口（`run.sh`、Compose 积木、分层游戏配置、环境清单、开发密钥、游戏监控规则/单测与看板） |
 | `server/tests` | 隔离 MongoDB / Redis 容器 + 真实 `game` / `gate` 双节点集成冒烟与故障演练套件 |
 
 ## 快速开始
@@ -67,14 +68,15 @@ make -C server build
 | `make -C server dev-shell` | 以离线 `dev` 容器打开交互式开发终端 |
 | `make -C server format SCOPE=all` | 格式化全部自有 Lua 与 `.proto` 文件 |
 
-### 本地监控与现场诊断
+### 本地运行、监控与现场诊断
 
 | 命令 | 说明 |
 | --- | --- |
-| `make -C server monitor-up` | 构建镜像、自动生成本地开发密钥到 `build/monitoring/` 并拉起本地监控栈与 `gate`/`game`/`mongo`/`redis` |
-| `make -C server monitor-down` | 停止并移除本地监控栈与游戏节点容器 |
-| `make -C server monitor-check` | 容器内 `--network none` 校验底座与游戏监控配置、告警规则单测、看板 JSON 与 compose 编排 |
-| `make -C server console NODE=game CMD="top"` | 通过 `skynet-console` 执行诊断命令（支持 `OPTS="-w 2"` 或省略 `CMD` 进入 REPL，排障流程见 [diagnostics.md](server/skynet_base/docs/diagnostics.md)） |
+| `make -C server up` | 构建镜像并按 `server/deploy/envs/all-in-one.env` 拉起本地全套（`gate`/`game`/`mongo`/`redis` + 监控栈）；可传 `ENV=dev` 起共享机私服 |
+| `make -C server down` | 按对应部署清单优雅停服并移除容器（默认 `ENV=all-in-one`） |
+| `make -C server monitor-check` | 容器内 `--network none` 校验底座与游戏监控配置、告警规则单测与看板 JSON |
+| `make -C server deploy-check` | 校验 `server/deploy/envs/` 下全部部署清单配置完整合法 |
+| `make -C server console NODE=game CMD="top"` | 通过 `skynet-console` 执行诊断命令（支持 `ENV=...`、`OPTS="-w 2"` 或省略 `CMD` 进入 REPL，排障流程见 [diagnostics.md](server/skynet_base/docs/diagnostics.md)） |
 
 ### 构建、发版与离线交付
 

@@ -1,0 +1,5 @@
+# 让外部 GM 后台能访问 game 的管理端口。谁能连由云安全组控制：只放行 GM 后台的 IP。
+services:
+  game:
+    ports:
+      - "${GM_BIND_HOST:?缺少 GM_BIND_HOST}:193${PORT_FIX:-00}:19202"

@@ -43,8 +43,6 @@ jobs:
             exit 1
           fi
           printf 'app_version=%s\n' "$ver" >> "$GITHUB_OUTPUT"
-      - name: Pull test MongoDB image
-        run: docker pull mongo:8.0
       - name: Run release gate and build versioned images
         env:
           APP_VERSION: ${{ steps.version.outputs.app_version }}

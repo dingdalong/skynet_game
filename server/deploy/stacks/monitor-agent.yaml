@@ -1,0 +1,5 @@
+include:
+  - path: ../skynet_base/deploy/monitoring/compose.agent.yaml
+    env_file:
+      - ../skynet_base/deploy/monitoring/images.env
+      - ./monitoring/monitoring.env

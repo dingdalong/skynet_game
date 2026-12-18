@@ -18,7 +18,7 @@
 
 ## 一、`admin` HTTP 服务与暴露边界
 
-- **仅内网或回环暴露**：每个节点启动独立 `.admin` 服务，默认仅绑定回环地址；容器部署下的绑定与端口隔离红线见 [architecture-and-deployment.md](architecture-and-deployment.md)。`gate` 仅挂载 `GET /healthz` 与 `GET /metrics`；`game` 额外挂载签名 `POST /gm/:command` 并转发至 `.login:gm_execute`。
+- **仅内网或回环暴露**：每个节点启动独立 `.admin` 服务，默认仅绑定回环地址；**只有 `game` 的 admin 端口可以映射，只在 [gm-port.yaml](../../deploy/stacks/gm-port.yaml) 里写，绑内网 IP，由安全组只放行 GM 后台**，`gate` 的 admin 端口严禁映射（端口红线详见 [architecture-and-deployment.md](architecture-and-deployment.md)）。`gate` 仅挂载 `GET /healthz` 与 `GET /metrics`；`game` 额外挂载签名 `POST /gm/:command` 并转发至 `.login:gm_execute`。
 - **入站请求体保护**：底层复用了底座 `helper.http_server` 与 Skynet 原生 `httpd.read_request` 的接收期请求体大小限制（超限直接返回 `413`）及读超时保护，GM 接口仅接受 JSON Object 或空体。具体 HTTP 状态码映射以 [admin/init.lua](../src/service/admin/init.lua) 为准。
 
 ---
@@ -86,9 +86,9 @@ SHA256_HEX(BODY)
   - 延迟分布使用底座 `helper.metrics` 的 `histogram`：热路径通过 `Metrics.new_histogram()` 与 `Metrics.observe(state, sec)` 零分配累加，采集时经 `reg:set_histogram(name, labels, state)` 导出，并保持同一指标族桶边界一致、禁用保留标签名 `le`；
   - **所有标签严格限定为有界枚举集合**（如 `service`、已注册消息名、`ErrorCode` 名称、`status = "ok" | "fail"`），**严禁将 `player_id`、`account`、`session_id` 或 `ip` 等无界高基数字段放入标签**。直方图会按桶数放大时间序列，更应克制标签维度（例如仅按已注册消息名区分或无额外业务标签）。
   - 各服务暴露的具体指标名称以 `ws_gate`、`login`、`agent`、`database`、`uuid_mgr`、`mail`、`alert`、`http_client` 源码中的 `metrics()` 实现为准。
-- **容器接入与自动发现**：本地联启编排见 [server/monitoring/compose.yaml](../../monitoring/compose.yaml)，`skynet.metrics.*` 容器标签与抓取机制见底座 [monitoring.md](../../skynet_base/docs/monitoring.md)，网络暴露红线见 [architecture-and-deployment.md](architecture-and-deployment.md)。
+- **容器接入与自动发现**：统一部署编排见 [server/deploy/README.md](../../deploy/README.md)，`skynet.metrics.*` 容器标签与抓取机制见底座 [monitoring.md](../../skynet_base/docs/monitoring.md)，网络暴露红线见 [architecture-and-deployment.md](architecture-and-deployment.md)。
 - **新增业务指标到看板与告警的流程**：
   1. 在目标服务的 `metrics()` 钩子新增有界 `counter`/`gauge`/`histogram` 指标，并补齐对应单测；
-  2. 在 `server/monitoring/grafana/dashboards/game-overview.json`（或同目录新看板）补充对应面板（数据源引用预置 UID `prometheus` / `loki`）；
-  3. 若需告警，在 `server/monitoring/prometheus/rules/game.yml` 新增规则，并在 `server/monitoring/prometheus/tests/game.test.yml` 补齐 `promtool` 规则单测；
+  2. 在 `server/deploy/monitoring/grafana/dashboards/game-overview.json`（或同目录新看板）补充对应面板（数据源引用预置 UID `prometheus` / `loki`）；
+  3. 若需告警，在 `server/deploy/monitoring/prometheus/rules/game.yml` 新增规则，并在 `server/deploy/monitoring/prometheus/tests/game.test.yml` 补齐 `promtool` 规则单测；
   4. 运行 `make -C server monitor-check`（已纳入 `make -C server check`）离线校验配置、规则单测与看板 JSON。

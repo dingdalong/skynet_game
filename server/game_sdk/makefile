@@ -8,7 +8,8 @@ BASE_DIR := $(abspath ../skynet_base)
 ENV_IMAGE_ENV := BASE_IMAGE_MODE="$(BASE_IMAGE_MODE)" BASE_IMAGE_REGISTRY="$(BASE_IMAGE_REGISTRY)" BASE_IMAGE_TAG="$(BASE_IMAGE_TAG)" BASE_IMAGE_PULL_ALWAYS="$(BASE_IMAGE_PULL_ALWAYS)" OFFLINE="$(OFFLINE)" BUILD_PLATFORM="$(BUILD_PLATFORM)"
 BASE_RUNTIME_IMAGE := $(shell $(ENV_IMAGE_ENV) sh "$(BASE_DIR)/deploy/env-images.sh" image runtime)
 BASE_DEV_IMAGE := $(shell $(ENV_IMAGE_ENV) sh "$(BASE_DIR)/deploy/env-images.sh" image dev)
-RUNTIME_IMAGE := skynet-game-sdk-runtime:local
+IMAGE_TAG ?= local
+RUNTIME_IMAGE := skynet-game-sdk-runtime:$(IMAGE_TAG)
 DEV_IMAGE := skynet-game-sdk-dev:local
 DEV_RUN := docker run --rm --init
 DOCKER_BUILD := BUILD_NETWORK=none sh server/skynet_base/deploy/docker-build.sh --load -f server/game_sdk/Dockerfile

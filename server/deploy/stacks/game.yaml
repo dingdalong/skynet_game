@@ -1,0 +1,127 @@
+name: sg-${AREA_ID:?缺少 AREA_ID}-${SERVER_ID:?缺少 SERVER_ID}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+services:
+  game:
+    image: ${IMAGE_PREFIX:-}skynet-game-game:${IMAGE_TAG:?缺少 IMAGE_TAG}
+    init: true
+    stop_grace_period: 8760h
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      SKYNET_CFG_OVERRIDE: /opt/skynet/server/deploy/config/${GAME_CONFIG:?缺少 GAME_CONFIG}.lua
+      SKYNET_LOG_LEVEL:
+      AREA_ID: ${AREA_ID}
+      SERVER_ID: ${SERVER_ID}
+      MONGO_HOST: ${MONGO_HOST:?缺少 MONGO_HOST}
+      MONGO_PORT: ${MONGO_PORT:-27017}
+      MONGO_USERNAME:
+      MONGO_ROOT_PASSWORD_FILE: /run/secrets/mongo.password
+      REDIS_HOST:
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_USERNAME:
+      REDIS_CLUSTER_NODES:
+      REDIS_PASSWORD_FILE: /run/secrets/redis.password
+      AUTH_SECRET_FILE: /run/secrets/auth.secret
+      ADMIN_SECRET_FILE: /run/secrets/admin.secret
+      GAME_ADMIN_HOST: 0.0.0.0
+      GAME_ADMIN_PORT: "19202"
+      CLUSTER_BIND_HOST: 0.0.0.0
+      GAME_CLUSTER_PORT: "19002"
+      GATE_ADDR: gate:19001
+      SKYNET_DEBUG_CONSOLE_PORT: "18002"
+      HTTP_CLIENT_EGRESS_PROXY_URL:
+    secrets:
+      - mongo.password
+      - redis.password
+      - auth.secret
+      - admin.secret
+    labels:
+      skynet.metrics.port: "19202"
+      skynet.metrics.path: "/metrics"
+      skynet.node: "game-${AREA_ID}-${SERVER_ID}"
+    volumes:
+      - type: bind
+        source: ../../data
+        target: /opt/skynet/data
+        read_only: true
+        bind:
+          create_host_path: false
+    mem_limit: ${GAME_MEM_LIMIT:-1g}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "../skynet_base/bin/lua", "../skynet_base/deploy/healthcheck.lua", "19202"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  gate:
+    image: ${IMAGE_PREFIX:-}skynet-game-gate:${IMAGE_TAG:?缺少 IMAGE_TAG}
+    init: true
+    stop_grace_period: 8760h
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      SKYNET_CFG_OVERRIDE: /opt/skynet/server/deploy/config/${GAME_CONFIG:?缺少 GAME_CONFIG}.lua
+      SKYNET_LOG_LEVEL:
+      AREA_ID: ${AREA_ID}
+      SERVER_ID: ${SERVER_ID}
+      ADMIN_SECRET_FILE: /run/secrets/admin.secret
+      GATE_ADMIN_HOST: 0.0.0.0
+      GATE_ADMIN_PORT: "19201"
+      CLUSTER_BIND_HOST: 0.0.0.0
+      GATE_CLUSTER_PORT: "19001"
+      GAME_ADDR: game:19002
+      GATE_WS_HOST: 0.0.0.0
+      GATE_WS_PORT: "19100"
+      GATE_WS_PATH: /ws
+      SKYNET_DEBUG_CONSOLE_PORT: "18001"
+    secrets:
+      - admin.secret
+    ports:
+      - "${GATE_WS_BIND_HOST:-127.0.0.1}:191${PORT_FIX:-00}:19100"
+    labels:
+      skynet.metrics.port: "19201"
+      skynet.metrics.path: "/metrics"
+      skynet.node: "gate-${AREA_ID}-${SERVER_ID}"
+      skynet.port_fix: "${PORT_FIX:-00}"
+    volumes:
+      - type: bind
+        source: ../../data
+        target: /opt/skynet/data
+        read_only: true
+        bind:
+          create_host_path: false
+    mem_limit: ${GATE_MEM_LIMIT:-512m}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "../skynet_base/bin/lua", "../skynet_base/deploy/healthcheck.lua", "19201"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    depends_on:
+      game:
+        condition: service_healthy
+
+secrets:
+  mongo.password:
+    file: ${SECRETS_DIR:?缺少 SECRETS_DIR}/mongo.password
+  redis.password:
+    file: ${SECRETS_DIR:?缺少 SECRETS_DIR}/redis.password
+  auth.secret:
+    file: ${SECRETS_DIR:?缺少 SECRETS_DIR}/auth.secret
+  admin.secret:
+    file: ${SECRETS_DIR:?缺少 SECRETS_DIR}/admin.secret

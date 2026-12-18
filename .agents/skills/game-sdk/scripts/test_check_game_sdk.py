@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_game_sdk import check_lua_source_redlines, check_no_line_refs
+from check_game_sdk import check_deploy_redlines, check_lua_source_redlines, check_no_line_refs
 
 
 class LineReferenceTests(unittest.TestCase):
@@ -98,6 +98,100 @@ class PlayerModuleRedlineTests(unittest.TestCase):
             errors,
         )
         self.assertEqual(errors, [])
+
+
+class DeployRedlineTests(unittest.TestCase):
+    def _run(self, stacks: dict[str, str], envs: dict[str, str] | None = None) -> list[str]:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "stacks").mkdir()
+            (root / "envs").mkdir()
+            for name, content in stacks.items():
+                (root / "stacks" / name).write_text(content, encoding="utf-8")
+            for name, content in (envs or {}).items():
+                (root / "envs" / name).write_text(content, encoding="utf-8")
+            errors: list[str] = []
+            check_deploy_redlines(root, errors)
+            return errors
+
+    def test_allow_valid_gm_port_and_game_stack(self):
+        errors = self._run(
+            {
+                "game.yaml": (
+                    "services:\n"
+                    "  game:\n"
+                    "    environment:\n"
+                    "      GAME_ADMIN_PORT: '19202'\n"
+                    "    labels:\n"
+                    "      skynet.metrics.port: '19202'\n"
+                    "  gate:\n"
+                    "    environment:\n"
+                    "      GATE_ADMIN_PORT: '19201'\n"
+                    "    ports:\n"
+                    "      - '${GATE_WS_BIND_HOST:-127.0.0.1}:191${PORT_FIX:-00}:19100'\n"
+                ),
+                "gm-port.yaml": (
+                    "services:\n"
+                    "  game:\n"
+                    "    ports:\n"
+                    "      - '${GM_BIND_HOST:?缺少 GM_BIND_HOST}:193${PORT_FIX:-00}:19202'\n"
+                ),
+            },
+            {
+                "dev.env": "GM_BIND_HOST=${GM_BIND_HOST:-10.0.0.10}\n",
+                "prod.env": "GM_BIND_HOST=${GM_BIND_HOST:?缺少 GM_BIND_HOST}\n",
+            },
+        )
+        self.assertEqual(errors, [])
+
+    def test_reject_admin_port_leaks_and_host_network(self):
+        cases = [
+            (
+                {"game.yaml": "services:\n  gate:\n    ports:\n      - '127.0.0.1:19201:19201'\n"},
+                {},
+                "19201",
+            ),
+            (
+                {"game.yaml": "services:\n  game:\n    ports:\n      - '10.0.0.1:19300:19202'\n"},
+                {},
+                "gm-port.yaml",
+            ),
+            (
+                {"gm-port.yaml": "services:\n  game:\n    ports:\n      - '0.0.0.0:19300:19202'\n"},
+                {},
+                "GM_BIND_HOST",
+            ),
+            (
+                {"gm-port.yaml": "services:\n  game:\n    ports:\n      - '${GM_BIND_HOST:-0.0.0.0}:19300:19202'\n"},
+                {},
+                "GM_BIND_HOST",
+            ),
+            (
+                {"gm-port.yaml": "services:\n  gate:\n    ports:\n      - '${GM_BIND_HOST}:19301:19201'\n"},
+                {},
+                "19201",
+            ),
+            (
+                {"game.yaml": "services:\n  game:\n    network_mode: host\n"},
+                {},
+                "network_mode: host",
+            ),
+            (
+                {},
+                {"prod.env": "GM_BIND_HOST=0.0.0.0\n"},
+                "GM_BIND_HOST",
+            ),
+            (
+                {},
+                {"dev.env": "GM_BIND_HOST=${GM_BIND_HOST:-0.0.0.0}\n"},
+                "GM_BIND_HOST",
+            ),
+        ]
+        for stacks, envs, keyword in cases:
+            with self.subTest(keyword=keyword, stacks=stacks, envs=envs):
+                errors = self._run(stacks, envs)
+                self.assertEqual(len(errors), 1)
+                self.assertIn(keyword, errors[0])
 
 
 if __name__ == "__main__":

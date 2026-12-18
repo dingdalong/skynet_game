@@ -16,3 +16,6 @@ logs/
 .agents/experience/
 .plan/
 server/game/src/lualib/player/save_schema.lua
+server/deploy/envs/*.local.env
+server/deploy/secrets/*
+!server/deploy/secrets/dev/

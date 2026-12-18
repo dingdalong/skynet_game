@@ -26,4 +26,8 @@ server/skynet_base/3rd/skynet/luaclib
 server/skynet_base/3rd/skynet/3rd/lua/lua
 server/skynet_base/3rd/skynet/3rd/lua/luac
 server/skynet_base/3rd/skynet/3rd/jemalloc
+server/deploy/secrets/
+server/deploy/secrets/**
+server/deploy/envs/
+server/deploy/envs/**
 **/__pycache__

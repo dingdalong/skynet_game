@@ -1,0 +1,73 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+services:
+  mongo:
+    image: mongo:8.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/mongo.password
+    secrets:
+      - mongo.password
+    ports:
+      - "${DATA_BIND_HOST:-127.0.0.1}:${MONGO_PUBLISH_PORT:-27017}:27017"
+    volumes:
+      - mongo_data:/data/db
+    mem_limit: ${MONGO_MEM_LIMIT:-1g}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "sh",
+          "-c",
+          "test \"$$(cat /proc/1/comm)\" = mongod && mongosh --quiet --eval 'quit(db.runCommand({ping:1}).ok ? 0 : 1)'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  redis:
+    image: redis:7.2
+    command:
+      [
+        "sh",
+        "-c",
+        "exec docker-entrypoint.sh redis-server --appendonly yes --requirepass \"$$(cat /run/secrets/redis.password)\"",
+      ]
+    secrets:
+      - redis.password
+    ports:
+      - "${DATA_BIND_HOST:-127.0.0.1}:${REDIS_PUBLISH_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    mem_limit: ${REDIS_MEM_LIMIT:-256m}
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "sh",
+          "-c",
+          "REDISCLI_AUTH=\"$$(cat /run/secrets/redis.password)\" redis-cli ping | grep -qx PONG",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+secrets:
+  mongo.password:
+    file: ${SECRETS_DIR:?缺少 SECRETS_DIR}/mongo.password
+  redis.password:
+    file: ${SECRETS_DIR:?缺少 SECRETS_DIR}/redis.password
+
+volumes:
+  mongo_data:
+  redis_data:

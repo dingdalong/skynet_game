@@ -12,6 +12,8 @@ GAME_SDK_ROOT = REPO_ROOT / "server" / "game_sdk"
 DOCS_DIR = GAME_SDK_ROOT / "docs"
 README_DOC = GAME_SDK_ROOT / "README.md"
 PROTO_README_DOC = REPO_ROOT / "proto" / "README.md"
+DEPLOY_DIR = REPO_ROOT / "server" / "deploy"
+DEPLOY_README_DOC = DEPLOY_DIR / "README.md"
 SKILL_DOC = Path(__file__).resolve().parents[1] / "SKILL.md"
 GAME_NODES = ("gate", "game")
 
@@ -60,6 +62,15 @@ HTTP_CLIENT_ADDR_RE = re.compile(r"""["']\.http_client["']""")
 OS_TIME_RE = re.compile(r"\bos\.time\s*\(")
 MARK_DIRTY_RE = re.compile(r"\bmark_dirty\s*\(")
 ORM_INTERNAL_CALL_RE = re.compile(r"\borm\.(?:clear_dirty|commit_mongo)\s*\(")
+
+DEPLOY_NETWORK_HOST_RE = re.compile(r"""^\s*network_mode\s*:\s*["']?host["']?(?:\s|$)""")
+DEPLOY_PORTS_KEY_RE = re.compile(r"^(\s*)ports\s*:(.*)$")
+DEPLOY_ADMIN_PORT_RE = re.compile(r"""\b(19201|19202)\b""")
+DEPLOY_GM_PORT_ALLOWED_RE = re.compile(
+    r"""^\s*-\s*["']?\$\{GM_BIND_HOST(?::[?-][^}]*)?\}:(?:[^:\s"']|\$\{[^}]+\})+:19202(?:/tcp)?["']?\s*$"""
+)
+DEPLOY_GM_BIND_ENV_RE = re.compile(r"^\s*GM_BIND_HOST\s*=\s*(.*)$")
+DEPLOY_UNSAFE_BIND_RE = re.compile(r"""(?:^|[-=:\s"'\[])(?:0\.0\.0\.0|::)(?:$|[\s"'}\]])""")
 
 
 def rel_repo_str(path: Path) -> str:
@@ -342,6 +353,76 @@ def check_lua_source_redlines(rel_repo: str, raw_text: str, errors: list[str]) -
                 )
 
 
+def check_deploy_redlines(deploy_dir: Path, errors: list[str]) -> int:
+    """校验 server/deploy/stacks/*.yaml 与 envs/*.env 的 admin 端口与宿主网络红线。"""
+    scanned = 0
+    stacks_dir = deploy_dir / "stacks"
+    if stacks_dir.is_dir():
+        for yaml_file in sorted(stacks_dir.glob("*.yaml")):
+            scanned += 1
+            rel_repo = rel_repo_str(yaml_file)
+            in_ports_indent: int | None = None
+            for lineno, raw_line in enumerate(yaml_file.read_text(encoding="utf-8").splitlines(), start=1):
+                code_line = raw_line.split("#", 1)[0].rstrip()
+                stripped = code_line.strip()
+                if not stripped:
+                    continue
+                indent = len(code_line) - len(code_line.lstrip(" "))
+                if DEPLOY_NETWORK_HOST_RE.match(code_line):
+                    errors.append(
+                        f"禁止在部署积木中使用 network_mode: host: {rel_repo}:{lineno}: {raw_line.strip()}"
+                    )
+                if in_ports_indent is not None and indent <= in_ports_indent:
+                    in_ports_indent = None
+                ports_match = DEPLOY_PORTS_KEY_RE.match(code_line)
+                if ports_match:
+                    rest = ports_match.group(2).strip()
+                    if rest:
+                        m = DEPLOY_ADMIN_PORT_RE.search(rest)
+                        if m:
+                            errors.append(
+                                f"禁止在 {yaml_file.name} 映射 admin 端口 {m.group(1)}: {rel_repo}:{lineno}: {raw_line.strip()}"
+                            )
+                    else:
+                        in_ports_indent = len(ports_match.group(1))
+                    continue
+                if in_ports_indent is not None:
+                    m = DEPLOY_ADMIN_PORT_RE.search(code_line)
+                    if m:
+                        port = m.group(1)
+                        if port == "19201":
+                            errors.append(
+                                f"严禁将 gate admin 端口 19201 映射到宿主机: {rel_repo}:{lineno}: {raw_line.strip()}"
+                            )
+                        elif (
+                            yaml_file.name != "gm-port.yaml"
+                            or not DEPLOY_GM_PORT_ALLOWED_RE.match(code_line)
+                            or DEPLOY_UNSAFE_BIND_RE.search(code_line)
+                        ):
+                            errors.append(
+                                "只有 stacks/gm-port.yaml 可通过 ${GM_BIND_HOST} 映射 game admin 端口 19202: "
+                                f"{rel_repo}:{lineno}: {raw_line.strip()}"
+                            )
+
+    envs_dir = deploy_dir / "envs"
+    if envs_dir.is_dir():
+        for env_file in sorted(envs_dir.glob("*.env")):
+            scanned += 1
+            rel_repo = rel_repo_str(env_file)
+            for lineno, raw_line in enumerate(env_file.read_text(encoding="utf-8").splitlines(), start=1):
+                code_line = raw_line.split("#", 1)[0].strip()
+                if not code_line:
+                    continue
+                m = DEPLOY_GM_BIND_ENV_RE.match(code_line)
+                if m:
+                    val = m.group(1).strip()
+                    if val == "" or DEPLOY_UNSAFE_BIND_RE.search(val):
+                        errors.append(
+                            f"禁止将 GM_BIND_HOST 设为全网卡绑定（仅允许内网 IP）: {rel_repo}:{lineno}: {raw_line.strip()}"
+                        )
+    return scanned
+
+
 def check_redlines(errors: list[str]) -> int:
     roots = [GAME_SDK_ROOT / "src"] + [REPO_ROOT / "server" / node / "src" for node in GAME_NODES]
     scanned = 0
@@ -364,6 +445,7 @@ def main() -> int:
         README_DOC,
         SKILL_DOC,
         PROTO_README_DOC,
+        DEPLOY_README_DOC,
         REPO_ROOT / "AGENTS.md",
         REPO_ROOT / "README.md",
     )
@@ -390,7 +472,7 @@ def main() -> int:
         if proto_resolved not in skill_targets:
             errors.append(".agents/skills/game-sdk/SKILL.md 未导航到协议文档: proto/README.md")
 
-    for doc in (REPO_ROOT / "AGENTS.md", REPO_ROOT / "README.md"):
+    for doc in (REPO_ROOT / "AGENTS.md", REPO_ROOT / "README.md", DEPLOY_README_DOC):
         if doc.is_file():
             check_links(doc, anchor_cache, errors)
 
@@ -414,6 +496,7 @@ def main() -> int:
             errors.append(f"game_sdk docs/*.md 未登记模块: {path.relative_to(GAME_SDK_ROOT).as_posix()}")
 
     scanned = check_redlines(errors)
+    deploy_scanned = check_deploy_redlines(DEPLOY_DIR, errors)
     if errors:
         print(f"game_sdk 自检失败（共 {len(errors)} 项）：", file=sys.stderr)
         for err in errors:
@@ -423,7 +506,7 @@ def main() -> int:
     print(
         f"game_sdk 自检通过：{len(topic_docs)} 份主题手册与 proto/README.md 均已接入 README 与 Skill，"
         f"覆盖全部 {len(lua_files)} 个游戏公共层模块，"
-        f"扫描 {scanned} 个服务端源码文件（socket.bind / getenv / http.websocket / http.httpc / @gate 隔离 / 玩家模块红线全部通过），"
+        f"扫描 {scanned} 个服务端源码文件与 {deploy_scanned} 个部署清单/积木文件（红线全部通过），"
         f"全部文档格式与链接有效。"
     )
     return 0
