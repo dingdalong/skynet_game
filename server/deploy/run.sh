@@ -22,6 +22,20 @@ fi
 cmd=$2
 shift 2
 
+# 清掉清单里写死的变量（非 ${NAME...} 形式），防止宿主机 shell 环境变量盖掉 GAME_CONFIG / SECRETS_DIR 等。
+while IFS='=' read -r key val || [ -n "$key" ]; do
+    case "$key" in ''|'#'*|*[!A-Za-z0-9_]*) continue ;; esac
+    case "$val" in *"\${$key"*) ;; *) unset "$key" ;; esac
+done < "$manifest"
+
+check_port_fix() {
+    case "$1" in
+        [0-9][0-9]) return 0 ;;
+        *) printf 'PORT_FIX 必须是两位数字（00～99），当前值: %s\n' "$1" >&2; exit 1 ;;
+    esac
+}
+[ -z "${PORT_FIX:-}" ] || check_port_fix "$PORT_FIX"
+
 # 先读本机的值，再读清单：清单写死的改不了，写成 ${名字:-默认值} 的才能在 local.env 里改。
 compose() {
     if [ -f "$local_env" ]; then
@@ -33,64 +47,30 @@ compose() {
 
 check() {
     rendered=$(compose config)
-    secret_files=$(printf '%s\n' "$rendered" | awk '
-        BEGIN { sq = sprintf("%c", 39) }
-        /^secrets:[[:space:]]*$/ { in_secrets = 1; next }
-        /^[^[:space:]]/ { in_secrets = 0 }
-        in_secrets && /^[[:space:]]+file:[[:space:]]*/ {
-            sub(/^[[:space:]]+file:[[:space:]]*/, "")
-            sub(/[[:space:]]+$/, "")
-            first = substr($0, 1, 1)
-            last = substr($0, length($0), 1)
-            if ((first == "\"" && last == "\"") || (first == sq && last == sq)) {
-                $0 = substr($0, 2, length($0) - 2)
-            }
-            print
-        }
-    ')
     missing=0
-    if [ -n "$secret_files" ]; then
-        while IFS= read -r file; do
-            [ -n "$file" ] || continue
-            if [ ! -f "$file" ] || [ ! -s "$file" ]; then
-                printf '缺少密码文件: %s\n' "$file" >&2
-                missing=1
-            fi
-        done <<EOF
-$secret_files
-EOF
-    fi
+    for file in $(printf '%s\n' "$rendered" | sed -n '/^secrets:$/,/^[^ ]/s/^ *file: //p'); do
+        if [ ! -f "$file" ] || [ ! -s "$file" ]; then
+            printf '缺少密码文件: %s\n' "$file" >&2
+            missing=1
+        fi
+    done
     [ "$missing" -eq 0 ] || exit 1
+    pf=$(printf '%s\n' "$rendered" | sed -n 's/^ *skynet\.port_fix: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' | head -n 1)
+    [ -z "$pf" ] || check_port_fix "$pf"
     printf '环境 %s 配置齐全\n' "$env"
 }
 
 # 一机多开：对外端口是 191NN 和 193NN。没有 NN 就取本机最大的号加 1，写进 local.env，以后不再变。
 assign_port() {
-    existing_port=
-    if grep -q '^PORT_FIX=' "$manifest"; then
-        existing_port=$(sed -n 's/^PORT_FIX=//p' "$manifest" | tail -n 1)
-    elif [ -f "$local_env" ] && grep -q '^PORT_FIX=' "$local_env"; then
-        existing_port=$(sed -n 's/^PORT_FIX=//p' "$local_env" | tail -n 1)
-    fi
-    if [ -n "$existing_port" ] || grep -q '^PORT_FIX=' "$manifest" || { [ -f "$local_env" ] && grep -q '^PORT_FIX=' "$local_env"; }; then
-        case "$existing_port" in
-            [0-9][0-9]) return 0 ;;
-            *)
-                printf 'PORT_FIX 必须是两位数字（00～99），请检查 %s 或 %s\n' "$manifest" "$local_env" >&2
-                exit 1
-                ;;
-        esac
-    fi
+    [ -z "${PORT_FIX:-}" ] || return 0
+    for f in "$manifest" "$local_env"; do
+        if [ -f "$f" ] && grep -q '^PORT_FIX=' "$f"; then
+            check_port_fix "$(sed -n 's/^PORT_FIX=//p' "$f" | tail -n 1)"
+            return 0
+        fi
+    done
     ports=$(docker ps -a --filter label=skynet.port_fix --format '{{.Label "skynet.port_fix"}}')
-    last=$(printf '%s\n' "$ports" | awk '
-        /^[0-9]+$/ {
-            v = $0
-            sub(/^0+/, "", v)
-            if (v == "") v = 0
-            if (v + 0 > max) max = v + 0
-        }
-        END { print max + 0 }
-    ')
+    last=$(printf '%s\n' "$ports" | awk '/^[0-9]+$/ { sub(/^0+/, ""); if ($0 + 0 > m) m = $0 + 0 } END { print m + 0 }')
     next=$((last + 1))
     if [ "$next" -gt 99 ]; then
         printf '本机 01～99 的端口修正已用完，请在 %s 中手动指定空闲的两位数 PORT_FIX\n' "$local_env" >&2
@@ -110,6 +90,7 @@ cd "${NODE_CONTROL_DIR:-/tmp}"; token=$(date +%s)-$$
 {
     printf "%s\n" "$token"
     for file in "$@"; do
+        file=${file#./}
         case "$file" in "$node"/*) printf "%s\n" "${file#"$node"/}" ;; *) printf "../%s\n" "$file" ;; esac
     done
 } > skynet-hotfix.tmp
@@ -146,18 +127,12 @@ case "$cmd" in
         shift
         [ $# -gt 0 ] || { echo '请至少提供一个要热修的文件路径（相对 server/）' >&2; exit 1; }
         for file in "$@"; do
-            case "$file" in
-                ''|/*|./*|..|../*|*/..|*/../*|*/./*|*/)
-                    printf '非法热修文件路径（请使用相对 server/ 的规范路径，如 game/src/service/login/init.lua）: %s\n' "$file" >&2
-                    exit 1
-                    ;;
-            esac
-            if [ ! -f "../$file" ]; then
-                printf '找不到待热修文件: ../%s\n' "$file" >&2
-                exit 1
-            fi
+            [ -f "../${file#./}" ] || { printf '找不到待热修文件: ../%s\n' "${file#./}" >&2; exit 1; }
         done
-        for file in "$@"; do compose cp "../$file" "$node:/opt/skynet/server/$file"; done
+        for file in "$@"; do
+            f=${file#./}
+            compose cp "../$f" "$node:/opt/skynet/server/$f"
+        done
         compose exec -T "$node" sh -euc "$HOTFIX_REQUEST" hotfix "$node" "$@"
         ;;
     reset-db)
@@ -165,10 +140,7 @@ case "$cmd" in
         grep -Eq '^COMPOSE_FILE=.*stacks/reset-db\.yaml' "$manifest" || { echo '只有开发环境能清库' >&2; exit 1; }
         area=$(compose config --environment | sed -n 's/^AREA_ID=//p' | tail -n 1)
         case "$area" in
-            ''|0*|*[!0-9]*)
-                printf 'AREA_ID 必须是十进制正整数，当前值: %s\n' "$area" >&2
-                exit 1
-                ;;
+            ''|0*|*[!0-9]*) printf 'AREA_ID 必须是十进制正整数，当前值: %s\n' "$area" >&2; exit 1 ;;
         esac
         [ "${1:-}" = "$area" ] || {
             printf '请写上大区 ID 来确认: run.sh %s reset-db %s\n' "$env" "$area" >&2

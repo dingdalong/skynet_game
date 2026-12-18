@@ -96,24 +96,6 @@ local function read_uuid_fix_id_metric(host)
 end
 
 ---@param host string
----@param expected integer
----@param timeout_ticks integer
-local function wait_uuid_fix_id_metric(host, expected, timeout_ticks)
-    local deadline = skynet.now() + timeout_ticks
-    local last_val
-    while true do
-        last_val = read_uuid_fix_id_metric(host)
-        if last_val == expected then
-            return
-        end
-        if skynet.now() >= deadline then
-            error(string.format("等待 uuid_node_fix_id=%d 超时 (host=%s, actual=%s)", expected, host, tostring(last_val)))
-        end
-        skynet.sleep(15)
-    end
-end
-
----@param host string
 ---@param expected_node string
 local function verify_healthz(host, expected_node)
     local status, body = httpc.get(host, "/healthz")
@@ -835,12 +817,12 @@ local function run_phase1(
             "uuid_node_fix_id",
         }, "game")
         support.contains(game_metrics_body, 'code="FORBIDDEN"')
-        -- 按需懒申号：尚未调用过 UUID 生成前 fix_id 必须保持 0（不占号）
-        local pre_fix_id_str = ("\n" .. game_metrics_body .. "\n"):match(
+        -- 启动即完成 UUID 节点编号申请，并与 player_cmd gen_uuid 返回的 fix_id 一致
+        local boot_fix_id_str = ("\n" .. game_metrics_body .. "\n"):match(
             '\nuuid_node_fix_id%{service="%.uuid_mgr"%} (%d+)\n')
-        support.equal(tonumber(pre_fix_id_str), 0, "阶段 1 首次生成 UUID 前应保持 uuid_node_fix_id=0（不占号）")
+        local boot_fix_id = tonumber(boot_fix_id_str)
+        assert(boot_fix_id and boot_fix_id >= 1, "阶段 1 启动后应已分配合法 fix_id: " .. tostring(boot_fix_id_str))
 
-        -- 通过 player_cmd gen_uuid 首次触发懒申号，并核验指标刷新与返回 UUID 一致
         local uuid_status, uuid_body = post_gm(game_admin_host, admin_secret, "player_cmd", {
             player_id = login_a.player_id,
             command = "gen_uuid",
@@ -851,8 +833,7 @@ local function run_phase1(
         local generated_uuid = uuid_body and uuid_body.result and uuid_body.result.uuid
         assert(type(generated_uuid) == "string" and #generated_uuid == 13, "应返回 13 位 Base32 UUID")
         local phase1_fix_id = uuid.split(generated_uuid).fix_id
-        assert(phase1_fix_id >= 1, "阶段 1 首次生成 UUID 后应分配合法 fix_id: " .. tostring(phase1_fix_id))
-        wait_uuid_fix_id_metric(game_admin_host, phase1_fix_id, 300)
+        support.equal(phase1_fix_id, boot_fix_id, "阶段 1 生成 UUID 的 fix_id 应与启动登记编号一致")
 
         support.write(state_file, assert(cjson.encode({
             player_a_id = login_a.player_id,
@@ -1212,8 +1193,8 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(stuck2_body and stuck2_body.ok, true)
         support.equal(stuck2_body.result.count, 0, "阶段 2 消费后不应存在任何滞留 claimed 或 failed 条目")
 
-        -- 节点重启后启动期未生成 UUID 前仍应为 0；首次触发 gen_uuid 时精确复用阶段 1 的固定节点编号
-        support.equal(read_uuid_fix_id_metric(game_admin_host), 0, "重启后未取号前应保持 uuid_node_fix_id=0")
+        -- 节点重启后启动期即精确复用阶段 1 的固定节点编号
+        support.equal(read_uuid_fix_id_metric(game_admin_host), expected_uuid_fix_id, "重启后应立即复用阶段 1 fix_id")
         local uuid2_status, uuid2_body = post_gm(game_admin_host, admin_secret, "player_cmd", {
             player_id = expected_a_pid,
             command = "gen_uuid",
@@ -1223,7 +1204,6 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(uuid2_body and uuid2_body.ok, true)
         local phase2_fix_id = uuid.split(assert(uuid2_body.result.uuid)).fix_id
         support.equal(phase2_fix_id, expected_uuid_fix_id, "重启后应精确复用同一节点固定编号")
-        wait_uuid_fix_id_metric(game_admin_host, expected_uuid_fix_id, 300)
 
         -- 真实 MongoDB 8.0 ORM 增量往返一致性校验（B == C）及 players 文档核查
         verify_orm_mongo_roundtrip(expected_a_pid, "skynet_game_" .. area_id)
@@ -1273,11 +1253,17 @@ local function run_phase3_dual_server(
         httpc.timeout = HTTP_TIMEOUT_TICKS
         local db = mclient:getDB("skynet_game_" .. area_id)
 
-        -- 1. 双服启动后未发 UUID 前都不占号
-        support.equal(read_uuid_fix_id_metric(game_admin1), 0, "双服 1 未取号前 fix_id 应为 0")
-        support.equal(read_uuid_fix_id_metric(game_admin2), 0, "双服 2 未取号前 fix_id 应为 0")
-        assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-1" }) == nil, "双服 1 启动不应提前占号")
-        assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-2" }) == nil, "双服 2 启动不应提前占号")
+        -- 1. 双服启动即按 game-1 / game-2 分配不同固定节点编号
+        local boot_fix1 = read_uuid_fix_id_metric(game_admin1)
+        local boot_fix2 = read_uuid_fix_id_metric(game_admin2)
+        assert(
+            boot_fix1 >= 1 and boot_fix2 >= 1 and boot_fix1 ~= boot_fix2,
+            string.format("双服启动分配的 UUID fix_id 必须独立: %s vs %s", tostring(boot_fix1), tostring(boot_fix2))
+        )
+        local node1_doc = assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-1" }))
+        local node2_doc = assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-2" }))
+        support.equal(node1_doc.fix_id, boot_fix1)
+        support.equal(node2_doc.fix_id, boot_fix2)
 
         -- 2. 同一账号分别登录同大区的 1 服和 2 服：得到两个独立角色
         local token = auth.sign_hmac("dual_alice", os.time() + 240, auth_secret)
@@ -1303,7 +1289,7 @@ local function run_phase3_dual_server(
         support.equal(e2_f.code, game_error.OK)
         support.equal(e2.count, 1)
 
-        -- 3. 两个服各自触发 UUID 懒申号：分配不同 fix_id 且按 game-1 / game-2 独立登记
+        -- 3. 两个服生成 UUID 的 fix_id 与各自启动登记编号一致
         local u1_st, u1_body = post_gm(game_admin1, admin_secret, "player_cmd", {
             player_id = l1.player_id,
             command = "gen_uuid",
@@ -1322,13 +1308,8 @@ local function run_phase3_dual_server(
         support.equal(u2_body and u2_body.ok, true)
         local fix2 = uuid.split(assert(u2_body.result.uuid)).fix_id
 
-        assert(fix1 >= 1 and fix2 >= 1 and fix1 ~= fix2, string.format("双服 UUID 节点编号必须不同: %s vs %s", fix1, fix2))
-        wait_uuid_fix_id_metric(game_admin1, fix1, 300)
-        wait_uuid_fix_id_metric(game_admin2, fix2, 300)
-        local node1_doc = assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-1" }))
-        local node2_doc = assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-2" }))
-        support.equal(node1_doc.fix_id, fix1)
-        support.equal(node2_doc.fix_id, fix2)
+        support.equal(fix1, boot_fix1)
+        support.equal(fix2, boot_fix2)
 
         -- 4. 独立开服时间：server_meta 按 server:1 / server:2 分开存储，互不覆盖
         local t1, t2 = 1710000100, 1710099900

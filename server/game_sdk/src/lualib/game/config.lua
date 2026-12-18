@@ -309,24 +309,6 @@ function GameConfig.version_at_least(client_version, min_version)
     return true
 end
 
----解析严格十进制正整数环境变量（禁止小数、前导零与科学计数法；非法值原样返回交由校验报错）。
----@param name string
----@return integer|string|nil
-local function env_canonical_positive_integer(name)
-    local raw = Loader.env(name)
-    if raw == nil then
-        return nil
-    end
-    if not raw:match("^[1-9]%d*$") then
-        return raw
-    end
-    local parsed = math.tointeger(raw)
-    if parsed == nil or parsed < 1 then
-        return raw
-    end
-    return parsed
-end
-
 ---解析布尔环境变量（支持 `true`/`1`/`false`/`0`，大小写不敏感；非法值原样返回交由校验报错）。
 ---@param name string
 ---@return boolean|string|nil
@@ -421,8 +403,10 @@ function GameConfig.game_env()
         env.node = { name = node_name }
     end
 
-    local area_id = env_canonical_positive_integer("AREA_ID")
-    local server_id = env_canonical_positive_integer("SERVER_ID")
+    local raw_area = Loader.env("AREA_ID")
+    local raw_server = Loader.env("SERVER_ID")
+    local area_id = raw_area and raw_area:match("^[1-9]%d*$") and math.tointeger(raw_area) or raw_area
+    local server_id = raw_server and raw_server:match("^[1-9]%d*$") and math.tointeger(raw_server) or raw_server
     if area_id ~= nil or server_id ~= nil then
         env.server = {
             area_id = area_id,
@@ -611,22 +595,14 @@ local function validate_http_client(hc, env_name)
     end
 end
 
----@param value any
----@param field string
----@return integer
-local function strict_positive_integer_field(value, field)
-    if type(value) ~= "number" or math.type(value) ~= "integer" or value < 1 then
-        error(string.format("服务器配置 %s 必须是大于等于 1 的十进制正整数（禁止小数或前导零）", field))
-    end
-    return value
-end
-
 ---@param server table
 ---@return integer area_id
 ---@return integer server_id
 local function validate_server(server)
-    local area_id = strict_positive_integer_field(server.area_id, "server.area_id")
-    local server_id = strict_positive_integer_field(server.server_id, "server.server_id")
+    local area_id = Loader.integer_field(server.area_id, "server.area_id", 1)
+    assert(math.type(area_id) == "integer", "服务器配置 server.area_id 必须是大于等于 1 的整数")
+    local server_id = Loader.integer_field(server.server_id, "server.server_id", 1)
+    assert(math.type(server_id) == "integer", "服务器配置 server.server_id 必须是大于等于 1 的整数")
     if server.open_time ~= nil then
         Loader.integer_field(server.open_time, "server.open_time", 0)
     end

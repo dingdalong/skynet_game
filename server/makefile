@@ -181,31 +181,27 @@ monitor-check:
 deploy-check:
 	@set -eu; \
 		checker="$(REPOSITORY)/.agents/skills/game-sdk/scripts/check_game_sdk.py"; \
+		export AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
+			GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 CENTER_BIND_HOST=10.0.0.5 \
+			GRAFANA_ADMIN_PASSWORD=check-pw ALLOY_HOST_INSTANCE=check-host \
+			PROMETHEUS_REMOTE_WRITE_URL=http://10.0.0.5:9090/api/v1/write \
+			LOKI_PUSH_URL=http://10.0.0.5:3100/loki/api/v1/push; \
 		for f in deploy/envs/*.env; do \
 			base="$$(basename "$$f" .env)"; \
 			case "$$base" in *.local) continue ;; esac; \
+			flags=""; \
+			! grep -Eq '^COMPOSE_FILE=.*stacks/gm-port\.yaml' "$$f" || flags="$$flags --allow-gm-port"; \
+			case "$$base" in prod*) flags="$$flags --prod" ;; esac; \
 			case "$$base" in \
-				all-in-one|dev-shared) \
-					sh deploy/run.sh "$$base-99999" check >/dev/null; \
-					sh deploy/run.sh "$$base-99999" config --format json | python3 "$$checker" --check-compose-json "$$base" ;; \
-				dev) \
-					AREA_ID=101 SERVER_ID=101 sh deploy/run.sh "$$base-99999" check >/dev/null; \
-					AREA_ID=101 SERVER_ID=101 sh deploy/run.sh "$$base-99999" config --format json | python3 "$$checker" --check-compose-json "$$base" ;; \
-				prod) \
-					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
-						REDIS_HOST=10.0.0.3 REDIS_CLUSTER_NODES= GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
-						sh deploy/run.sh "$$base-99999-1" config --format json | python3 "$$checker" --check-compose-json "$$base(redis-standalone)"; \
-					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
-						REDIS_HOST= REDIS_CLUSTER_NODES=10.0.0.3:6379 GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
-						sh deploy/run.sh "$$base-99999-1" config --format json | python3 "$$checker" --check-compose-json "$$base(redis-cluster)" ;; \
+				prod*) \
+					REDIS_HOST=10.0.0.3 REDIS_CLUSTER_NODES= sh deploy/run.sh "$$base-99999-1" config --format json \
+						| python3 "$$checker" --check-compose-json "$$base(redis-standalone)" $$flags; \
+					REDIS_HOST= REDIS_CLUSTER_NODES=10.0.0.3:6379 sh deploy/run.sh "$$base-99999-1" config --format json \
+						| python3 "$$checker" --check-compose-json "$$base(redis-cluster)" $$flags ;; \
 				*) \
-					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
-						REDIS_HOST=10.0.0.3 REDIS_CLUSTER_NODES= GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
-						CENTER_BIND_HOST=10.0.0.5 GRAFANA_ADMIN_PASSWORD=check-pw \
-						PROMETHEUS_REMOTE_WRITE_URL=http://10.0.0.5:9090/api/v1/write \
-						LOKI_PUSH_URL=http://10.0.0.5:3100/loki/api/v1/push \
-						ALLOY_HOST_INSTANCE=check-host \
-						sh deploy/run.sh "$$base-99999" config --format json | python3 "$$checker" --check-compose-json "$$base" ;; \
+					REDIS_HOST=10.0.0.3 REDIS_CLUSTER_NODES= sh deploy/run.sh "$$base-99999" check >/dev/null; \
+					REDIS_HOST=10.0.0.3 REDIS_CLUSTER_NODES= sh deploy/run.sh "$$base-99999" config --format json \
+						| python3 "$$checker" --check-compose-json "$$base" $$flags ;; \
 			esac; \
 		done; \
 		printf '%s\n' '部署清单 deploy-check 校验通过'

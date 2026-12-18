@@ -124,94 +124,6 @@ local function extract_peer_ip(addr)
     return addr
 end
 
----@param ip string
----@return boolean
-local function is_valid_ipv4(ip)
-    local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
-    if not a then
-        return false
-    end
-    if
-        (#a > 1 and a:sub(1, 1) == "0")
-        or (#b > 1 and b:sub(1, 1) == "0")
-        or (#c > 1 and c:sub(1, 1) == "0")
-        or (#d > 1 and d:sub(1, 1) == "0")
-    then
-        return false
-    end
-    local n1, n2, n3, n4 = math.tointeger(a), math.tointeger(b), math.tointeger(c), math.tointeger(d)
-    return n1 ~= nil
-        and n2 ~= nil
-        and n3 ~= nil
-        and n4 ~= nil
-        and n1 <= 255
-        and n2 <= 255
-        and n3 <= 255
-        and n4 <= 255
-end
-
----@param side string
----@param allow_ipv4_tail boolean
----@return integer?
-local function count_ipv6_groups(side, allow_ipv4_tail)
-    if side == "" then
-        return 0
-    end
-    if side:sub(1, 1) == ":" or side:sub(-1) == ":" then
-        return nil
-    end
-    local groups = 0
-    local pos = 1
-    local len = #side
-    while pos <= len do
-        local colon = side:find(":", pos, true)
-        local seg = colon and side:sub(pos, colon - 1) or side:sub(pos)
-        if seg == "" then
-            return nil
-        end
-        if not colon and allow_ipv4_tail and seg:find(".", 1, true) then
-            if not is_valid_ipv4(seg) then
-                return nil
-            end
-            groups = groups + 2
-        else
-            if #seg > 4 or not seg:match("^[0-9a-fA-F]+$") then
-                return nil
-            end
-            groups = groups + 1
-        end
-        if not colon then
-            break
-        end
-        pos = colon + 1
-    end
-    return groups
-end
-
----@param ip string
----@return boolean
-local function is_valid_ipv6(ip)
-    if not ip:find(":", 1, true) or ip:find(":::", 1, true) then
-        return false
-    end
-    local dcolon_start, dcolon_end = ip:find("::", 1, true)
-    if dcolon_start then
-        if ip:find("::", dcolon_end + 1, true) then
-            return false
-        end
-        local left = ip:sub(1, dcolon_start - 1)
-        local right = ip:sub(dcolon_end + 1)
-        local left_groups = count_ipv6_groups(left, false)
-        local right_groups = count_ipv6_groups(right, true)
-        if left_groups == nil or right_groups == nil then
-            return false
-        end
-        return (left_groups + right_groups) < 8
-    end
-    local groups = count_ipv6_groups(ip, true)
-    return groups == 8
-end
-
 ---@param raw string?
 ---@return string?
 local function sanitize_ip(raw)
@@ -226,13 +138,10 @@ local function sanitize_ip(raw)
     if bracketed then
         trimmed = bracketed
     end
-    if #trimmed == 0 or #trimmed > MAX_IP_BYTES then
+    if #trimmed == 0 or #trimmed > MAX_IP_BYTES or trimmed:find("[^0-9a-fA-F%.:]") then
         return nil
     end
-    if is_valid_ipv4(trimmed) or is_valid_ipv6(trimmed) then
-        return trimmed
-    end
-    return nil
+    return trimmed
 end
 
 ---@param headers table<string, any>

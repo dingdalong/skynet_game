@@ -230,4 +230,4 @@ TEST_GAME2_ADMIN_HOST="127.0.0.1:19222" \
 stop_nodes "$temp_dir/ctrl-game-3b" "$temp_dir/ctrl-gate-3b" "双服-2" 2
 stop_nodes "$temp_dir/ctrl-game-3a" "$temp_dir/ctrl-gate-3a" "双服-1" 1
 
-printf '%s\n' '双节点两段式与同大区双服集成冒烟通过（协议鉴权 + sharetable 热重载回滚 + 签名 GM 全流程 + 跨玩家推送 + 断线重连补帧 + 顶号/封禁/维护 + 离线收件箱 + 跨天时钟偏移 + /healthz & /metrics + 停机落盘重启持久化 + 同大区双服独立角色/开服时间/封号/UUID 懒申号）'
+printf '%s\n' '双节点两段式与同大区双服集成冒烟通过（协议鉴权 + sharetable 热重载回滚 + 签名 GM 全流程 + 跨玩家推送 + 断线重连补帧 + 顶号/封禁/维护 + 离线收件箱 + 跨天时钟偏移 + /healthz & /metrics + 停机落盘重启持久化 + 同大区双服独立角色/开服时间/封号/UUID 节点编号）'

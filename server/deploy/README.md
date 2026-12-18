@@ -51,7 +51,7 @@ make -C server down                         # 优雅停服并移除容器
 - 手改 `*.local.env` 注意文件末尾仅保留一个 LF 换行、不留行尾空白，否则 `make -C server check` 格式检查会报错。
 
 ```bash
-# 公共设施（MongoDB + Redis + 监控中心 + Alloy，整机只起一次；按需在 dev-shared.local.env 填 DATA_BIND_HOST / CENTER_BIND_HOST 及自定义监控端口）
+# 公共设施（MongoDB + Redis + 监控中心 + Alloy，整机只起一次；按需在 dev-shared.local.env 填 DATA_BIND_HOST / CENTER_BIND_HOST）
 sh server/deploy/run.sh dev-shared up
 
 # 开发者私服（独立代码目录，在 dev.local.env 填自己的 AREA_ID / SERVER_ID 及共享机内网 IP）

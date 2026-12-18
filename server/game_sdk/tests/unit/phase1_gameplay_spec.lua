@@ -153,7 +153,7 @@ describe("Phase 1 玩法核心基础包", function()
         assert.are.equal(2, g_node2:init())
         assert.are.equal(2, db_inc_calls)
 
-        -- 2. .uuid_mgr 按需懒申号 + 从 etc.cfg 自动拼 <node.name>-<server_id> + 单取/批取仅 1 次本地 RPC
+        -- 2. .uuid_mgr 启动即申请固定编号 + 从 etc.cfg 自动拼 <node.name>-<server_id> + 单取/批取仅 1 次本地 RPC
         local scope = Scope.new({
             ["uuid_mgr"] = false,
             ["skynet"] = { error = function() end },
@@ -166,30 +166,25 @@ describe("Phase 1 玩法核心基础包", function()
 
         local UuidMgrService = require("uuid_mgr")
 
-        -- 2a. 未显式传 node_name 时自动从 etc.cfg 拼出 game-7，且 init() 只做配置校验、零 DB 占号
-        local find_before_unused = db_find_calls
-        local inc_before_unused = db_inc_calls
-        local unused_svc = UuidMgrService:new()
-        unused_svc:init({
+        -- 2a. 未显式传 node_name 时自动从 etc.cfg 拼出 game-7，启动时即登记新编号 3
+        local auto_svc = UuidMgrService:new()
+        auto_svc:init({
             rpc = fake_db_rpc,
             alert_mod = fake_alert,
             now_fn = function() return wall end,
             sleep_fn = function() wall = wall + 1 end,
             queue_factory = make_coro_queue,
         })
-        assert.are.equal("game-7", unused_svc.node_name)
-        assert.are.equal(0, unused_svc.fix_id)
-        assert.are.equal(0, unused_svc:info({}).fix_id)
-        assert.are.equal(find_before_unused, db_find_calls)
-        assert.are.equal(inc_before_unused, db_inc_calls)
-        assert.is_nil(counters_col["uuid_node:game-7"])
+        assert.are.equal("game-7", auto_svc.node_name)
+        assert.are.equal(3, auto_svc.fix_id)
+        assert.are.equal(3, auto_svc:info({}).fix_id)
+        assert.are.equal(3, counters_col["uuid_node:game-7"].fix_id)
 
-        -- 2b. 重启同名节点 game_1：init() 零 DB/零等待；首次取号时懒申请并复用 fix_id = 1，不增加 uuid_node_seq 计数！
+        -- 2b. 重启同名节点 game_1：启动即复用已有 fix_id = 1 且等入下一自然秒，不增加 uuid_node_seq 计数
         local mgr_sleeps = 0
         local mgr_pause_on_sleep = false
         local svc = UuidMgrService:new()
         local inc_before_restart = db_inc_calls
-        local find_before_restart = db_find_calls
         local boot_sec_before = wall
         svc:init({
             node_name = "game_1",
@@ -207,10 +202,9 @@ describe("Phase 1 玩法核心基础包", function()
             queue_factory = make_coro_queue,
         })
         assert.are.equal("game_1", svc.node_name)
-        assert.are.equal(0, svc.fix_id)                    -- 启动不立即占号
-        assert.are.equal(find_before_restart, db_find_calls)
-        assert.are.equal(inc_before_restart, db_inc_calls) -- 启动零写库
-        assert.are.equal(boot_sec_before, wall)            -- 启动不阻塞等秒
+        assert.are.equal(1, svc.fix_id)                    -- 重启复用已有 fix_id = 1
+        assert.are.equal(inc_before_restart, db_inc_calls) -- 重启零消耗新编号
+        assert.are.equal(boot_sec_before + 1, wall)        -- 启动等入下一自然秒，彻底消除同秒重启撞号
 
         local mgr_rpc_calls = 0
         local fake_mgr_rpc = {
@@ -233,37 +227,12 @@ describe("Phase 1 玩法核心基础包", function()
         local id1 = Uuid.gen()
         assert.are.equal(13, #id1)
         assert.are.equal(1, mgr_rpc_calls)
-        assert.are.equal(1, svc.fix_id)                    -- 首次取号懒复用已有 fix_id = 1
-        assert.are.equal(inc_before_restart, db_inc_calls) -- 重启零消耗新编号
-        assert.are.equal(boot_sec_before + 1, wall)        -- 同秒内首次取号等入下一秒，彻底消除同秒重启撞号
         local p1 = Uuid.split(id1)
         assert.are.equal(wall, p1.timestamp)
         assert.are.equal(1, p1.fix_id)
         assert.are.equal(0, p1.seq)
         assert.are.equal(id1, Uuid.encode_base32(p1.raw))
         seen[id1] = true
-
-        -- 2c. 启动后已超过 1 秒才首次取号：不阻塞等待，0 次 sleep 直接就绪
-        local delayed_wall = wall
-        local delayed_sleeps = 0
-        local delayed_svc = UuidMgrService:new()
-        delayed_svc:init({
-            node_name = "game_1",
-            rpc = fake_db_rpc,
-            alert_mod = fake_alert,
-            now_fn = function() return delayed_wall end,
-            sleep_fn = function()
-                delayed_sleeps = delayed_sleeps + 1
-                delayed_wall = delayed_wall + 1
-            end,
-            queue_factory = make_coro_queue,
-        })
-        delayed_wall = delayed_wall + 5
-        local delayed_ts, delayed_fid, delayed_seq = delayed_svc:alloc_range({}, 1)
-        assert.are.equal(0, delayed_sleeps)
-        assert.are.equal(1, delayed_fid)
-        assert.are.equal(delayed_wall - Uuid.EPOCH_SEC, delayed_ts)
-        assert.are.equal(0, delayed_seq)
 
         -- 批取 50 个（Base32 与整数）：整批仅 1 次本地 RPC，运行期 0 DB 访问
         local find_before_gen = db_find_calls
@@ -520,7 +489,7 @@ describe("Phase 1 玩法核心基础包", function()
 
         -- 动态设置开服时间（未来时刻）：设置前/开服前 open_day 仍返回 1，到达后递增；同 VM 回调必须收到真实旧值 nil（S-08）
         local open_ts = calendar.parse_datetime("2024-01-10 10:00:00", cal)
-        local ok_set = server_meta.set_open_time(open_ts, { env = "prod", now = t2 })
+        local ok_set = server_meta.set_open_time(open_ts, { env = "prod", now = t2, server_id = 1 })
         assert.is_true(ok_set)
         assert.are.equal(open_ts, meta_docs["server:1"].open_time)
         assert.is_nil(meta_docs["server:2"])
@@ -532,13 +501,16 @@ describe("Phase 1 玩法核心基础包", function()
         assert.are.equal(2, server_meta.open_day(calendar.parse_datetime("2024-01-11 05:00:00", cal), cal))
 
         -- S-08：prod 或未知环境（未传 env 且无 etc.cfg）已开服后未传 force=true 一律按 fail-closed 拒绝
-        local ok_deny, err_deny = server_meta.set_open_time(open_ts + 3600, { env = "prod", now = open_ts + 10 })
+        local ok_deny, err_deny = server_meta.set_open_time(open_ts + 3600,
+            { env = "prod", now = open_ts + 10, server_id = 1 })
         assert.is_false(ok_deny)
         assert.matches("force=true", err_deny)
-        local ok_unknown_env, err_unknown_env = server_meta.set_open_time(open_ts + 3600, { now = open_ts + 10 })
+        local ok_unknown_env, err_unknown_env = server_meta.set_open_time(open_ts + 3600,
+            { now = open_ts + 10, server_id = 1 })
         assert.is_false(ok_unknown_env)
         assert.matches("force=true", err_unknown_env)
-        assert.is_true(server_meta.set_open_time(open_ts + 3600, { env = "prod", now = open_ts + 10, force = true }))
+        assert.is_true(server_meta.set_open_time(open_ts + 3600,
+            { env = "prod", now = open_ts + 10, force = true, server_id = 1 }))
         -- 第二次更新后，同 VM on_change 回调收到的 prev 必须是变更前的 open_ts 而非覆盖后的新值（S-08）
         assert.are.same({
             { prev = nil,     cur = open_ts },

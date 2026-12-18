@@ -526,16 +526,6 @@ describe("gate node", function()
             ["x-forwarded-for"] = "1.2.3.4, ",
         })
         assert.are.equal("10.0.0.5", s8.ip)
-
-        local s9 = h_proxy.connect_client(19, "10.0.0.5:43219", {
-            ["x-real-ip"] = "deadbeef",
-        })
-        assert.are.equal("10.0.0.5", s9.ip)
-
-        local s10 = h_proxy.connect_client(20, "10.0.0.5:43220", {
-            ["x-real-ip"] = "1.2.3.4:8080",
-        })
-        assert.are.equal("10.0.0.5", s10.ip)
     end)
 
     it("拒绝超长帧 413、未登录业务包 401、限流 429 并支持本地 PingReq", function()

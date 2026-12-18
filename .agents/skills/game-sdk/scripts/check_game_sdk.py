@@ -65,18 +65,6 @@ OS_TIME_RE = re.compile(r"\bos\.time\s*\(")
 MARK_DIRTY_RE = re.compile(r"\bmark_dirty\s*\(")
 ORM_INTERNAL_CALL_RE = re.compile(r"\borm\.(?:clear_dirty|commit_mongo)\s*\(")
 
-DEPLOY_NETWORK_HOST_RE = re.compile(r"""^\s*network_mode\s*:\s*["']?host["']?(?:\s|$)""")
-DEPLOY_PORTS_KEY_RE = re.compile(r"^(\s*)ports\s*:(.*)$")
-DEPLOY_ADMIN_PORT_RE = re.compile(r"""\b(19201|19202)\b""")
-DEPLOY_GM_PORT_ALLOWED_RE = re.compile(
-    r"""^\s*-\s*["']?\$\{GM_BIND_HOST(?::\?[^}]+|:-[^}\s]+|-[^}\s]+)?\}:(?:[^:\s"']|\$\{[^}]+\})+:19202(?:/tcp)?["']?\s*$"""
-)
-DEPLOY_GM_BIND_ENV_RE = re.compile(r"^\s*GM_BIND_HOST\s*=\s*(.*)$")
-DEPLOY_GAME_CONFIG_ENV_RE = re.compile(r"^\s*GAME_CONFIG\s*=\s*([^\s#]+)\s*$")
-DEPLOY_EMPTY_DEFAULT_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-\s*\}")
-DEPLOY_UNSAFE_BIND_RE = re.compile(r"""(?:^|[-=:\s"'\[])(?:0\.0\.0\.0|::|\*)(?:$|[\s"'}\]])""")
-DEPLOY_SERVICE_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:\s*$")
-
 
 def rel_repo_str(path: Path) -> str:
     try:
@@ -358,133 +346,12 @@ def check_lua_source_redlines(rel_repo: str, raw_text: str, errors: list[str]) -
                 )
 
 
-def _check_admin_port_line(
-    yaml_file: Path,
-    rel_repo: str,
-    lineno: int,
-    raw_line: str,
-    code_line: str,
-    current_service: str | None,
-    errors: list[str],
-) -> None:
-    for port in dict.fromkeys(m.group(1) for m in DEPLOY_ADMIN_PORT_RE.finditer(code_line)):
-        if port == "19201":
-            errors.append(
-                f"严禁将 gate admin 端口 19201 映射到宿主机: {rel_repo}:{lineno}: {raw_line.strip()}"
-            )
-        elif (
-            yaml_file.name != "gm-port.yaml"
-            or current_service != "game"
-            or not DEPLOY_GM_PORT_ALLOWED_RE.match(code_line)
-            or DEPLOY_UNSAFE_BIND_RE.search(code_line)
-        ):
-            errors.append(
-                "只有 stacks/gm-port.yaml 的 game 服务可通过非空内网 ${GM_BIND_HOST} 映射 admin 端口 19202: "
-                f"{rel_repo}:{lineno}: {raw_line.strip()}"
-            )
-
-
-def check_deploy_redlines(deploy_dir: Path, errors: list[str]) -> int:
-    """校验 server/deploy/stacks/*.yaml|*.yml 与 envs/*.env 的 admin 端口、配置对齐与宿主网络红线。"""
-    scanned = 0
-    stacks_dir = deploy_dir / "stacks"
-    if stacks_dir.is_dir():
-        yaml_files = sorted(list(stacks_dir.glob("*.yaml")) + list(stacks_dir.glob("*.yml")))
-        for yaml_file in yaml_files:
-            scanned += 1
-            rel_repo = rel_repo_str(yaml_file)
-            in_services = False
-            service_indent: int | None = None
-            current_service: str | None = None
-            in_ports_indent: int | None = None
-            ports_flow_depth = 0
-            for lineno, raw_line in enumerate(yaml_file.read_text(encoding="utf-8").splitlines(), start=1):
-                code_line = raw_line.split("#", 1)[0].rstrip()
-                stripped = code_line.strip()
-                if not stripped:
-                    continue
-                indent = len(code_line) - len(code_line.lstrip(" "))
-                if DEPLOY_NETWORK_HOST_RE.match(code_line):
-                    errors.append(
-                        f"禁止在部署积木中使用 network_mode: host: {rel_repo}:{lineno}: {raw_line.strip()}"
-                    )
-
-                if indent == 0:
-                    in_services = stripped == "services:"
-                    service_indent = None
-                    current_service = None
-                elif in_services:
-                    svc_match = DEPLOY_SERVICE_KEY_RE.match(stripped)
-                    if svc_match and (service_indent is None or indent == service_indent):
-                        service_indent = indent
-                        current_service = svc_match.group(1)
-
-                if ports_flow_depth > 0:
-                    _check_admin_port_line(yaml_file, rel_repo, lineno, raw_line, code_line, current_service, errors)
-                    ports_flow_depth += code_line.count("[") - code_line.count("]")
-                    if ports_flow_depth <= 0:
-                        ports_flow_depth = 0
-                        in_ports_indent = None
-                    continue
-
-                if in_ports_indent is not None:
-                    # 合法 YAML 允许列表项 `-` 与 `ports:` 零缩进对齐，不可误判为离开 ports 块。
-                    if indent < in_ports_indent or (indent == in_ports_indent and not stripped.startswith("-")):
-                        in_ports_indent = None
-
-                ports_match = DEPLOY_PORTS_KEY_RE.match(code_line)
-                if ports_match:
-                    rest = ports_match.group(2).strip()
-                    if rest:
-                        _check_admin_port_line(yaml_file, rel_repo, lineno, raw_line, rest, current_service, errors)
-                        delta = rest.count("[") - rest.count("]")
-                        if delta > 0:
-                            ports_flow_depth = delta
-                            in_ports_indent = len(ports_match.group(1))
-                    else:
-                        in_ports_indent = len(ports_match.group(1))
-                    continue
-
-                if in_ports_indent is not None:
-                    _check_admin_port_line(yaml_file, rel_repo, lineno, raw_line, code_line, current_service, errors)
-
-    envs_dir = deploy_dir / "envs"
-    config_dir = deploy_dir / "config"
-    if envs_dir.is_dir():
-        for env_file in sorted(envs_dir.glob("*.env")):
-            scanned += 1
-            rel_repo = rel_repo_str(env_file)
-            for lineno, raw_line in enumerate(env_file.read_text(encoding="utf-8").splitlines(), start=1):
-                code_line = raw_line.split("#", 1)[0].strip()
-                if not code_line:
-                    continue
-                m = DEPLOY_GM_BIND_ENV_RE.match(code_line)
-                if m:
-                    val = m.group(1).strip()
-                    if val == "" or DEPLOY_EMPTY_DEFAULT_RE.search(val) or DEPLOY_UNSAFE_BIND_RE.search(val):
-                        errors.append(
-                            f"禁止将 GM_BIND_HOST 设为空或全网卡绑定（仅允许内网 IP）: {rel_repo}:{lineno}: {raw_line.strip()}"
-                        )
-                cfg_match = DEPLOY_GAME_CONFIG_ENV_RE.match(code_line)
-                if cfg_match:
-                    cfg_name = cfg_match.group(1).strip().strip("\"'")
-                    if env_file.name.startswith("prod") and cfg_name == "dev":
-                        errors.append(
-                            f"生产环境清单禁止使用 GAME_CONFIG=dev: {rel_repo}:{lineno}: {raw_line.strip()}"
-                        )
-                    elif config_dir.is_dir() and not (config_dir / f"{cfg_name}.lua").is_file():
-                        errors.append(
-                            f"GAME_CONFIG={cfg_name} 缺少对应配置文件 deploy/config/{cfg_name}.lua: {rel_repo}:{lineno}"
-                        )
-    return scanned
-
-
-def _normalize_compose_labels(raw_labels: object) -> dict[str, str]:
-    if isinstance(raw_labels, dict):
-        return {str(k): str(v) for k, v in raw_labels.items()}
-    if isinstance(raw_labels, list):
+def _normalize_kv_map(raw: object) -> dict[str, str]:
+    if isinstance(raw, dict):
+        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
+    if isinstance(raw, list):
         out: dict[str, str] = {}
-        for item in raw_labels:
+        for item in raw:
             if isinstance(item, str) and "=" in item:
                 k, v = item.split("=", 1)
                 out[k] = v
@@ -492,17 +359,26 @@ def _normalize_compose_labels(raw_labels: object) -> dict[str, str]:
     return {}
 
 
-def check_rendered_compose_json(source_label: str, cfg: dict, errors: list[str]) -> None:
-    """校验 docker compose config --format json 渲染后的最终端口与网络配置，堵死变量/YAML/端口段绕过。"""
+def check_rendered_compose_json(
+    source_label: str,
+    cfg: dict,
+    errors: list[str],
+    *,
+    allow_gm_port: bool = False,
+    is_prod: bool = False,
+    deploy_dir: Path = DEPLOY_DIR,
+) -> None:
+    """校验 docker compose config --format json 渲染后的最终端口、配置与网络红线。"""
     services = cfg.get("services") or {}
     if not isinstance(services, dict):
         errors.append(f"{source_label}: services 必须是对象")
         return
 
+    config_dir = deploy_dir / "config"
     for svc_name, svc in services.items():
         if not isinstance(svc, dict):
             continue
-        labels = _normalize_compose_labels(svc.get("labels"))
+        labels = _normalize_kv_map(svc.get("labels"))
         metrics_port_raw = labels.get("skynet.metrics.port")
         metrics_port_int: int | None = None
         if metrics_port_raw is not None:
@@ -518,6 +394,15 @@ def check_rendered_compose_json(source_label: str, cfg: dict, errors: list[str])
                     f"{source_label} service={svc_name}: 禁止带 skynet.metrics.port 的服务使用 network_mode: host"
                 )
 
+        env_map = _normalize_kv_map(svc.get("environment"))
+        cfg_override = env_map.get("SKYNET_CFG_OVERRIDE", "").strip()
+        if cfg_override:
+            cfg_name = Path(cfg_override).name
+            if is_prod and cfg_name == "dev.lua":
+                errors.append(f"{source_label} service={svc_name}: 生产环境禁止加载 dev.lua")
+            elif config_dir.is_dir() and not (config_dir / cfg_name).is_file():
+                errors.append(f"{source_label} service={svc_name}: SKYNET_CFG_OVERRIDE 缺少文件 {cfg_name}")
+
         for port_entry in svc.get("ports") or []:
             if not isinstance(port_entry, dict):
                 continue
@@ -531,9 +416,9 @@ def check_rendered_compose_json(source_label: str, cfg: dict, errors: list[str])
                     f"{source_label} service={svc_name}: 严禁将 gate admin 端口 ({target}) 映射到宿主机"
                 )
             elif target == 19202 or (metrics_port_int is not None and target == metrics_port_int):
-                if svc_name != "game" or host_ip in ("", "0.0.0.0", "::", "*"):
+                if not allow_gm_port or svc_name != "game" or host_ip in ("", "0.0.0.0", "::", "*"):
                     errors.append(
-                        f"{source_label} service={svc_name}: admin 端口 ({target}) 仅允许 game 服务绑定具体内网 IP 映射，当前 host_ip={host_ip!r}"
+                        f"{source_label} service={svc_name}: admin 端口 ({target}) 仅允许带 gm-port.yaml 的 game 服务绑定具体内网 IP 映射，当前 host_ip={host_ip!r}"
                     )
 
 
@@ -556,8 +441,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-compose-json",
         metavar="LABEL",
-        help="从 stdin 读取 docker compose config --format json 输出并校验端口/网络红线",
+        help="从 stdin 读取 docker compose config --format json 输出并校验端口/配置/网络红线",
     )
+    parser.add_argument("--allow-gm-port", action="store_true", help="允许 game 经 gm-port.yaml 绑定内网 IP 映射 19202")
+    parser.add_argument("--prod", action="store_true", help="按生产环境校验，禁止加载 dev.lua")
     args = parser.parse_args(argv)
     if args.check_compose_json:
         errors: list[str] = []
@@ -566,7 +453,13 @@ def main(argv: list[str] | None = None) -> int:
         except json.JSONDecodeError as exc:
             print(f"{args.check_compose_json}: 无法解析 Compose JSON: {exc}", file=sys.stderr)
             return 1
-        check_rendered_compose_json(args.check_compose_json, cfg, errors)
+        check_rendered_compose_json(
+            args.check_compose_json,
+            cfg,
+            errors,
+            allow_gm_port=args.allow_gm_port,
+            is_prod=args.prod,
+        )
         if errors:
             for err in errors:
                 print(err, file=sys.stderr)
@@ -631,7 +524,6 @@ def main(argv: list[str] | None = None) -> int:
             errors.append(f"game_sdk docs/*.md 未登记模块: {path.relative_to(GAME_SDK_ROOT).as_posix()}")
 
     scanned = check_redlines(errors)
-    deploy_scanned = check_deploy_redlines(DEPLOY_DIR, errors)
     if errors:
         print(f"game_sdk 自检失败（共 {len(errors)} 项）：", file=sys.stderr)
         for err in errors:
@@ -641,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"game_sdk 自检通过：{len(topic_docs)} 份主题手册与 proto/README.md 均已接入 README 与 Skill，"
         f"覆盖全部 {len(lua_files)} 个游戏公共层模块，"
-        f"扫描 {scanned} 个服务端源码文件与 {deploy_scanned} 个部署清单/积木文件（红线全部通过），"
+        f"扫描 {scanned} 个服务端源码文件（红线全部通过），"
         f"全部文档格式与链接有效。"
     )
     return 0

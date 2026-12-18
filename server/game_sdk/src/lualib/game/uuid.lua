@@ -63,7 +63,6 @@ end
 ---@field fix_id integer?
 ---@field last_ts integer
 ---@field seq integer
----@field boot_sec integer?
 ---@field initialized boolean
 ---@field db_addr network.RpcAddress
 ---@field max_rollback_wait_sec integer
@@ -181,7 +180,6 @@ function Generator:ctor(opts)
     self.fix_id = nil
     self.last_ts = -1
     self.seq = -1
-    self.boot_sec = nil
     self.initialized = false
     self.db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
     self.max_rollback_wait_sec = (opts and opts.max_rollback_wait_sec ~= nil) and opts.max_rollback_wait_sec
@@ -259,7 +257,7 @@ function Generator:_run_serialized(fn, ...)
     return queue(fn, self, ...)
 end
 
----解析并校验本节点 UUID 登记名（默认从 `etc.cfg` 拼装 `<node.name>-<server.server_id>`，不触碰数据库）。
+---解析并校验本节点 UUID 登记名（默认从 `etc.cfg` 拼装 `<node.name>-<server.server_id>`）。
 ---@return string
 function Generator:resolve_node_name()
     local node_name = self.node_name
@@ -276,17 +274,6 @@ function Generator:resolve_node_name()
     end
     bson_util.assert_safe_string(node_name, "uuid node_name")
     self.node_name = node_name
-    return node_name
-end
-
----启动期仅校验节点标识、串行队列依赖并记录启动物理秒，不写库占号；真正取号时再按需懒申请 `fix_id`。
----@return string node_name
-function Generator:validate_config()
-    self:_ensure_queue()
-    local node_name = self:resolve_node_name()
-    if self.boot_sec == nil then
-        self.boot_sec = self:_physical_now_sec()
-    end
     return node_name
 end
 
@@ -364,10 +351,8 @@ function Generator:_init_locked()
         return assert(self.fix_id)
     end
     local fix_id = self:_resolve_fix_id()
-    -- 依托“同一节点不并发多实例”部署约束，只需确保首次发号晚于进程启动所在自然秒即可消除同秒重启撞号；
-    -- 节点启动已超过 1 秒后首次取号零等待，避免在玩家请求路径上无谓阻塞。
-    local boot_sec = self.boot_sec or self:_physical_now_sec()
-    self.boot_sec = boot_sec
+    -- 依托“同一节点不并发多实例”部署约束，初始化等待进入下一个真实自然秒即可消除同秒重启撞号。
+    local boot_sec = self:_physical_now_sec()
     local ready_sec = self:_wait_until_sec(boot_sec + 1, "init_wait_next_second", 5)
     local ts = ready_sec - EPOCH_SEC
     assert(ts >= 0 and ts <= MAX_TS, "uuid 初始化物理时间戳超出 30 位范围: " .. tostring(ready_sec))

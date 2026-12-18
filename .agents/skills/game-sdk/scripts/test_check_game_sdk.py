@@ -3,7 +3,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_game_sdk import (
-    check_deploy_redlines,
     check_lua_source_redlines,
     check_no_line_refs,
     check_rendered_compose_json,
@@ -106,201 +105,61 @@ class PlayerModuleRedlineTests(unittest.TestCase):
 
 
 class DeployRedlineTests(unittest.TestCase):
-    def _run(self, stacks: dict[str, str], envs: dict[str, str] | None = None) -> list[str]:
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "stacks").mkdir()
-            (root / "envs").mkdir()
-            for name, content in stacks.items():
-                (root / "stacks" / name).write_text(content, encoding="utf-8")
-            for name, content in (envs or {}).items():
-                (root / "envs" / name).write_text(content, encoding="utf-8")
-            errors: list[str] = []
-            check_deploy_redlines(root, errors)
-            return errors
-
-    def test_allow_valid_gm_port_and_game_stack(self):
-        errors = self._run(
-            {
-                "game.yaml": (
-                    "services:\n"
-                    "  game:\n"
-                    "    environment:\n"
-                    "      GAME_ADMIN_PORT: '19202'\n"
-                    "    labels:\n"
-                    "      skynet.metrics.port: '19202'\n"
-                    "  gate:\n"
-                    "    environment:\n"
-                    "      GATE_ADMIN_PORT: '19201'\n"
-                    "    ports:\n"
-                    "      - '${GATE_WS_BIND_HOST:-127.0.0.1}:191${PORT_FIX:-00}:19100'\n"
-                ),
-                "gm-port.yaml": (
-                    "services:\n"
-                    "  game:\n"
-                    "    ports:\n"
-                    "      - '${GM_BIND_HOST:?缺少 GM_BIND_HOST}:193${PORT_FIX:-00}:19202'\n"
-                ),
-            },
-            {
-                "dev.env": "GM_BIND_HOST=${GM_BIND_HOST:-10.0.0.10}\n",
-                "prod.env": "GM_BIND_HOST=${GM_BIND_HOST:?缺少 GM_BIND_HOST}\n",
-            },
-        )
-        self.assertEqual(errors, [])
-
-    def test_reject_admin_port_leaks_and_host_network(self):
-        cases = [
-            (
-                {"game.yaml": "services:\n  gate:\n    ports:\n      - '127.0.0.1:19201:19201'\n"},
-                {},
-                "19201",
-            ),
-            (
-                {"game.yaml": "services:\n  game:\n    ports:\n      - '10.0.0.1:19300:19202'\n"},
-                {},
-                "gm-port.yaml",
-            ),
-            (
-                {"gm-port.yaml": "services:\n  game:\n    ports:\n      - '0.0.0.0:19300:19202'\n"},
-                {},
-                "GM_BIND_HOST",
-            ),
-            (
-                {"gm-port.yaml": "services:\n  game:\n    ports:\n      - '${GM_BIND_HOST:-0.0.0.0}:19300:19202'\n"},
-                {},
-                "GM_BIND_HOST",
-            ),
-            (
-                {"gm-port.yaml": "services:\n  gate:\n    ports:\n      - '${GM_BIND_HOST}:19301:19201'\n"},
-                {},
-                "19201",
-            ),
-            (
-                {"game.yaml": "services:\n  game:\n    network_mode: host\n"},
-                {},
-                "network_mode: host",
-            ),
-            (
-                {},
-                {"prod.env": "GM_BIND_HOST=0.0.0.0\n"},
-                "GM_BIND_HOST",
-            ),
-            (
-                {},
-                {"dev.env": "GM_BIND_HOST=${GM_BIND_HOST:-0.0.0.0}\n"},
-                "GM_BIND_HOST",
-            ),
-            # 零缩进 YAML 列表、跨行数组、.yml 后缀、空默认值与错挂服务名均须拦截
-            (
-                {"game.yaml": "services:\n  gate:\n    ports:\n    - '0.0.0.0:19201:19201'\n"},
-                {},
-                "19201",
-            ),
-            (
-                {"game.yml": "services:\n  gate:\n    ports:\n      - '127.0.0.1:19201:19201'\n"},
-                {},
-                "19201",
-            ),
-            (
-                {"game.yaml": "services:\n  gate:\n    ports: [\n      '0.0.0.0:19201:19201'\n    ]\n"},
-                {},
-                "19201",
-            ),
-            (
-                {"gm-port.yaml": "services:\n  game:\n    ports:\n      - '${GM_BIND_HOST:-}:19300:19202'\n"},
-                {},
-                "GM_BIND_HOST",
-            ),
-            (
-                {"gm-port.yaml": "services:\n  gate:\n    ports:\n      - '${GM_BIND_HOST}:19300:19202'\n"},
-                {},
-                "game 服务",
-            ),
-            (
-                {},
-                {"prod.env": "GM_BIND_HOST=${GM_BIND_HOST:-}\n"},
-                "GM_BIND_HOST",
-            ),
-            (
-                {},
-                {"prod.env": "GAME_CONFIG=dev\n"},
-                "GAME_CONFIG=dev",
-            ),
-        ]
-        for stacks, envs, keyword in cases:
-            with self.subTest(keyword=keyword, stacks=stacks, envs=envs):
-                errors = self._run(stacks, envs)
-                self.assertEqual(len(errors), 1)
-                self.assertIn(keyword, errors[0])
-
     def test_rendered_compose_json_redlines(self):
         good_cfg = {
             "services": {
                 "game": {
+                    "environment": {"SKYNET_CFG_OVERRIDE": "/opt/skynet/server/deploy/config/prod.lua"},
                     "labels": {"skynet.metrics.port": "19202"},
                     "ports": [{"host_ip": "10.0.0.4", "published": "19301", "target": 19202}],
                 },
                 "gate": {
+                    "environment": {"SKYNET_CFG_OVERRIDE": "/opt/skynet/server/deploy/config/prod.lua"},
                     "labels": {"skynet.metrics.port": "19201"},
                     "ports": [{"host_ip": "10.0.0.4", "published": "19101", "target": 19100}],
                 },
             }
         }
         errors: list[str] = []
-        check_rendered_compose_json("prod-ok", good_cfg, errors)
+        check_rendered_compose_json("prod-ok", good_cfg, errors, allow_gm_port=True, is_prod=True)
         self.assertEqual(errors, [])
 
         bad_cases = [
             (
-                {
-                    "services": {
-                        "gate": {
-                            "labels": {"skynet.metrics.port": "19201"},
-                            "ports": [{"host_ip": "127.0.0.1", "published": "19201", "target": 19201}],
-                        }
-                    }
-                },
+                {"services": {"gate": {"labels": {"skynet.metrics.port": "19201"}, "ports": [{"host_ip": "127.0.0.1", "published": "19201", "target": 19201}]}}},
+                {"allow_gm_port": True},
                 "19201",
             ),
             (
-                {
-                    "services": {
-                        "game": {
-                            "labels": {"skynet.metrics.port": "19202"},
-                            "ports": [{"host_ip": "", "published": "19301", "target": 19202}],
-                        }
-                    }
-                },
+                {"services": {"game": {"labels": {"skynet.metrics.port": "19202"}, "ports": [{"host_ip": "10.0.0.4", "published": "19301", "target": 19202}]}}},
+                {"allow_gm_port": False},
+                "gm-port.yaml",
+            ),
+            (
+                {"services": {"game": {"labels": {"skynet.metrics.port": "19202"}, "ports": [{"host_ip": "", "published": "19301", "target": 19202}]}}},
+                {"allow_gm_port": True},
                 "host_ip",
             ),
             (
-                {
-                    "services": {
-                        "game": {
-                            "labels": {"skynet.metrics.port": "19202"},
-                            "ports": [{"host_ip": "0.0.0.0", "published": "19301", "target": 19202}],
-                        }
-                    }
-                },
+                {"services": {"game": {"labels": {"skynet.metrics.port": "19202"}, "ports": [{"host_ip": "0.0.0.0", "published": "19301", "target": 19202}]}}},
+                {"allow_gm_port": True},
                 "host_ip",
             ),
             (
-                {
-                    "services": {
-                        "game": {
-                            "network_mode": "host",
-                            "labels": {"skynet.metrics.port": "19202"},
-                        }
-                    }
-                },
+                {"services": {"game": {"network_mode": "host", "labels": {"skynet.metrics.port": "19202"}}}},
+                {"allow_gm_port": True},
                 "network_mode: host",
             ),
+            (
+                {"services": {"game": {"environment": {"SKYNET_CFG_OVERRIDE": "/opt/skynet/server/deploy/config/dev.lua"}}}},
+                {"is_prod": True},
+                "dev.lua",
+            ),
         ]
-        for cfg, keyword in bad_cases:
+        for cfg, kwargs, keyword in bad_cases:
             with self.subTest(keyword=keyword, cfg=cfg):
                 errs: list[str] = []
-                check_rendered_compose_json("bad", cfg, errs)
+                check_rendered_compose_json("bad", cfg, errs, **kwargs)
                 self.assertEqual(len(errs), 1)
                 self.assertIn(keyword, errs[0])
 

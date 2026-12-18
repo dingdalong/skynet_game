@@ -64,7 +64,7 @@
 
 1. **单调 `session_id` 防 fd ABA 串流**：绝不以操作系统会复用的 `fd` 作为会话标识；每次认证失败回退至 `connected` 时轮换 `session_id`，防止迟到帧串号或重试自踢。
 2. **严格 FIFO 与重连保序**：单连接上行消息在 WebSocket 读协程内按序执行，严禁逐帧 `skynet.fork` 破坏保序。已就绪重连期间，网关对并发到达的 `deliver` 走有界暂存队列，待鉴权确认后按“控制帧/回放帧 → 暂存推送”顺序写出，写出失败立即主动断连并通知解绑，防止静默丢帧导致客户端状态失步。
-3. **连接防护与慢消费者保护**：网关实施总连接上限、单 IP 上限、单连接令牌桶（覆盖含 `PingReq` 与原生 WS `ping`）、协议违规累计致命踢出与登录/空闲超时扫描；收到写缓冲积压 `warning` 时立即 `socket.shutdown` 按 `KICK_SLOW_CONSUMER` 清理，且异步断连带超时兜底规避半开阻塞（见底座 [SB-002](../../skynet_base/LESSONS.md#sb-002)）；真实 IP 默认取对端 TCP 地址，仅显式启用 `trust_proxy` 时解析反代头：存在 `X-Forwarded-For` 时只严格校最右一段（兼容剥离 IPv6 方括号，非法或为空时直接退回 TCP 对端地址，绝不向左回退或回退 `X-Real-IP`），仅在无 `X-Forwarded-For` 时回退严格校验后的 `X-Real-IP`，防止客户端伪造来源 IP。
+3. **连接防护与慢消费者保护**：网关实施总连接上限、单 IP 上限、单连接令牌桶（覆盖含 `PingReq` 与原生 WS `ping`）、协议违规累计致命踢出与登录/空闲超时扫描；收到写缓冲积压 `warning` 时立即 `socket.shutdown` 按 `KICK_SLOW_CONSUMER` 清理，且异步断连带超时兜底规避半开阻塞（见底座 [SB-002](../../skynet_base/LESSONS.md#sb-002)）；真实 IP 默认取对端 TCP 地址，仅显式启用 `trust_proxy` 时解析反代头：存在 `X-Forwarded-For` 时只采信最右一段（经字符集与长度过滤并兼容剥离 IPv6 方括号，非法或为空时直接退回 TCP 对端地址，绝不向左回退或回退 `X-Real-IP`），仅在无 `X-Forwarded-For` 时回退 `X-Real-IP`，防止客户端伪造来源 IP。
 4. **`gate_boot` / `game_boot` 重启隔离**：
    - `ws_gate` 与 `game` 节点（由 `game.server_meta` 写入 `datacenter`）各自持有进程唯一 `boot_id`。发往旧 `gate_boot` 的迟到 `deliver`/`kick` 会被新网关直接丢弃，绝不串流新玩家。
    - `ws_gate` 周期探活各 `game` 节点：连续失败达阈值标记不健康并单飞重连（普通抖动不批量踢既有连接）；观测到 `game_boot` 变更或 `topology_mismatch` 时向绑定该节点的在线连接发送可重连 `KICK_SERVER_RESTARTED`。
