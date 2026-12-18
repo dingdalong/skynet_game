@@ -160,7 +160,7 @@ flowchart LR
 | 本地开发与全量自检 | `make -C server check` · `make -C server build` | 格式检查、双层 SDK 自检、全部单测、监控配置/规则单测/compose 校验、真实双节点集成与故障测试，与 [server-ci.yml](../../../.github/workflows/server-ci.yml) 一致 |
 | 本地全套 / 共享机 / 正式服运行 | `make -C server up` / `down` · `server/deploy/run.sh` | 统一部署入口、一机多开、清库、热修与运维交付清单详见 [server/deploy/README.md](../../deploy/README.md) |
 | 正式发版与防漏快照 | `schema-release` → `release-check APP_VERSION=X.Y.Z` | 整服 `gate`/`game` 共用发版号；存档结构或迁移有变更时先留存快照再发版（演进原则见 [player-and-modules.md](player-and-modules.md)，CI 流水线见 [server-release.yml](../../../.github/workflows/server-release.yml)） |
-| 离线生产镜像分发 | `make -C server export-release APP_VERSION=X.Y.Z` | 打包 `skynet-game-gate:X.Y.Z`、`skynet-game-game:X.Y.Z` 与校验清单至 `build/` |
+| 离线生产镜像与部署包分发 | `make -C server export-release APP_VERSION=X.Y.Z` | 导出 `skynet-game-gate:X.Y.Z` / `skynet-game-game:X.Y.Z` 镜像归档、无源码部署包（不含 `local.env` 与 `secrets/`）与校验清单至 `build/` |
 | 无网内网开发准备 | `make -C server export-env` → `import-env` + `OFFLINE=1` | 一次打包底座预制环境镜像、测试 `MongoDB`/`Redis` 与 `images.env` 全部监控镜像，导入后全程断网构建测试（变量详见 [skynet_base/README.md](../../skynet_base/README.md)） |
 
 ---

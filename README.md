@@ -84,6 +84,6 @@ make -C server build
 | --- | --- |
 | `make -C server build` | 构建底座、`game_sdk`、`gate` 与 `game` 运行镜像（业务层强制 `--network=none`；可传 `APP_VERSION=X.Y.Z`） |
 | `make -C server release-check APP_VERSION=X.Y.Z` | 发版总门禁（防漏存档快照校验 `schema-release-check` + 全量 `check` + 构建并核验版本镜像） |
-| `make -C server export-release APP_VERSION=X.Y.Z` | 构建并导出 `gate` + `game` 离线发版镜像归档与清单至 `build/` |
+| `make -C server export-release APP_VERSION=X.Y.Z` | 构建并导出 `gate` + `game` 离线发版镜像包、无源码部署包与校验清单至 `build/` |
 | `make -C server export-env` | 将底座预制环境、测试 MongoDB/Redis 与监控栈镜像打包为离线归档 |
 | `make -C server import-env` | 在无网内网导入离线环境包，随后可带 `OFFLINE=1` 全程断网构建与测试 |

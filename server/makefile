@@ -20,6 +20,7 @@ GATE_IMAGE := skynet-game-gate:$(IMAGE_TAG)
 GAME_IMAGE := skynet-game-game:$(IMAGE_TAG)
 ENV_ARCHIVE ?= $(REPOSITORY)/build/skynet-game-env-$(BASE_TAG).tar.gz
 RELEASE_ARCHIVE ?= $(REPOSITORY)/build/skynet-game-release-$(APP_VERSION).tar.gz
+DEPLOY_ARCHIVE ?= $(REPOSITORY)/build/skynet-game-deploy-$(APP_VERSION).tar.gz
 MONGO_TEST_IMAGE ?= mongo:8.0
 REDIS_TEST_IMAGE ?= redis:7.2
 export MONGO_TEST_IMAGE REDIS_TEST_IMAGE
@@ -47,7 +48,7 @@ help:
 		'  make test-integration                    运行双节点 WS + Protobuf + MongoDB 功能冒烟与故障演练' \
 		'  make check                               完整门禁（基础检查 + 监控与部署清单校验 + 集成冒烟，与 GitHub Actions CI 一致）' \
 		'  make release-check APP_VERSION=X.Y.Z     发版总门禁（防漏快照校验 + 全量 check + 构建并核验版本镜像）' \
-		'  make export-release APP_VERSION=X.Y.Z    构建并导出离线发版镜像归档（gate + game + 清单）' \
+		'  make export-release APP_VERSION=X.Y.Z    构建并导出离线发版镜像包、无源码部署包与清单' \
 		'  make export-env                          导出预制环境、测试 MongoDB/Redis 与监控镜像离线包（供无网内网开发）' \
 		'  make import-env                          在无网内网导入预制环境离线包' \
 		'  make up [ENV=all-in-one]                 按 server/deploy 清单构建对应镜像并启动（默认本机全套 all-in-one）' \
@@ -98,7 +99,7 @@ export-release:
 		exit 1; \
 	fi
 	@$(MAKE) build APP_VERSION="$(APP_VERSION)"
-	@mkdir -p "$$(dirname "$(RELEASE_ARCHIVE)")"
+	@mkdir -p "$$(dirname "$(RELEASE_ARCHIVE)")" "$$(dirname "$(DEPLOY_ARCHIVE)")"
 	@set -eu; \
 		tmp_tar="$(RELEASE_ARCHIVE).tar.tmp.$$$$"; \
 		tmp_gz="$(RELEASE_ARCHIVE).gz.tmp.$$$$"; \
@@ -108,12 +109,23 @@ export-release:
 		rm -f "$$tmp_tar"; \
 		mv -f "$$tmp_gz" "$(RELEASE_ARCHIVE)"
 	@set -eu; \
+		tmp_dir="$(DEPLOY_ARCHIVE).dir.tmp.$$$$"; \
+		tmp_tgz="$(DEPLOY_ARCHIVE).tgz.tmp.$$$$"; \
+		trap 'rm -rf "$$tmp_dir" "$$tmp_tgz"' EXIT INT TERM; \
+		mkdir -p "$$tmp_dir"; \
+		git -C "$(REPOSITORY)" archive HEAD -- server/deploy data ':!server/deploy/secrets' | tar -x -C "$$tmp_dir"; \
+		git -C "$(REPOSITORY)/server/skynet_base" archive --prefix=server/skynet_base/ HEAD -- deploy/monitoring | tar -x -C "$$tmp_dir"; \
+		COPYFILE_DISABLE=1 tar -czf "$$tmp_tgz" -C "$$tmp_dir" data server; \
+		rm -rf "$$tmp_dir"; \
+		mv -f "$$tmp_tgz" "$(DEPLOY_ARCHIVE)"
+	@set -eu; \
 		manifest="$(RELEASE_ARCHIVE).manifest.txt"; \
 		tmp_manifest="$$manifest.tmp.$$$$"; \
 		trap 'rm -f "$$tmp_manifest"' EXIT INT TERM; \
 		{ \
 			printf 'created_at=%s\n' "$$(date -u '+%Y-%m-%dT%H:%M:%SZ')"; \
 			printf 'app_version=%s\n' "$(APP_VERSION)"; \
+			printf 'deploy_archive=%s\n' "$$(basename "$(DEPLOY_ARCHIVE)")"; \
 			for img in "$(GATE_IMAGE)" "$(GAME_IMAGE)"; do \
 				ver="$$(docker run --rm --network none --entrypoint cat "$$img" VERSION)"; \
 				plat="$$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$$img")"; \
@@ -122,7 +134,7 @@ export-release:
 			done; \
 		} > "$$tmp_manifest"; \
 		mv -f "$$tmp_manifest" "$$manifest"; \
-		printf '已导出离线发版镜像包: %s\n清单文件: %s\n' "$(RELEASE_ARCHIVE)" "$$manifest"
+		printf '已导出离线发版镜像包: %s\n部署包: %s\n清单文件: %s\n' "$(RELEASE_ARCHIVE)" "$(DEPLOY_ARCHIVE)" "$$manifest"
 
 ENV := all-in-one
 NODE ?= game

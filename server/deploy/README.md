@@ -97,3 +97,27 @@ sh server/deploy/run.sh prod-8-1 hotfix game game/src/service/login/init.lua
 | 云数据库核对 | 与游戏服同内网且**不强制 TLS**（Skynet 驱动不支持 TLS）；MongoDB 须为 **3 数据节点标准副本集（PSS）**（**不要买含仲裁节点版本**，避免从库故障时 `w = "majority"` 持续超时），账号建在 `admin` 库并支持 SCRAM-SHA-1，具备 `skynet_game_<AREA_ID>` 读写与建索引权限；Redis 集群模式仅支持密码认证（不填 `REDIS_USERNAME`）；开启自动备份与时间点恢复并上线前实测恢复 |
 | 宿主机关机保档 | 正常重启前先对各服执行 `stop` 再重启（共享开发机先停全部游戏服再停 `dev-shared`）；兜底可在正式机配置 systemd drop-in（`/etc/systemd/system/docker.service.d/stop.conf` 设 `TimeoutStopSec=infinity`，`reboot.target.d/` 与 `poweroff.target.d/` 设 `JobTimeoutSec=infinity` 并 `systemctl daemon-reload`） |
 | 日志、时间与监控 | 容器 stdout 日志（含 `[audit]` 审计日志）须采集外送并至少留存 90 天；宿主机开启 NTP 自动校时；自建监控或接入运维现有采集器（从本机经容器内网 IP 抓 `gate:19201/metrics` 与 `game:19202/metrics`，保留 `job`/`instance`/`host`/`kind` 标签，参考底座 [monitoring.md](../skynet_base/docs/monitoring.md)） |
+
+---
+
+## 六、正式服发版导出与无源码部署
+
+1. **构建与导出（发版分支 / CI）**：
+   - 先执行 `make -C server release-check APP_VERSION=<X.Y.Z>`（存档有变更须先跑 `make -C server/game schema-release VERSION=<X.Y.Z>`）；
+   - 再执行 `make -C server export-release APP_VERSION=<X.Y.Z>`（在 Apple Silicon Mac 上为 x86 服务器打包时附加 `BUILD_PLATFORM=linux/amd64`），产物输出至 `build/`：
+     - `skynet-game-release-<X.Y.Z>.tar.gz`：`skynet-game-gate:<X.Y.Z>` 与 `skynet-game-game:<X.Y.Z>` 离线镜像归档（使用镜像仓库时直接推送这两个镜像即可）；
+     - `skynet-game-deploy-<X.Y.Z>.tar.gz`：保持仓库原相对路径的**无源码部署包**（包含 `server/deploy/`、`data/` 与底座 `server/skynet_base/deploy/monitoring/`，天然不含 `*.local.env` 与任何 `secrets/`）；
+     - `skynet-game-release-<X.Y.Z>.tar.gz.manifest.txt`：版本、平台、镜像摘要与部署包清单。
+2. **正式服机器导入与启动（无需源码与 `make`）**：
+   ```bash
+   # 导入离线镜像（使用镜像仓库时省略此步，改为 docker pull）
+   docker load -i skynet-game-release-<X.Y.Z>.tar.gz
+
+   # 解压覆盖到大区部署目录（包内不含 *.local.env 与 secrets/，不会覆盖现网配置与密钥）
+   mkdir -p /data/apps/sg-8 && tar -xzf skynet-game-deploy-<X.Y.Z>.tar.gz -C /data/apps/sg-8
+
+   # 核对并拉起（首次开服先备齐 secrets/prod/* 与 envs/prod-8-1.local.env）
+   cd /data/apps/sg-8
+   sh server/deploy/run.sh prod-8-1 check
+   sh server/deploy/run.sh prod-8-1 up
+   ```

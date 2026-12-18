@@ -50,4 +50,4 @@ jobs:
       # 后续对接正式镜像仓库（Harbor / ACR / GHCR）时，在此追加登录并推送：
       #   skynet-game-gate:${APP_VERSION}
       #   skynet-game-game:${APP_VERSION}
-      # 或运行 make -C server export-release APP_VERSION="$APP_VERSION" 归档离线镜像包。
+      # 或运行 make -C server export-release APP_VERSION="$APP_VERSION" 导出离线镜像包与无源码部署包。
