@@ -7,7 +7,7 @@ local Base = require("database.base")
 local alert = require("game.alert")
 local audit = require("game.audit")
 
-local WRITE_CONCERN = { w = 1, j = true }
+local WRITE_CONCERN = { w = "majority", j = true, wtimeout = 10000 }
 local DEFAULT_MAX_PENDING_PLAYERS = 20000
 local DEFAULT_MAX_PENDING_BATCHES = 50000
 local DEFAULT_MAX_PENDING_BYTES = 128 * 1024 * 1024

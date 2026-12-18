@@ -438,7 +438,7 @@ describe("database.game player persistence resilience", function()
         end
         assert.are.equal(2, #p1_writes)
         assert.are.equal(1, p1_writes[1].u["$set"]._save_seq)
-        assert.are.same({ w = 1, j = true }, p1_writes[1].wc)
+        assert.are.same({ w = "majority", j = true, wtimeout = 10000 }, p1_writes[1].wc)
         assert.are.equal(2, p1_writes[2].u["$set"]._save_seq)
         assert.are.equal(2, p1_writes[2].q["$or"][2]._save_seq["$lte"])
 
