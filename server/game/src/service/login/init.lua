@@ -641,6 +641,8 @@ function Login:login(_, req)
     local started_at = skynet.now()
     local budget_ticks = req.budget_ticks
 
+    local server_id = self:_server_id()
+
     local function acquire_global_login_lock()
         if not (self.config and self.config.redis ~= nil) then
             return nil, nil
@@ -650,7 +652,7 @@ function Login:login(_, req)
             return nil, "budget_exhausted"
         end
         local lock_timeout = math.min(LOGIN_LOCK_TIMEOUT_TICKS, rem)
-        return RedisLock.acquire("lock:login:" .. account, LOGIN_LOCK_TTL_MS, {
+        return RedisLock.acquire(string.format("lock:login:%d:%s", server_id, account), LOGIN_LOCK_TTL_MS, {
             redis_addr = ".redis",
             timeout_ticks = lock_timeout,
             rpc = network_rpc,
@@ -677,7 +679,6 @@ function Login:login(_, req)
         end
     end
 
-    local server_id = self:_server_id()
     local find_code, acc = self:_db_call_bounded(
         budget_ticks,
         started_at,
@@ -1708,6 +1709,7 @@ function Login:_gm_set_open_time(args)
         env = env_name,
         force = args.force == true,
         now = clock.now(),
+        server_id = self:_server_id(),
     })
     if not ok_set then
         local code = (type(err_set) == "string" and err_set:find("force=true", 1, true)) and game_error.FORBIDDEN

@@ -235,13 +235,35 @@ describe("Phase 1 玩法核心基础包", function()
         assert.are.equal(1, mgr_rpc_calls)
         assert.are.equal(1, svc.fix_id)                    -- 首次取号懒复用已有 fix_id = 1
         assert.are.equal(inc_before_restart, db_inc_calls) -- 重启零消耗新编号
-        assert.are.equal(boot_sec_before + 1, wall)        -- 首次取号等入下一秒，彻底消除同秒重启撞号
+        assert.are.equal(boot_sec_before + 1, wall)        -- 同秒内首次取号等入下一秒，彻底消除同秒重启撞号
         local p1 = Uuid.split(id1)
         assert.are.equal(wall, p1.timestamp)
         assert.are.equal(1, p1.fix_id)
         assert.are.equal(0, p1.seq)
         assert.are.equal(id1, Uuid.encode_base32(p1.raw))
         seen[id1] = true
+
+        -- 2c. 启动后已超过 1 秒才首次取号：不阻塞等待，0 次 sleep 直接就绪
+        local delayed_wall = wall
+        local delayed_sleeps = 0
+        local delayed_svc = UuidMgrService:new()
+        delayed_svc:init({
+            node_name = "game_1",
+            rpc = fake_db_rpc,
+            alert_mod = fake_alert,
+            now_fn = function() return delayed_wall end,
+            sleep_fn = function()
+                delayed_sleeps = delayed_sleeps + 1
+                delayed_wall = delayed_wall + 1
+            end,
+            queue_factory = make_coro_queue,
+        })
+        delayed_wall = delayed_wall + 5
+        local delayed_ts, delayed_fid, delayed_seq = delayed_svc:alloc_range({}, 1)
+        assert.are.equal(0, delayed_sleeps)
+        assert.are.equal(1, delayed_fid)
+        assert.are.equal(delayed_wall - Uuid.EPOCH_SEC, delayed_ts)
+        assert.are.equal(0, delayed_seq)
 
         -- 批取 50 个（Base32 与整数）：整批仅 1 次本地 RPC，运行期 0 DB 访问
         local find_before_gen = db_find_calls

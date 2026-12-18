@@ -30,7 +30,7 @@
 
 ## 一、配置入口、鉴权与数据库基类
 
-- **配置红线（`game.config`）**：各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`，配置按「`common.lua` → `server/deploy/config/<环境>.lua`（`SKYNET_CFG_OVERRIDE`，随环境变化的游戏设置统一写在此处，不再为此新增环境变量）→ 环境变量（ID、地址、密码文件）→ 统一校验」四层叠加；业务源码禁直接调用 `os.getenv` / `skynet.getenv`；`server.area_id`（`AREA_ID`）与 `server.server_id`（`SERVER_ID`）为必填正整数，无默认值，并在归一化阶段统一推导 `database.name`（`skynet_game_<area_id>`）与 `redis.key_prefix`（`skynet_game_<area_id>:`），避免漏配写串库；`runtime.env == "prod"` 启动期强阻断 `auth.mode == "dev"`、`gm.client_enabled == true` 与 `http_client.allow_unsafe_direct == true`。
+- **配置红线（`game.config`）**：各节点 `etc/cfg/init.lua` 一律走 `require("game.config").load(schema)`，配置按「`common.lua` → `server/deploy/config/<环境>.lua`（`SKYNET_CFG_OVERRIDE`，随环境变化的游戏设置统一写在此处，不再为此新增环境变量）→ 环境变量（ID、地址、密码文件）→ 统一校验」四层叠加；业务源码禁直接调用 `os.getenv` / `skynet.getenv`；`server.area_id`（`AREA_ID`）与 `server.server_id`（`SERVER_ID`）为必填十进制正整数（拒绝小数、科学计数法与前导零，避免库名与部署脚本错位），无默认值，并在归一化阶段统一推导 `database.name`（`skynet_game_<area_id>`）与 `redis.key_prefix`（`skynet_game_<area_id>:`），避免漏配写串库；`runtime.env == "prod"` 启动期强阻断 `auth.mode == "dev"`、`gm.client_enabled == true` 与 `http_client.allow_unsafe_direct == true`。
 - **登录鉴权（`game.auth`）**：默认 `hmac` 票据为 `account:expire:hex_sig`，`expire` 是到期时间（Unix 整数秒），`hex_sig = HMAC_SHA256_HEX(auth.secret, account .. ":" .. expire)`。服务端先常数时间验签，再按真实时钟校验有效期。`dev` 仅限非生产测试，外部账号平台可接入 `auth.verifier`。
 - **ID 分工**：`game.id` 基于 MongoDB `counters` 预取号段，专供对外展示的短数字 ID（如 `player_id`）；海量内部实体走运行期零 DB 的 [game.uuid](gameplay-core.md#uuid-lifetime)。
 - **MongoDB 游戏库（`database.game`）**：继承底座 `database.base`（见 [config-and-database.md](../../skynet_base/docs/config-and-database.md)），启动期幂等预建全部业务集合与索引（完整集合与索引定义以 `database/game.lua` 为准）。不在数据库内做业务逻辑，且在 `dev` 环境拦截未登记集合的写操作，倒逼新增集合先规划索引再上线。
@@ -54,7 +54,7 @@ flowchart LR
 - **业务上线以 Ready 为准**：完整 `LoginReq` 仅进入 `authed` 态，收到 `ReadyReq` 才切换 `online`，并将一次性上线初始化（`on_login`）与可重复全量同步（`on_ready`）分离（见 [Ready 流程](protocol-and-push.md#ready-flow)）。
 - **账号与角色分开写**：同大区多服共用集合时，`accounts` 按 `{ account, server_id }` 联合唯一隔离各服角色，封号与登录查询均携带本服 `server_id`；封号先定向写 `accounts.ban_until` 再踢人，仅影响当前服角色（封账号由外部平台负责）；完整登录仅在首次读取账号表时检查封禁，角色存档只写 `players`，绝不覆盖账号字段。
 - **人数软上限**：入口独立令牌桶（登录与重连隔离）控制增长速率，后台低频刷新分 `agent` 有效人数估值；冷启动或样本过期时按令牌桶放行并自动剔除过期满服样本，不做同步全服扇出或精确占位。
-- **并发建号防双档**：`login` 在本节点 `in_flight_accounts` 之外叠加 Redis 全局登录锁（`helper.redis_lock`，`game` 启动期强依赖 Redis，运行期抖动降级由唯一索引兜底），首次建号通过 `$setOnInsert + upsert` 幂等落库。
+- **并发建号防双档**：`login` 在本节点 `in_flight_accounts` 之外叠加按 `server_id` 分服隔离的 Redis 全局登录锁（`lock:login:<server_id>:<account>`，`helper.redis_lock`，`game` 启动期强依赖 Redis，运行期抖动降级由唯一索引兜底），同大区多服互不阻塞，首次建号通过 `$setOnInsert + upsert` 幂等落库。
 - **玩家串行与活动租约**：`agent` 按 `player_id` 在 `keyed_queue` 内修改玩家状态，客户端请求入队前不让出以保证 FIFO。租约按单调时钟计时，超时后限并发异步卸载。已就绪玩家可经任意健康网关尝试[重连补帧](../../../proto/README.md)。
 - **玩家模块化结构**：`player/module.lua` 定义模块基类，`player/modules.lua` 固定模块执行顺序，`player/registry.lua` 在启动期全量校验模块名（禁止 `.`/`$` 与 `__` 保留前缀）、持久化模块声明的 `schema` 在 `save_schema` 中存在、请求配对、方法存在性与命令冲突，`player/migrations.lua` 管理一次性有序存档迁移（禁止 `__` 保留前缀 ID；支持 ORM 加载前的 `raw_fn` 原始结构迁移与加载后的 `fn` 业务迁移，统一在 `Player:load` 内执行，跑过任何迁移后下次存盘整份重写，仅对旧档增量执行，单条成功落标，明确报错即中止）。
 

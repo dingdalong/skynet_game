@@ -35,7 +35,7 @@ FORMAT_RUN = $(DEV_RUN) --network none --user "$$(id -u):$$(id -g)" -e HOME=/tmp
 DEV_IMAGE_DEP ?= dev-image
 
 .NOTPARALLEL:
-.PHONY: help base-images game-sdk-images build dev-image formatter-image \
+.PHONY: help check-app-version base-images game-sdk-images build dev-image formatter-image \
 	export-env import-env export-release dev-shell \
 	up down monitor-check deploy-check console \
 	test test-two-node test-fault test-integration check-basic check release-check \
@@ -59,17 +59,19 @@ help:
 		'  make dev-shell                           以离线 dev 容器打开交互式开发终端' \
 		'  make format                              格式化自有 Lua 与 proto 文件'
 
+check-app-version:
+	@if [ -n "$(APP_VERSION)" ] && ! printf '%s\n' "$(APP_VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
+		printf 'APP_VERSION 必须是 X.Y.Z 三段式数字版本号，当前值: %s\n' "$(APP_VERSION)" >&2; \
+		exit 1; \
+	fi
+
 base-images:
 	@$(MAKE) -C skynet_base runtime-image
 
 game-sdk-images: base-images
 	@$(MAKE) -C game_sdk BASE_IMAGE_DEP= IMAGE_TAG="$(IMAGE_TAG)" images
 
-build: game-sdk-images
-	@if [ -n "$(APP_VERSION)" ] && ! printf '%s\n' "$(APP_VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
-		printf 'APP_VERSION 必须是 X.Y.Z 三段式数字版本号，当前值: %s\n' "$(APP_VERSION)" >&2; \
-		exit 1; \
-	fi
+build: check-app-version game-sdk-images
 	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --load $(APP_VERSION_BUILD_ARG) \
 		--build-arg GAME_SDK_RUNTIME_IMAGE="$(GAME_SDK_RUNTIME_IMAGE)" \
 		-f server/gate/Dockerfile --target gate -t "$(GATE_IMAGE)" .
@@ -98,6 +100,10 @@ export-release:
 		printf '用法: make -C server export-release APP_VERSION=<X.Y.Z>\n' >&2; \
 		exit 1; \
 	fi
+	@if ! git -C "$(REPOSITORY)" diff --quiet HEAD -- server/deploy data; then \
+		printf '工作区 server/deploy 或 data 存在未提交改动，请先提交再执行 export-release（避免镜像与部署包版本不一致）\n' >&2; \
+		exit 1; \
+	fi
 	@$(MAKE) build APP_VERSION="$(APP_VERSION)"
 	@mkdir -p "$$(dirname "$(RELEASE_ARCHIVE)")" "$$(dirname "$(DEPLOY_ARCHIVE)")"
 	@set -eu; \
@@ -110,13 +116,17 @@ export-release:
 		mv -f "$$tmp_gz" "$(RELEASE_ARCHIVE)"
 	@set -eu; \
 		tmp_dir="$(DEPLOY_ARCHIVE).dir.tmp.$$$$"; \
+		tmp_main_tar="$(DEPLOY_ARCHIVE).main.tar.tmp.$$$$"; \
+		tmp_base_tar="$(DEPLOY_ARCHIVE).base.tar.tmp.$$$$"; \
 		tmp_tgz="$(DEPLOY_ARCHIVE).tgz.tmp.$$$$"; \
-		trap 'rm -rf "$$tmp_dir" "$$tmp_tgz"' EXIT INT TERM; \
+		trap 'rm -rf "$$tmp_dir" "$$tmp_main_tar" "$$tmp_base_tar" "$$tmp_tgz"' EXIT INT TERM; \
 		mkdir -p "$$tmp_dir"; \
-		git -C "$(REPOSITORY)" archive HEAD -- server/deploy data ':!server/deploy/secrets' | tar -x -C "$$tmp_dir"; \
-		git -C "$(REPOSITORY)/server/skynet_base" archive --prefix=server/skynet_base/ HEAD -- deploy/monitoring | tar -x -C "$$tmp_dir"; \
+		git -C "$(REPOSITORY)" archive -o "$$tmp_main_tar" HEAD -- server/deploy data ':!server/deploy/secrets'; \
+		git -C "$(REPOSITORY)/server/skynet_base" archive -o "$$tmp_base_tar" --prefix=server/skynet_base/ HEAD -- deploy/monitoring; \
+		tar -xf "$$tmp_main_tar" -C "$$tmp_dir"; \
+		tar -xf "$$tmp_base_tar" -C "$$tmp_dir"; \
 		COPYFILE_DISABLE=1 tar -czf "$$tmp_tgz" -C "$$tmp_dir" data server; \
-		rm -rf "$$tmp_dir"; \
+		rm -rf "$$tmp_dir" "$$tmp_main_tar" "$$tmp_base_tar"; \
 		mv -f "$$tmp_tgz" "$(DEPLOY_ARCHIVE)"
 	@set -eu; \
 		manifest="$(RELEASE_ARCHIVE).manifest.txt"; \
@@ -127,7 +137,7 @@ export-release:
 			printf 'app_version=%s\n' "$(APP_VERSION)"; \
 			printf 'deploy_archive=%s\n' "$$(basename "$(DEPLOY_ARCHIVE)")"; \
 			for img in "$(GATE_IMAGE)" "$(GAME_IMAGE)"; do \
-				ver="$$(docker run --rm --network none --entrypoint cat "$$img" VERSION)"; \
+				ver="$$(docker run --rm $(if $(BUILD_PLATFORM),--platform "$(BUILD_PLATFORM)",) --network none --entrypoint cat "$$img" VERSION)"; \
 				plat="$$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$$img")"; \
 				id="$$(docker image inspect --format '{{.Id}}' "$$img")"; \
 				printf 'image=%s version=%s platform=%s id=%s\n' "$$img" "$$ver" "$$plat" "$$id"; \
@@ -143,12 +153,13 @@ CMD ?=
 
 up:
 	@set -eu; \
-		tag="$$(sh deploy/run.sh "$(ENV)" config --environment | sed -n 's/^IMAGE_TAG=//p' | tail -n 1)"; \
+		env_dump="$$(sh deploy/run.sh "$(ENV)" config --environment)"; \
+		tag="$$(printf '%s\n' "$$env_dump" | sed -n 's/^IMAGE_TAG=//p' | tail -n 1)"; \
 		if [ -n "$$tag" ]; then \
 			$(MAKE) build IMAGE_TAG="$$tag"; \
 		fi; \
 		pull_flag=""; \
-		case "${OFFLINE:-0}" in 1|true|TRUE|yes|YES) pull_flag="--pull never" ;; esac; \
+		case "$(OFFLINE)" in 1|true|TRUE|yes|YES) pull_flag="--pull never" ;; esac; \
 		sh deploy/run.sh "$(ENV)" up $$pull_flag
 	@if [ "$(ENV)" = "all-in-one" ]; then \
 		printf '%s\n' \
@@ -169,29 +180,32 @@ monitor-check:
 
 deploy-check:
 	@set -eu; \
+		checker="$(REPOSITORY)/.agents/skills/game-sdk/scripts/check_game_sdk.py"; \
 		for f in deploy/envs/*.env; do \
 			base="$$(basename "$$f" .env)"; \
 			case "$$base" in *.local) continue ;; esac; \
 			case "$$base" in \
 				all-in-one|dev-shared) \
-					sh deploy/run.sh "$$base" check >/dev/null ;; \
+					sh deploy/run.sh "$$base-99999" check >/dev/null; \
+					sh deploy/run.sh "$$base-99999" config --format json | python3 "$$checker" --check-compose-json "$$base" ;; \
 				dev) \
-					AREA_ID=101 SERVER_ID=101 sh deploy/run.sh "$$base-99999" check >/dev/null ;; \
+					AREA_ID=101 SERVER_ID=101 sh deploy/run.sh "$$base-99999" check >/dev/null; \
+					AREA_ID=101 SERVER_ID=101 sh deploy/run.sh "$$base-99999" config --format json | python3 "$$checker" --check-compose-json "$$base" ;; \
 				prod) \
 					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
-						REDIS_HOST=10.0.0.3 GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
-						sh deploy/run.sh "$$base-99999-1" config -q; \
+						REDIS_HOST=10.0.0.3 REDIS_CLUSTER_NODES= GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
+						sh deploy/run.sh "$$base-99999-1" config --format json | python3 "$$checker" --check-compose-json "$$base(redis-standalone)"; \
 					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
-						REDIS_CLUSTER_NODES=10.0.0.3:6379 GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
-						sh deploy/run.sh "$$base-99999-1" config -q ;; \
+						REDIS_HOST= REDIS_CLUSTER_NODES=10.0.0.3:6379 GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
+						sh deploy/run.sh "$$base-99999-1" config --format json | python3 "$$checker" --check-compose-json "$$base(redis-cluster)" ;; \
 				*) \
 					AREA_ID=8 SERVER_ID=1 IMAGE_TAG=1.0.0 MONGO_HOST=10.0.0.2 MONGO_USERNAME=game \
-						REDIS_HOST=10.0.0.3 GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
+						REDIS_HOST=10.0.0.3 REDIS_CLUSTER_NODES= GATE_WS_BIND_HOST=10.0.0.4 GM_BIND_HOST=10.0.0.4 \
 						CENTER_BIND_HOST=10.0.0.5 GRAFANA_ADMIN_PASSWORD=check-pw \
 						PROMETHEUS_REMOTE_WRITE_URL=http://10.0.0.5:9090/api/v1/write \
 						LOKI_PUSH_URL=http://10.0.0.5:3100/loki/api/v1/push \
 						ALLOY_HOST_INSTANCE=check-host \
-						sh deploy/run.sh "$$base-99999" config -q ;; \
+						sh deploy/run.sh "$$base-99999" config --format json | python3 "$$checker" --check-compose-json "$$base" ;; \
 			esac; \
 		done; \
 		printf '%s\n' '部署清单 deploy-check 校验通过'
@@ -250,7 +264,7 @@ release-check:
 	@$(MAKE) build APP_VERSION="$(APP_VERSION)"
 	@set -eu; \
 		for img in "$(GATE_IMAGE)" "$(GAME_IMAGE)"; do \
-			ver="$$(docker run --rm --network none --entrypoint cat "$$img" VERSION)"; \
+			ver="$$(docker run --rm $(if $(BUILD_PLATFORM),--platform "$(BUILD_PLATFORM)",) --network none --entrypoint cat "$$img" VERSION)"; \
 			case "$$ver" in \
 				"$(APP_VERSION)+"[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) \
 					printf '版本校验通过: %s -> %s\n' "$$img" "$$ver" ;; \

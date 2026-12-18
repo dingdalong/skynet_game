@@ -39,7 +39,7 @@
 ```bash
 make -C server up                           # 构建镜像并启动全套（Grafana http://127.0.0.1:3000，admin / skynet-dev）
 make -C server console NODE=game CMD="top"  # 现场诊断控制台
-sh server/deploy/run.sh all-in-one reset-db 99   # 清空 99 大区库与 Redis 键
+sh server/deploy/run.sh all-in-one reset-db 99   # 清空 99 大区库与 Redis 键（需在 mongo/redis 运行时执行，即 down 之前）
 make -C server down                         # 优雅停服并移除容器
 ```
 
@@ -47,10 +47,11 @@ make -C server down                         # 优雅停服并移除容器
 
 - 拉代码的账号 `umask` 须为 `022`（`077` 会导致容器内 MongoDB / Grafana 无法读取密钥与配置）。
 - 公共设施和公共服放在独立代码目录（如 `/srv/skynet_game`，固定在主干），不要放在个人开发目录内。
+- 共享机多人并发跑 `make -C server check` 时会共享本机 Docker 守护进程与测试镜像标签，建议错峰或通过 `flock` 串行执行。
 - 手改 `*.local.env` 注意文件末尾仅保留一个 LF 换行、不留行尾空白，否则 `make -C server check` 格式检查会报错。
 
 ```bash
-# 公共设施（MongoDB + Redis + 监控中心 + Alloy，整机只起一次；按需在 dev-shared.local.env 填共享机真实内网 IP）
+# 公共设施（MongoDB + Redis + 监控中心 + Alloy，整机只起一次；按需在 dev-shared.local.env 填 DATA_BIND_HOST / CENTER_BIND_HOST 及自定义监控端口）
 sh server/deploy/run.sh dev-shared up
 
 # 开发者私服（独立代码目录，在 dev.local.env 填自己的 AREA_ID / SERVER_ID 及共享机内网 IP）
@@ -79,9 +80,9 @@ sh server/deploy/run.sh prod-8-1 hotfix game game/src/service/login/init.lua
 
 - **自动端口分配（`PORT_FIX`）**：容器内端口全部固定，宿主机仅对外映射客户端 WS `191NN` 与内网 GM `193NN`（`NN` 为两位数 `PORT_FIX`）。首次 `up` 时 `run.sh` 取本机已有容器（含已停止）最大 `skynet.port_fix` 标签加 1 写入该服 `local.env`，此后更新、停服、重启均不变；超过 `99` 会报错提示手工指定空闲两位数。约定：**一台机器一次只开一个新服；停服用 `stop`，永久下线才用 `down` 且先从 GM 后台摘除**。
 - **优雅停服与卡死排查**：`stacks/game.yaml` 设置 `stop_grace_period: 8760h`，底座 `entrypoint.sh` 将 `SIGTERM`/`SIGINT` 翻译为 `skynet-stop` 优雅停服请求且**绝不强杀**。若数据库故障导致关服等待，通过 `logs -f game` 查看原因；恢复数据库后会自动排空退出，若单个服务关闭失败可修复后再次执行 `stop`。
-- **正式服停服更新**：同大区所有服一起备份数据库并更新；先在 GM 后台置为维护中 → `run.sh prod-8-1 stop` → 覆盖新部署包（不含 `local.env` 与 `secrets/prod/`）→ 修改 `IMAGE_TAG` 并 `check` → **距设维护满 6 分钟后再 `up`**（覆盖 5 分钟签名有效期 + 30 秒时钟偏差）→ 测试账号验证后开放。
+- **正式服停服更新**：同大区所有服一起备份数据库并更新；先在 GM 后台置为维护中 → `run.sh prod-8-1 stop` → 覆盖新部署包（不含 `local.env` 与 `secrets/prod/`；注意 `tar -xzf` 覆盖不会清理 `data/` 中已删除的旧配表文件，如有删表须手动清理）→ 修改 `IMAGE_TAG` 并 `check`（若配置私仓 `IMAGE_PREFIX`，**必须以 `/` 结尾**，如 `harbor.internal/game/`）→ **距设维护满 6 分钟后再 `up`**（覆盖 5 分钟签名有效期 + 30 秒时钟偏差）→ 测试账号验证后开放。
 - **不停服热更新配表**：逐文件覆盖部署目录 `data/` 下变更配表（**禁止整目录删除重建**，否则容器仍持有旧目录 inode），随后通过签名 GM 执行 `POST /gm/reload_data`。
-- **不停服逻辑热修（`hotfix`）**：先在同版本测试服演练通过；仅支持修改函数体，不可新增文件或数据字段；失败后容器内已是新文件，须尽快修复重跑或还原原文件重跑，且补丁必须合入下个版本镜像。
+- **不停服逻辑热修（`hotfix`）**：先在同版本测试服演练通过；仅支持修改函数体，不可新增文件或数据字段；无源码正式服执行 `hotfix` 前，须将补丁文件放到 `<部署目录>/server/<相对 server/ 的路径>`（例如 `/data/apps/sg-8/server/game/src/service/login/init.lua`）；失败后容器内已是新文件，须尽快修复重跑或还原原文件重跑，且补丁必须合入下个版本镜像。
 - **迁服（`relocate`）**：先在旧机器 `run.sh prod-8-1 down`（坏机先在安全组断库，严禁同服双活写库/撞 UUID）→ 拷贝 `local.env` 与 `secrets/prod/` 到新机器并删除 `PORT_FIX` 行、修改绑定 IP → 新机器 `check` / `up` 并更新 GM 后台与负载均衡。
 
 ---
@@ -92,11 +93,11 @@ sh server/deploy/run.sh prod-8-1 hotfix game game/src/service/login/init.lua
 | --- | --- |
 | 密钥文件（`secrets/prod/`） | 同大区部署目录共用：`mongo.password`、`redis.password`、`auth.secret`（GM 后台提供，**每大区独立**）、`admin.secret`（与 GM 后台一致，建议 32 位以上随机串） |
 | 负载均衡与高防 | 公网只进负载均衡，由其终结 TLS 并追加 `X-Forwarded-For`；支持 WebSocket 且空闲超时 `>= 60s`。前置高防须走**四层透传**，避免再追加一层 `X-Forwarded-For` 导致全服玩家显示为高防 IP |
-| 安全组 | 游戏机入方向仅放行：负载均衡 → `19100～19199`；GM 后台内网 IP → `19300～19399`。**只有 `game` 的 admin 端口（`19202`）可经 `stacks/gm-port.yaml` 绑内网 IP 映射，严禁暴露公网或映射 `gate` 的 `19201`** |
+| 安全组 | 游戏机入方向仅放行：负载均衡 → `19100～19199`；GM 后台内网 IP → `19300～19399`。**公网不得直连 `19100～19199`**（正式环境开启 `trust_proxy = true`，允许直连会让客户端伪造 `X-Forwarded-For`）；**只有 `game` 的 admin 端口（`19202`）可经 `stacks/gm-port.yaml` 绑内网 IP 映射，严禁暴露公网或映射 `gate` 的 `19201`** |
 | Docker 网段与目录 | 一个大区一个部署目录；开服前在 `/etc/docker/daemon.json` 通过 `default-address-pools` 配置与云内网不冲突的私有网段，避免默认约 30 个网络上限或网段撞库 |
-| 云数据库核对 | 与游戏服同内网且**不强制 TLS**（Skynet 驱动不支持 TLS）；MongoDB 须为 **3 数据节点标准副本集（PSS）**（**不要买含仲裁节点版本**，避免从库故障时 `w = "majority"` 持续超时），账号建在 `admin` 库并支持 SCRAM-SHA-1，具备 `skynet_game_<AREA_ID>` 读写与建索引权限；Redis 集群模式仅支持密码认证（不填 `REDIS_USERNAME`）；开启自动备份与时间点恢复并上线前实测恢复 |
-| 宿主机关机保档 | 正常重启前先对各服执行 `stop` 再重启（共享开发机先停全部游戏服再停 `dev-shared`）；兜底可在正式机配置 systemd drop-in（`/etc/systemd/system/docker.service.d/stop.conf` 设 `TimeoutStopSec=infinity`，`reboot.target.d/` 与 `poweroff.target.d/` 设 `JobTimeoutSec=infinity` 并 `systemctl daemon-reload`） |
-| 日志、时间与监控 | 容器 stdout 日志（含 `[audit]` 审计日志）须采集外送并至少留存 90 天；宿主机开启 NTP 自动校时；自建监控或接入运维现有采集器（从本机经容器内网 IP 抓 `gate:19201/metrics` 与 `game:19202/metrics`，保留 `job`/`instance`/`host`/`kind` 标签，参考底座 [monitoring.md](../skynet_base/docs/monitoring.md)） |
+| 云数据库与出站代理 | 与游戏服同内网且**不强制 TLS**（Skynet 驱动不支持 TLS）；MongoDB 须为 **3 数据节点标准副本集（PSS）**（**不要买含仲裁节点版本**，避免从库故障时 `w = "majority"` 持续超时），**副本集所有成员地址须在容器内可解析可达**，账号建在 `admin` 库并支持 SCRAM-SHA-1，具备 `skynet_game_<AREA_ID>` 读写与建索引权限；Redis 集群模式仅支持密码认证（不填 `REDIS_USERNAME`）；开启自动备份与时间点恢复并上线前实测恢复。若业务需访问公网 HTTPS，必须在 `local.env` 配置内网/回环 IP 形式的 `HTTP_CLIENT_EGRESS_PROXY_URL`（正式服禁止直连） |
+| 宿主机关机保档 | 正常重启前先对各服执行 `stop` 再重启（共享开发机先停全部游戏服：`docker ps -q --filter label=skynet.metrics.port \| xargs -r docker stop`，再停 `dev-shared`）；兜底可在正式机配置 systemd drop-in（`/etc/systemd/system/docker.service.d/stop.conf` 设 `TimeoutStopSec=infinity`，`reboot.target.d/` 与 `poweroff.target.d/` 设 `JobTimeoutSec=infinity` 并 `systemctl daemon-reload`） |
+| 日志、时间与监控 | 容器 stdout 日志（含 `[audit]` 审计日志）须采集外送并至少留存 90 天；宿主机开启 NTP 自动校时（GM 与游戏服偏差 > 30s 会影响登录验签、> 60s 会拒绝签名 GM，大幅时钟回拨会拒绝生成 UUID）；自建监控或接入运维现有采集器（从本机经容器内网 IP 抓 `gate` 19201 与 `game` 19202 的 `/metrics`，保留 `job`/`instance`/`host`/`kind` 标签，参考底座 [monitoring.md](../skynet_base/docs/monitoring.md)）；**Alertmanager 默认接收人为 `"null"`，上线前须配置真实告警通知渠道（钉钉/企微/飞书/邮件），否则告警只在 Grafana 界面可见、不会触达值班人** |
 
 ---
 

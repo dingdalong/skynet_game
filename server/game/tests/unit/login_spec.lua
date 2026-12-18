@@ -1526,30 +1526,36 @@ describe("login service", function()
             }
         end
 
-        -- 1. 正常登录加锁并在返回前经 <close> 释放锁，且不得误触发降级警告或告警
+        -- 1. 正常登录按 server_id 分服加锁并在返回前经 <close> 释放锁，且不得误触发降级警告或告警
         assert.is_true(env.service:login({}, make_req("alice")).ok)
-        assert.is_nil(shared_locks["lock:login:alice"])
+        assert.is_nil(shared_locks["lock:login:1:alice"])
         assert.are.equal(2, #env.redis_calls)
         assert.are.equal("lock", env.redis_calls[1].cmd)
+        assert.are.equal("lock:login:1:alice", env.redis_calls[1].args[1])
         assert.are.equal("unlock", env.redis_calls[2].cmd)
+        assert.are.equal("lock:login:1:alice", env.redis_calls[2].args[1])
         assert.are.equal(0, #env.warnings)
         assert.are.equal(0, #env.alerts)
 
-        -- 2. 其他节点已持锁时直接返回 BUSY，不触发降级告警
-        shared_locks["lock:login:bob"] = "other-node-token"
+        -- 2. 同服其他节点已持锁时直接返回 BUSY，不触发降级告警；不同 server_id 互不阻塞
+        shared_locks["lock:login:1:bob"] = "other-node-token"
         local r_busy = env.service:login({}, make_req("bob"))
         assert.is_false(r_busy.ok)
         assert.are.equal(game_error.BUSY, r_busy.code)
-        assert.are.equal("other-node-token", shared_locks["lock:login:bob"])
+        assert.are.equal("other-node-token", shared_locks["lock:login:1:bob"])
         assert.are.equal(0, #env.warnings)
         assert.are.equal(0, #env.alerts)
-        shared_locks["lock:login:bob"] = nil
+        shared_locks["lock:login:1:bob"] = nil
+        shared_locks["lock:login:2:bob"] = "server2-token"
+        assert.is_true(env.service:login({}, make_req("bob")).ok)
+        assert.are.equal("server2-token", shared_locks["lock:login:2:bob"])
+        shared_locks["lock:login:2:bob"] = nil
 
         -- 3. 持锁期间抛异常时 <close> 守卫确定性解锁，且不触发降级告警
         throw_in_db = true
         local ok_err = pcall(env.service.login, env.service, {}, make_req("charlie"))
         assert.is_false(ok_err)
-        assert.is_nil(shared_locks["lock:login:charlie"])
+        assert.is_nil(shared_locks["lock:login:1:charlie"])
         assert.are.equal(0, #env.warnings)
         assert.are.equal(0, #env.alerts)
         throw_in_db = false

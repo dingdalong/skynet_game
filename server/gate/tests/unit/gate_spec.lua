@@ -502,6 +502,40 @@ describe("gate node", function()
 
         local s4 = h_proxy.connect_client(13, "[::1]:55555", {})
         assert.are.equal("::1", s4.ip)
+
+        -- X-Forwarded-For 最右侧为带括号 IPv6 或 IPv4 映射 IPv6 时正确剥离并采信
+        local s5 = h_proxy.connect_client(15, "10.0.0.5:43215", {
+            ["x-forwarded-for"] = "198.51.100.7, [2001:db8::1]",
+        })
+        assert.are.equal("2001:db8::1", s5.ip)
+
+        local s6 = h_proxy.connect_client(16, "10.0.0.5:43216", {
+            ["x-forwarded-for"] = "::ffff:192.0.2.128",
+        })
+        assert.are.equal("::ffff:192.0.2.128", s6.ip)
+
+        -- X-Forwarded-For 最右侧非法或为空时直接退回 peer_ip，绝不向左采用客户端伪造段或回退 X-Real-IP
+        local s7 = h_proxy.connect_client(17, "10.0.0.5:43217", {
+            ["x-real-ip"] = "203.0.113.8",
+            ["x-forwarded-for"] = "1.2.3.4, unknown",
+        })
+        assert.are.equal("10.0.0.5", s7.ip)
+
+        local s8 = h_proxy.connect_client(18, "10.0.0.5:43218", {
+            ["x-real-ip"] = "203.0.113.8",
+            ["x-forwarded-for"] = "1.2.3.4, ",
+        })
+        assert.are.equal("10.0.0.5", s8.ip)
+
+        local s9 = h_proxy.connect_client(19, "10.0.0.5:43219", {
+            ["x-real-ip"] = "deadbeef",
+        })
+        assert.are.equal("10.0.0.5", s9.ip)
+
+        local s10 = h_proxy.connect_client(20, "10.0.0.5:43220", {
+            ["x-real-ip"] = "1.2.3.4:8080",
+        })
+        assert.are.equal("10.0.0.5", s10.ip)
     end)
 
     it("拒绝超长帧 413、未登录业务包 401、限流 429 并支持本地 PingReq", function()

@@ -215,6 +215,52 @@ describe("game_sdk", function()
         assert.are.equal(64, overridden_data.http_client.max_concurrency)
         assert.are.equal(8, overridden_data.http_client.default_timeout_sec)
 
+        -- 严格拒绝 AREA_ID / SERVER_ID 小数、科学计数法、前导零与 Lua 浮点，防止库名与 Compose 清库错位
+        for _, bad_val in ipairs({ "1.0", "1e2", "01", "0x10", "0", "-1" }) do
+            fake_env.AREA_ID = bad_val
+            fake_env.SERVER_ID = "2"
+            local bad_env = game_config.game_env()
+            assert.error_matches(function()
+                game_config.build(defaults, {
+                    database = game_config.mongo_database(),
+                    redis = game_config.redis(),
+                    auth = { required = false },
+                    admin = { port = 19202 },
+                }, nil, bad_env)
+            end, "server.area_id")
+        end
+        fake_env.AREA_ID = "8"
+        for _, bad_val in ipairs({ "2.0", "02", "1e1" }) do
+            fake_env.SERVER_ID = bad_val
+            local bad_env = game_config.game_env()
+            assert.error_matches(function()
+                game_config.build(defaults, {
+                    database = game_config.mongo_database(),
+                    redis = game_config.redis(),
+                    auth = { required = false },
+                    admin = { port = 19202 },
+                }, nil, bad_env)
+            end, "server.server_id")
+        end
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                server = { area_id = 1.0, server_id = 1 },
+                database = game_config.mongo_database(),
+                redis = game_config.redis(),
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "server.area_id")
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                server = { area_id = 1, server_id = 2.0 },
+                database = game_config.mongo_database(),
+                redis = game_config.redis(),
+                auth = { required = false },
+                admin = { port = 19202 },
+            })
+        end, "server.server_id")
+
         assert.error_matches(function()
             game_config.build(defaults, {
                 server = { area_id = 1, server_id = 1 },

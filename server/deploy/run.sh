@@ -5,9 +5,16 @@ cd "$(dirname "$0")"
 
 # 同类的服共用一张清单：prod-8-1 用 prod.env，自己的值只写在 prod-8-1.local.env。
 env=${1:-}
-manifest="envs/${env%%-[0-9]*}.env"
-local_env="envs/$env.local.env"
-if [ $# -lt 2 ] || [ ! -f "$manifest" ]; then
+manifest=
+local_env=
+case "$env" in
+    ''|*.local|*[!A-Za-z0-9_-]*) ;;
+    *)
+        manifest="envs/${env%%-[0-9]*}.env"
+        local_env="envs/$env.local.env"
+        ;;
+esac
+if [ $# -lt 2 ] || [ -z "$manifest" ] || [ ! -f "$manifest" ]; then
     printf '用法: run.sh <环境> <up|check|console|hotfix|reset-db|任意 docker compose 子命令> [参数...]\n可选环境: %s\n' \
         "$(ls envs | sed -n '/\.local\.env$/d; s/\.env$//p' | tr '\n' ' ')" >&2
     exit 1
@@ -26,25 +33,65 @@ compose() {
 
 check() {
     rendered=$(compose config)
-    missing=0
-    for file in $(printf '%s\n' "$rendered" | sed -n 's/^ *file: //p'); do
-        [ -s "$file" ] || {
-            printf '缺少密码文件: %s\n' "$file" >&2
-            missing=1
+    secret_files=$(printf '%s\n' "$rendered" | awk '
+        BEGIN { sq = sprintf("%c", 39) }
+        /^secrets:[[:space:]]*$/ { in_secrets = 1; next }
+        /^[^[:space:]]/ { in_secrets = 0 }
+        in_secrets && /^[[:space:]]+file:[[:space:]]*/ {
+            sub(/^[[:space:]]+file:[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            first = substr($0, 1, 1)
+            last = substr($0, length($0), 1)
+            if ((first == "\"" && last == "\"") || (first == sq && last == sq)) {
+                $0 = substr($0, 2, length($0) - 2)
+            }
+            print
         }
-    done
+    ')
+    missing=0
+    if [ -n "$secret_files" ]; then
+        while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            if [ ! -f "$file" ] || [ ! -s "$file" ]; then
+                printf '缺少密码文件: %s\n' "$file" >&2
+                missing=1
+            fi
+        done <<EOF
+$secret_files
+EOF
+    fi
     [ "$missing" -eq 0 ] || exit 1
     printf '环境 %s 配置齐全\n' "$env"
 }
 
 # 一机多开：对外端口是 191NN 和 193NN。没有 NN 就取本机最大的号加 1，写进 local.env，以后不再变。
 assign_port() {
-    if grep -q '^PORT_FIX=' "$manifest" || { [ -f "$local_env" ] && grep -q '^PORT_FIX=' "$local_env"; }; then
-        return 0
+    existing_port=
+    if grep -q '^PORT_FIX=' "$manifest"; then
+        existing_port=$(sed -n 's/^PORT_FIX=//p' "$manifest" | tail -n 1)
+    elif [ -f "$local_env" ] && grep -q '^PORT_FIX=' "$local_env"; then
+        existing_port=$(sed -n 's/^PORT_FIX=//p' "$local_env" | tail -n 1)
     fi
-    last=$(docker ps -a --filter label=skynet.port_fix --format '{{.Label "skynet.port_fix"}}' \
-        | sort -n | tail -n 1 | sed 's/^0*//')
-    next=$((${last:-0} + 1))
+    if [ -n "$existing_port" ] || grep -q '^PORT_FIX=' "$manifest" || { [ -f "$local_env" ] && grep -q '^PORT_FIX=' "$local_env"; }; then
+        case "$existing_port" in
+            [0-9][0-9]) return 0 ;;
+            *)
+                printf 'PORT_FIX 必须是两位数字（00～99），请检查 %s 或 %s\n' "$manifest" "$local_env" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    ports=$(docker ps -a --filter label=skynet.port_fix --format '{{.Label "skynet.port_fix"}}')
+    last=$(printf '%s\n' "$ports" | awk '
+        /^[0-9]+$/ {
+            v = $0
+            sub(/^0+/, "", v)
+            if (v == "") v = 0
+            if (v + 0 > max) max = v + 0
+        }
+        END { print max + 0 }
+    ')
+    next=$((last + 1))
     if [ "$next" -gt 99 ]; then
         printf '本机 01～99 的端口修正已用完，请在 %s 中手动指定空闲的两位数 PORT_FIX\n' "$local_env" >&2
         exit 1
@@ -61,9 +108,9 @@ HOTFIX_REQUEST='
 node=$1; shift
 cd "${NODE_CONTROL_DIR:-/tmp}"; token=$(date +%s)-$$
 {
-    echo "$token"
+    printf "%s\n" "$token"
     for file in "$@"; do
-        case "$file" in "$node"/*) echo "${file#"$node"/}" ;; *) echo "../$file" ;; esac
+        case "$file" in "$node"/*) printf "%s\n" "${file#"$node"/}" ;; *) printf "../%s\n" "$file" ;; esac
     done
 } > skynet-hotfix.tmp
 mv skynet-hotfix.tmp skynet-hotfix
@@ -81,7 +128,7 @@ case "$cmd" in
     check) check ;;
     up)
         check
-        ! grep -q 'stacks/game\.yaml' "$manifest" || assign_port
+        ! grep -Eq '^COMPOSE_FILE=.*stacks/game\.yaml' "$manifest" || assign_port
         compose up -d --remove-orphans "$@"
         ;;
     console)
@@ -98,15 +145,33 @@ case "$cmd" in
         node=${1:?缺少节点名，例如: run.sh prod-8-1 hotfix game game/src/service/login/init.lua}
         shift
         [ $# -gt 0 ] || { echo '请至少提供一个要热修的文件路径（相对 server/）' >&2; exit 1; }
+        for file in "$@"; do
+            case "$file" in
+                ''|/*|./*|..|../*|*/..|*/../*|*/./*|*/)
+                    printf '非法热修文件路径（请使用相对 server/ 的规范路径，如 game/src/service/login/init.lua）: %s\n' "$file" >&2
+                    exit 1
+                    ;;
+            esac
+            if [ ! -f "../$file" ]; then
+                printf '找不到待热修文件: ../%s\n' "$file" >&2
+                exit 1
+            fi
+        done
         for file in "$@"; do compose cp "../$file" "$node:/opt/skynet/server/$file"; done
         compose exec -T "$node" sh -euc "$HOTFIX_REQUEST" hotfix "$node" "$@"
         ;;
     reset-db)
         # 清库：reset-db <大区 ID>。只有清单里带了 reset-db.yaml 的开发环境能用，正式服没有。
-        grep -q 'stacks/reset-db\.yaml' "$manifest" || { echo '只有开发环境能清库' >&2; exit 1; }
+        grep -Eq '^COMPOSE_FILE=.*stacks/reset-db\.yaml' "$manifest" || { echo '只有开发环境能清库' >&2; exit 1; }
         area=$(compose config --environment | sed -n 's/^AREA_ID=//p' | tail -n 1)
-        [ -n "$area" ] && [ "${1:-}" = "$area" ] || {
-            printf '请写上大区 ID 来确认: run.sh %s reset-db %s\n' "$env" "${area:-<AREA_ID>}" >&2
+        case "$area" in
+            ''|0*|*[!0-9]*)
+                printf 'AREA_ID 必须是十进制正整数，当前值: %s\n' "$area" >&2
+                exit 1
+                ;;
+        esac
+        [ "${1:-}" = "$area" ] || {
+            printf '请写上大区 ID 来确认: run.sh %s reset-db %s\n' "$env" "$area" >&2
             exit 1
         }
         compose stop gate game

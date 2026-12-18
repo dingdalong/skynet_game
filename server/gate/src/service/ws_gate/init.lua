@@ -124,6 +124,94 @@ local function extract_peer_ip(addr)
     return addr
 end
 
+---@param ip string
+---@return boolean
+local function is_valid_ipv4(ip)
+    local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then
+        return false
+    end
+    if
+        (#a > 1 and a:sub(1, 1) == "0")
+        or (#b > 1 and b:sub(1, 1) == "0")
+        or (#c > 1 and c:sub(1, 1) == "0")
+        or (#d > 1 and d:sub(1, 1) == "0")
+    then
+        return false
+    end
+    local n1, n2, n3, n4 = math.tointeger(a), math.tointeger(b), math.tointeger(c), math.tointeger(d)
+    return n1 ~= nil
+        and n2 ~= nil
+        and n3 ~= nil
+        and n4 ~= nil
+        and n1 <= 255
+        and n2 <= 255
+        and n3 <= 255
+        and n4 <= 255
+end
+
+---@param side string
+---@param allow_ipv4_tail boolean
+---@return integer?
+local function count_ipv6_groups(side, allow_ipv4_tail)
+    if side == "" then
+        return 0
+    end
+    if side:sub(1, 1) == ":" or side:sub(-1) == ":" then
+        return nil
+    end
+    local groups = 0
+    local pos = 1
+    local len = #side
+    while pos <= len do
+        local colon = side:find(":", pos, true)
+        local seg = colon and side:sub(pos, colon - 1) or side:sub(pos)
+        if seg == "" then
+            return nil
+        end
+        if not colon and allow_ipv4_tail and seg:find(".", 1, true) then
+            if not is_valid_ipv4(seg) then
+                return nil
+            end
+            groups = groups + 2
+        else
+            if #seg > 4 or not seg:match("^[0-9a-fA-F]+$") then
+                return nil
+            end
+            groups = groups + 1
+        end
+        if not colon then
+            break
+        end
+        pos = colon + 1
+    end
+    return groups
+end
+
+---@param ip string
+---@return boolean
+local function is_valid_ipv6(ip)
+    if not ip:find(":", 1, true) or ip:find(":::", 1, true) then
+        return false
+    end
+    local dcolon_start, dcolon_end = ip:find("::", 1, true)
+    if dcolon_start then
+        if ip:find("::", dcolon_end + 1, true) then
+            return false
+        end
+        local left = ip:sub(1, dcolon_start - 1)
+        local right = ip:sub(dcolon_end + 1)
+        local left_groups = count_ipv6_groups(left, false)
+        local right_groups = count_ipv6_groups(right, true)
+        if left_groups == nil or right_groups == nil then
+            return false
+        end
+        return (left_groups + right_groups) < 8
+    end
+    local groups = count_ipv6_groups(ip, true)
+    return groups == 8
+end
+
 ---@param raw string?
 ---@return string?
 local function sanitize_ip(raw)
@@ -131,13 +219,20 @@ local function sanitize_ip(raw)
         return nil
     end
     local trimmed = raw:match("^%s*([^%s,]+)%s*$")
-    if not trimmed or trimmed == "" or #trimmed > MAX_IP_BYTES then
+    if not trimmed or trimmed == "" then
         return nil
     end
-    if trimmed:find("[^0-9a-fA-F%.:]") then
+    local bracketed = trimmed:match("^%[([^%]]+)%]$")
+    if bracketed then
+        trimmed = bracketed
+    end
+    if #trimmed == 0 or #trimmed > MAX_IP_BYTES then
         return nil
     end
-    return trimmed
+    if is_valid_ipv4(trimmed) or is_valid_ipv6(trimmed) then
+        return trimmed
+    end
+    return nil
 end
 
 ---@param headers table<string, any>
@@ -173,18 +268,16 @@ local function resolve_client_ip(peer_addr, headers, trust_proxy)
         return peer_ip
     end
     local forwarded = find_header(headers, "x-forwarded-for")
-    if forwarded then
-        -- 优先取最右侧（受信任反向代理追加）的有效 IP，防止客户端伪造 X-Real-IP 或左侧 X-Forwarded-For 头。
-        local last_ip
-        for part in forwarded:gmatch("[^,]+") do
-            local candidate = sanitize_ip(part)
-            if candidate then
-                last_ip = candidate
-            end
+    if forwarded ~= nil then
+        -- 存在 X-Forwarded-For 时仅采信最右侧一段（受信任反向代理追加的值）；
+        -- 若最右侧段为空或非法，绝不向左回退到客户端可伪造的前序段，也不回退到 X-Real-IP。
+        local last_comma = forwarded:match("^.*(),")
+        local rightmost = last_comma and forwarded:sub(last_comma + 1) or forwarded
+        local candidate = sanitize_ip(rightmost)
+        if candidate then
+            return candidate
         end
-        if last_ip then
-            return last_ip
-        end
+        return peer_ip
     end
     local real_ip = sanitize_ip(find_header(headers, "x-real-ip"))
     if real_ip then

@@ -2,7 +2,12 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_game_sdk import check_deploy_redlines, check_lua_source_redlines, check_no_line_refs
+from check_game_sdk import (
+    check_deploy_redlines,
+    check_lua_source_redlines,
+    check_no_line_refs,
+    check_rendered_compose_json,
+)
 
 
 class LineReferenceTests(unittest.TestCase):
@@ -186,12 +191,118 @@ class DeployRedlineTests(unittest.TestCase):
                 {"dev.env": "GM_BIND_HOST=${GM_BIND_HOST:-0.0.0.0}\n"},
                 "GM_BIND_HOST",
             ),
+            # 零缩进 YAML 列表、跨行数组、.yml 后缀、空默认值与错挂服务名均须拦截
+            (
+                {"game.yaml": "services:\n  gate:\n    ports:\n    - '0.0.0.0:19201:19201'\n"},
+                {},
+                "19201",
+            ),
+            (
+                {"game.yml": "services:\n  gate:\n    ports:\n      - '127.0.0.1:19201:19201'\n"},
+                {},
+                "19201",
+            ),
+            (
+                {"game.yaml": "services:\n  gate:\n    ports: [\n      '0.0.0.0:19201:19201'\n    ]\n"},
+                {},
+                "19201",
+            ),
+            (
+                {"gm-port.yaml": "services:\n  game:\n    ports:\n      - '${GM_BIND_HOST:-}:19300:19202'\n"},
+                {},
+                "GM_BIND_HOST",
+            ),
+            (
+                {"gm-port.yaml": "services:\n  gate:\n    ports:\n      - '${GM_BIND_HOST}:19300:19202'\n"},
+                {},
+                "game 服务",
+            ),
+            (
+                {},
+                {"prod.env": "GM_BIND_HOST=${GM_BIND_HOST:-}\n"},
+                "GM_BIND_HOST",
+            ),
+            (
+                {},
+                {"prod.env": "GAME_CONFIG=dev\n"},
+                "GAME_CONFIG=dev",
+            ),
         ]
         for stacks, envs, keyword in cases:
             with self.subTest(keyword=keyword, stacks=stacks, envs=envs):
                 errors = self._run(stacks, envs)
                 self.assertEqual(len(errors), 1)
                 self.assertIn(keyword, errors[0])
+
+    def test_rendered_compose_json_redlines(self):
+        good_cfg = {
+            "services": {
+                "game": {
+                    "labels": {"skynet.metrics.port": "19202"},
+                    "ports": [{"host_ip": "10.0.0.4", "published": "19301", "target": 19202}],
+                },
+                "gate": {
+                    "labels": {"skynet.metrics.port": "19201"},
+                    "ports": [{"host_ip": "10.0.0.4", "published": "19101", "target": 19100}],
+                },
+            }
+        }
+        errors: list[str] = []
+        check_rendered_compose_json("prod-ok", good_cfg, errors)
+        self.assertEqual(errors, [])
+
+        bad_cases = [
+            (
+                {
+                    "services": {
+                        "gate": {
+                            "labels": {"skynet.metrics.port": "19201"},
+                            "ports": [{"host_ip": "127.0.0.1", "published": "19201", "target": 19201}],
+                        }
+                    }
+                },
+                "19201",
+            ),
+            (
+                {
+                    "services": {
+                        "game": {
+                            "labels": {"skynet.metrics.port": "19202"},
+                            "ports": [{"host_ip": "", "published": "19301", "target": 19202}],
+                        }
+                    }
+                },
+                "host_ip",
+            ),
+            (
+                {
+                    "services": {
+                        "game": {
+                            "labels": {"skynet.metrics.port": "19202"},
+                            "ports": [{"host_ip": "0.0.0.0", "published": "19301", "target": 19202}],
+                        }
+                    }
+                },
+                "host_ip",
+            ),
+            (
+                {
+                    "services": {
+                        "game": {
+                            "network_mode": "host",
+                            "labels": {"skynet.metrics.port": "19202"},
+                        }
+                    }
+                },
+                "network_mode: host",
+            ),
+        ]
+        for cfg, keyword in bad_cases:
+            with self.subTest(keyword=keyword, cfg=cfg):
+                errs: list[str] = []
+                check_rendered_compose_json("bad", cfg, errs)
+                self.assertEqual(len(errs), 1)
+                self.assertIn(keyword, errs[0])
 
 
 if __name__ == "__main__":

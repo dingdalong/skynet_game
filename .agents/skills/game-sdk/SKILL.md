@@ -11,7 +11,7 @@ metadata:
 
 | 你要做什么 | 按需查阅 |
 | --- | --- |
-| 全景架构、多机部署拓扑、端口暴露边界、发版/离线交付与启停运维 | [architecture-and-deployment.md](../../../server/game_sdk/docs/architecture-and-deployment.md) |
+| 全景架构、多机部署拓扑、端口暴露边界、发版/离线交付与启停运维 | [architecture-and-deployment.md](../../../server/game_sdk/docs/architecture-and-deployment.md) · [server/deploy/README.md](../../../server/deploy/README.md) |
 | 通用 Skynet 节点/服务/RPC/热修/配置/数据库/Redis/集群/`helper/*` | [skynet-base Skill](../../../server/skynet_base/.agents/skills/skynet-base/SKILL.md) 与 `server/skynet_base/docs/` |
 | 三层监控栈部署接入（Alloy/Prometheus/Loki/Grafana）与 `skynet-console` 现场排障 | [monitoring.md](../../../server/skynet_base/docs/monitoring.md) · [diagnostics.md](../../../server/skynet_base/docs/diagnostics.md) |
 | 架构评审、容错取舍、防御分级（L1/L2/L3）、输入可信度与反过度防御自查 | [reliability-and-defense-levels.md](../../../server/game_sdk/docs/reliability-and-defense-levels.md) |

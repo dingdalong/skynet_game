@@ -47,6 +47,7 @@ services:
       skynet.metrics.port: "19202"
       skynet.metrics.path: "/metrics"
       skynet.node: "game-${AREA_ID}-${SERVER_ID}"
+      skynet.port_fix: "${PORT_FIX:-00}"
     volumes:
       - type: bind
         source: ../../data
@@ -77,7 +78,6 @@ services:
       SKYNET_LOG_LEVEL:
       AREA_ID: ${AREA_ID}
       SERVER_ID: ${SERVER_ID}
-      ADMIN_SECRET_FILE: /run/secrets/admin.secret
       GATE_ADMIN_HOST: 0.0.0.0
       GATE_ADMIN_PORT: "19201"
       CLUSTER_BIND_HOST: 0.0.0.0
@@ -87,8 +87,6 @@ services:
       GATE_WS_PORT: "19100"
       GATE_WS_PATH: /ws
       SKYNET_DEBUG_CONSOLE_PORT: "18001"
-    secrets:
-      - admin.secret
     ports:
       - "${GATE_WS_BIND_HOST:-127.0.0.1}:191${PORT_FIX:-00}:19100"
     labels:
@@ -96,13 +94,6 @@ services:
       skynet.metrics.path: "/metrics"
       skynet.node: "gate-${AREA_ID}-${SERVER_ID}"
       skynet.port_fix: "${PORT_FIX:-00}"
-    volumes:
-      - type: bind
-        source: ../../data
-        target: /opt/skynet/data
-        read_only: true
-        bind:
-          create_host_path: false
     mem_limit: ${GATE_MEM_LIMIT:-512m}
     restart: unless-stopped
     logging: *default-logging

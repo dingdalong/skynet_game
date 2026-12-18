@@ -64,7 +64,7 @@ make -C server build
 | --- | --- |
 | `make -C server check-basic` | 自动格式化变更、格式检查、双层 SDK 自检与 `game_sdk` / `gate` / `game` 全部单测 |
 | `make -C server test-integration` | 启动隔离 MongoDB / Redis 容器并运行真实双节点集成冒烟与故障演练 |
-| `make -C server check` | 完整门禁（基础检查 + 监控配置/规则单测 + 全部真实集成测试，与 GitHub Actions `Server CI` 一致） |
+| `make -C server check` | 完整门禁（基础检查 + 监控配置/规则单测 + 部署清单与渲染红线校验 + 全部真实集成测试，与 GitHub Actions `Server CI` 一致） |
 | `make -C server dev-shell` | 以离线 `dev` 容器打开交互式开发终端 |
 | `make -C server format SCOPE=all` | 格式化全部自有 Lua 与 `.proto` 文件 |
 

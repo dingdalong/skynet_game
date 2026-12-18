@@ -8,18 +8,24 @@ services:
     entrypoint: ["sh", "-ec"]
     command:
       - >-
-        mongosh --quiet --host "${MONGO_HOST}" --port "${MONGO_PORT:-27017}" -u root
+        mongosh --quiet --host "${MONGO_HOST}" --port "${MONGO_PORT:-27017}"
+        -u "${MONGO_USERNAME:-root}"
         -p "$$(cat /run/secrets/mongo.password)" --authenticationDatabase admin
         "skynet_game_${AREA_ID}" --eval 'db.dropDatabase()'
 
   reset-redis:
     profiles: [reset-db]
     image: redis:7.2
+    environment:
+      REDIS_USERNAME:
     secrets:
       - redis.password
     entrypoint: ["sh", "-ec"]
     command:
       - >-
         export REDISCLI_AUTH="$$(cat /run/secrets/redis.password)";
-        redis-cli -h "${REDIS_HOST}" -p "${REDIS_PORT:-6379}" --scan --pattern "skynet_game_${AREA_ID}:*"
-        | xargs -r -d '\n' -n 500 redis-cli -h "${REDIS_HOST}" -p "${REDIS_PORT:-6379}" unlink
+        set -- -h "${REDIS_HOST}" -p "${REDIS_PORT:-6379}";
+        if [ -n "$${REDIS_USERNAME:-}" ]; then set -- "$$@" --user "$${REDIS_USERNAME}"; fi;
+        tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT;
+        redis-cli "$$@" --scan --pattern "skynet_game_${AREA_ID}:*" > "$$tmp";
+        xargs -r -d '\n' -n 500 redis-cli "$$@" unlink < "$$tmp"
