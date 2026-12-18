@@ -22,11 +22,17 @@ fi
 cmd=$2
 shift 2
 
-# 清掉清单里写死的变量（非 ${NAME...} 形式），防止宿主机 shell 环境变量盖掉 GAME_CONFIG / SECRETS_DIR 等。
+# 清掉清单写死变量与 local.env 已声明变量，防止宿主机 shell 环境变量盖掉配置导致连错库或误开 GM。
 while IFS='=' read -r key val || [ -n "$key" ]; do
     case "$key" in ''|'#'*|*[!A-Za-z0-9_]*) continue ;; esac
     case "$val" in *"\${$key"*) ;; *) unset "$key" ;; esac
 done < "$manifest"
+if [ -f "$local_env" ]; then
+    while IFS='=' read -r key _ || [ -n "$key" ]; do
+        case "$key" in ''|'#'*|*[!A-Za-z0-9_]*) continue ;; esac
+        unset "$key"
+    done < "$local_env"
+fi
 
 check_port_fix() {
     case "$1" in
