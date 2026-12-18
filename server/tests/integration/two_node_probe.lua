@@ -8,6 +8,7 @@ local protobuf = require("helper.protobuf")
 local protocol = require("game.protocol")
 local game_error = require("game.error")
 local auth = require("game.auth")
+local uuid = require("game.uuid")
 local SignedRequest = require("game.signed_request")
 local support = require("testkit.support")
 local GameClient = require("game_client")
@@ -81,6 +82,35 @@ local function post_gm(game_admin_host, admin_secret, command, payload, opts)
     local status, raw_body = httpc.request("POST", game_admin_host, path, nil, headers, body_str)
     local decoded = type(raw_body) == "string" and raw_body ~= "" and cjson.decode(raw_body) or nil
     return status, decoded, raw_body, headers
+end
+
+---@param host string
+---@return integer
+local function read_uuid_fix_id_metric(host)
+    local status, body = httpc.get(host, "/metrics")
+    support.equal(status, 200, "game /metrics 应返回 200 (" .. host .. ")")
+    local fix_id_str = ("\n" .. body .. "\n"):match('\nuuid_node_fix_id%{service="%.uuid_mgr"%} (%d+)\n')
+    local fix_id = tonumber(fix_id_str)
+    assert(fix_id ~= nil, "无法解析 uuid_node_fix_id (" .. host .. "): " .. tostring(fix_id_str))
+    return fix_id
+end
+
+---@param host string
+---@param expected integer
+---@param timeout_ticks integer
+local function wait_uuid_fix_id_metric(host, expected, timeout_ticks)
+    local deadline = skynet.now() + timeout_ticks
+    local last_val
+    while true do
+        last_val = read_uuid_fix_id_metric(host)
+        if last_val == expected then
+            return
+        end
+        if skynet.now() >= deadline then
+            error(string.format("等待 uuid_node_fix_id=%d 超时 (host=%s, actual=%s)", expected, host, tostring(last_val)))
+        end
+        skynet.sleep(15)
+    end
 end
 
 ---@param host string
@@ -805,13 +835,24 @@ local function run_phase1(
             "uuid_node_fix_id",
         }, "game")
         support.contains(game_metrics_body, 'code="FORBIDDEN"')
-        local phase1_fix_id_str = ("\n" .. game_metrics_body .. "\n"):match(
+        -- 按需懒申号：尚未调用过 UUID 生成前 fix_id 必须保持 0（不占号）
+        local pre_fix_id_str = ("\n" .. game_metrics_body .. "\n"):match(
             '\nuuid_node_fix_id%{service="%.uuid_mgr"%} (%d+)\n')
-        local phase1_fix_id = tonumber(phase1_fix_id_str)
-        assert(
-            phase1_fix_id ~= nil and phase1_fix_id >= 1,
-            "阶段 1 应解析出合法 uuid_node_fix_id: " .. tostring(phase1_fix_id_str)
-        )
+        support.equal(tonumber(pre_fix_id_str), 0, "阶段 1 首次生成 UUID 前应保持 uuid_node_fix_id=0（不占号）")
+
+        -- 通过 player_cmd gen_uuid 首次触发懒申号，并核验指标刷新与返回 UUID 一致
+        local uuid_status, uuid_body = post_gm(game_admin_host, admin_secret, "player_cmd", {
+            player_id = login_a.player_id,
+            command = "gen_uuid",
+            args = {},
+        })
+        support.equal(uuid_status, 200, "阶段 1 POST /gm/player_cmd gen_uuid 应返回 200")
+        support.equal(uuid_body and uuid_body.ok, true)
+        local generated_uuid = uuid_body and uuid_body.result and uuid_body.result.uuid
+        assert(type(generated_uuid) == "string" and #generated_uuid == 13, "应返回 13 位 Base32 UUID")
+        local phase1_fix_id = uuid.split(generated_uuid).fix_id
+        assert(phase1_fix_id >= 1, "阶段 1 首次生成 UUID 后应分配合法 fix_id: " .. tostring(phase1_fix_id))
+        wait_uuid_fix_id_metric(game_admin_host, phase1_fix_id, 300)
 
         support.write(state_file, assert(cjson.encode({
             player_a_id = login_a.player_id,
@@ -906,7 +947,8 @@ end
 ---在真实 MongoDB 8.0 上验证 ORM 完整存档与多轮字段级增量（$set/$unset/整型键 Map/空容器/数组整替）往返一致性，
 ---并核对真实 game 节点写入的 `players` 文档结构无任何 ORM 内部字段或残留脏键。
 ---@param saved_player_id string
-local function verify_orm_mongo_roundtrip(saved_player_id)
+---@param db_name string
+local function verify_orm_mongo_roundtrip(saved_player_id, db_name)
     local mongo_host = os.getenv("MONGO_HOST") or "127.0.0.1"
     local mongo_port = tonumber(os.getenv("MONGO_PORT")) or 27017
     local mongo_password = assert(os.getenv("MONGO_ROOT_PASSWORD"), "缺少 MONGO_ROOT_PASSWORD")
@@ -918,7 +960,7 @@ local function verify_orm_mongo_roundtrip(saved_player_id)
         authdb = "admin",
     })
     local ok, err = xpcall(function()
-        local db = client:getDB("skynet_game")
+        local db = client:getDB(db_name)
         local wc = { w = 1, j = true }
 
         -- 1. 核对真实 game 节点落盘的 players 四字段文档结构干净且完整
@@ -1066,7 +1108,8 @@ end
 ---@param game_admin_host string
 ---@param state_file string
 ---@param expected_demo_name string
-local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, state_file, expected_demo_name)
+---@param area_id string
+local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, state_file, expected_demo_name, area_id)
     local saved_state = assert(cjson.decode(support.read(state_file)), "无法读取阶段 1 状态文件")
     local expected_a_pid = assert(saved_state.player_a_id, "阶段 1 状态文件缺少 player_a_id")
     local expected_a_count = assert(saved_state.player_a_count, "阶段 1 状态文件缺少 player_a_count")
@@ -1169,22 +1212,184 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(stuck2_body and stuck2_body.ok, true)
         support.equal(stuck2_body.result.count, 0, "阶段 2 消费后不应存在任何滞留 claimed 或 failed 条目")
 
-        -- 节点重启后必须精确复用阶段 1 的固定节点编号（避免字符串包含误判 10 为 1）
-        local restart_metrics_status, restart_metrics_body = httpc.get(game_admin_host, "/metrics")
-        support.equal(restart_metrics_status, 200, "重启后 game /metrics 应返回 200")
-        local phase2_fix_id_str = ("\n" .. restart_metrics_body .. "\n"):match(
-            '\nuuid_node_fix_id%{service="%.uuid_mgr"%} (%d+)\n')
-        local phase2_fix_id = tonumber(phase2_fix_id_str)
+        -- 节点重启后启动期未生成 UUID 前仍应为 0；首次触发 gen_uuid 时精确复用阶段 1 的固定节点编号
+        support.equal(read_uuid_fix_id_metric(game_admin_host), 0, "重启后未取号前应保持 uuid_node_fix_id=0")
+        local uuid2_status, uuid2_body = post_gm(game_admin_host, admin_secret, "player_cmd", {
+            player_id = expected_a_pid,
+            command = "gen_uuid",
+            args = {},
+        })
+        support.equal(uuid2_status, 200, "重启后 POST /gm/player_cmd gen_uuid 应返回 200")
+        support.equal(uuid2_body and uuid2_body.ok, true)
+        local phase2_fix_id = uuid.split(assert(uuid2_body.result.uuid)).fix_id
         support.equal(phase2_fix_id, expected_uuid_fix_id, "重启后应精确复用同一节点固定编号")
+        wait_uuid_fix_id_metric(game_admin_host, expected_uuid_fix_id, 300)
 
         -- 真实 MongoDB 8.0 ORM 增量往返一致性校验（B == C）及 players 文档核查
-        verify_orm_mongo_roundtrip(expected_a_pid)
+        verify_orm_mongo_roundtrip(expected_a_pid, "skynet_game_" .. area_id)
     end, debug.traceback)
 
     client_b:close()
     client_a:close()
     assert(ok, err)
     io.stderr:write("TWO_NODE_SMOKE_PHASE2_OK\n")
+    io.stderr:flush()
+end
+
+---@param ws_url1 string
+---@param ws_url2 string
+---@param auth_secret string
+---@param admin_secret string
+---@param game_admin1 string
+---@param game_admin2 string
+---@param area_id string
+---@param prev_area_id string
+local function run_phase3_dual_server(
+    ws_url1,
+    ws_url2,
+    auth_secret,
+    admin_secret,
+    game_admin1,
+    game_admin2,
+    area_id,
+    prev_area_id
+)
+    local c1 = GameClient:new({ url = ws_url1 })
+    local c2 = GameClient:new({ url = ws_url2 })
+    local c1_retry = GameClient:new({ url = ws_url1 })
+    local c2_retry = GameClient:new({ url = ws_url2 })
+    local mongo_host = os.getenv("MONGO_HOST") or "127.0.0.1"
+    local mongo_port = tonumber(os.getenv("MONGO_PORT")) or 27017
+    local mongo_password = assert(os.getenv("MONGO_ROOT_PASSWORD"), "缺少 MONGO_ROOT_PASSWORD")
+    local mclient = mongo.client({
+        host = mongo_host,
+        port = mongo_port,
+        username = "root",
+        password = mongo_password,
+        authdb = "admin",
+    })
+
+    local ok, err = xpcall(function()
+        httpc.timeout = HTTP_TIMEOUT_TICKS
+        local db = mclient:getDB("skynet_game_" .. area_id)
+
+        -- 1. 双服启动后未发 UUID 前都不占号
+        support.equal(read_uuid_fix_id_metric(game_admin1), 0, "双服 1 未取号前 fix_id 应为 0")
+        support.equal(read_uuid_fix_id_metric(game_admin2), 0, "双服 2 未取号前 fix_id 应为 0")
+        assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-1" }) == nil, "双服 1 启动不应提前占号")
+        assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-2" }) == nil, "双服 2 启动不应提前占号")
+
+        -- 2. 同一账号分别登录同大区的 1 服和 2 服：得到两个独立角色
+        local token = auth.sign_hmac("dual_alice", os.time() + 240, auth_secret)
+        c1:connect()
+        local f1, l1 = assert(c1:login(token, { client_version = "1.0.0" }))
+        support.equal(f1.code, game_error.OK, "dual_alice 登录 1 服应成功")
+        support.equal(assert(c1:ready()).code, game_error.OK)
+
+        c2:connect()
+        local f2, l2 = assert(c2:login(token, { client_version = "1.0.0" }))
+        support.equal(f2.code, game_error.OK, "dual_alice 登录 2 服应成功")
+        support.equal(assert(c2:ready()).code, game_error.OK)
+
+        assert(
+            l1.player_id ~= l2.player_id,
+            string.format("同大区双服同账号应分配独立角色 ID: s1=%s s2=%s", tostring(l1.player_id), tostring(l2.player_id))
+        )
+
+        local e1_f, e1 = assert(c1:request("EchoReq", { message = "srv1" }))
+        support.equal(e1_f.code, game_error.OK)
+        support.equal(e1.count, 1)
+        local e2_f, e2 = assert(c2:request("EchoReq", { message = "srv2" }))
+        support.equal(e2_f.code, game_error.OK)
+        support.equal(e2.count, 1)
+
+        -- 3. 两个服各自触发 UUID 懒申号：分配不同 fix_id 且按 game-1 / game-2 独立登记
+        local u1_st, u1_body = post_gm(game_admin1, admin_secret, "player_cmd", {
+            player_id = l1.player_id,
+            command = "gen_uuid",
+            args = {},
+        })
+        support.equal(u1_st, 200)
+        support.equal(u1_body and u1_body.ok, true)
+        local fix1 = uuid.split(assert(u1_body.result.uuid)).fix_id
+
+        local u2_st, u2_body = post_gm(game_admin2, admin_secret, "player_cmd", {
+            player_id = l2.player_id,
+            command = "gen_uuid",
+            args = {},
+        })
+        support.equal(u2_st, 200)
+        support.equal(u2_body and u2_body.ok, true)
+        local fix2 = uuid.split(assert(u2_body.result.uuid)).fix_id
+
+        assert(fix1 >= 1 and fix2 >= 1 and fix1 ~= fix2, string.format("双服 UUID 节点编号必须不同: %s vs %s", fix1, fix2))
+        wait_uuid_fix_id_metric(game_admin1, fix1, 300)
+        wait_uuid_fix_id_metric(game_admin2, fix2, 300)
+        local node1_doc = assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-1" }))
+        local node2_doc = assert(db:getCollection("counters"):findOne({ _id = "uuid_node:game-2" }))
+        support.equal(node1_doc.fix_id, fix1)
+        support.equal(node2_doc.fix_id, fix2)
+
+        -- 4. 独立开服时间：server_meta 按 server:1 / server:2 分开存储，互不覆盖
+        local t1, t2 = 1710000100, 1710099900
+        local ot1_st, ot1_body = post_gm(game_admin1, admin_secret, "set_open_time", { open_time = t1 })
+        support.equal(ot1_st, 200)
+        support.equal(ot1_body and ot1_body.ok, true)
+        local ot2_st, ot2_body = post_gm(game_admin2, admin_secret, "set_open_time", { open_time = t2 })
+        support.equal(ot2_st, 200)
+        support.equal(ot2_body and ot2_body.ok, true)
+
+        local meta1 = assert(db:getCollection("server_meta"):findOne({ _id = "server:1" }))
+        local meta2 = assert(db:getCollection("server_meta"):findOne({ _id = "server:2" }))
+        support.equal(meta1.open_time, t1)
+        support.equal(meta2.open_time, t2)
+
+        -- 5. 跨服封号拒绝：在 1 服传 2 服的 player_id 必须返回 NOT_FOUND
+        local xban_st, xban_body = post_gm(game_admin1, admin_secret, "ban", {
+            player_id = l2.player_id,
+            ban_until = os.time() + 3600,
+        })
+        support.equal(xban_st, 404)
+        support.equal(xban_body and xban_body.ok, false)
+        support.equal(xban_body.code, game_error.NOT_FOUND, "跨服按 player_id 封号应返回 NOT_FOUND")
+
+        -- 6. 按服封角色：在 1 服封 dual_alice，1 服被踢且重登被拒，2 服照常可登且保留原角色
+        local ban1_st, ban1_body = post_gm(game_admin1, admin_secret, "ban", {
+            account = "dual_alice",
+            ban_until = os.time() + 3600,
+        })
+        support.equal(ban1_st, 200)
+        support.equal(ban1_body and ban1_body.ok, true)
+        support.equal(ban1_body.result.player_id, l1.player_id)
+        local kick_push = assert(c1:wait_push("KickPush", 500), "1 服应踢出被封角色")
+        support.equal(kick_push.body.reason, game_error.KICK_BANNED)
+
+        c1_retry:connect()
+        local denied_f = assert(c1_retry:login(token, { client_version = "1.0.0" }))
+        support.equal(denied_f.code, game_error.BANNED, "1 服被封角色重登应被拒")
+
+        c2:close()
+        c2_retry:connect()
+        local ok2_f, ok2_res = assert(c2_retry:login(token, { client_version = "1.0.0" }))
+        support.equal(ok2_f.code, game_error.OK, "2 服同账号应不受 1 服封号影响")
+        support.equal(ok2_res.player_id, l2.player_id)
+        support.equal(assert(c2_retry:ready()).code, game_error.OK)
+
+        -- 7. 大区库隔离：大区 99 不应存在大区 77 的账号
+        local prev_db = mclient:getDB("skynet_game_" .. prev_area_id)
+        assert(
+            prev_db:getCollection("accounts"):findOne({ account = "dual_alice" }) == nil,
+            "不同 AREA_ID 的 MongoDB 库应完全隔离"
+        )
+    end, debug.traceback)
+
+    mclient:disconnect()
+    c2_retry:close()
+    c1_retry:close()
+    c2:close()
+    c1:close()
+    assert(ok, err)
+    io.stderr:write("DUAL_SERVER_SMOKE_OK\n")
     io.stderr:flush()
 end
 
@@ -1203,6 +1408,8 @@ skynet.start(function()
         protocol.attach()
         game_error.attach()
 
+        local area_id = os.getenv("TEST_AREA_ID") or "99"
+        local prev_area_id = os.getenv("TEST_PREV_AREA_ID") or "99"
         local expected_demo_name = load_expected_demo_name(data_dir)
         if phase == "1" then
             run_phase1(
@@ -1216,7 +1423,20 @@ skynet.start(function()
                 expected_demo_name
             )
         elseif phase == "2" then
-            run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, state_file, expected_demo_name)
+            run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, state_file, expected_demo_name, area_id)
+        elseif phase == "3" then
+            local ws_url2 = assert(os.getenv("TEST_GATE2_WS_URL"), "缺少 TEST_GATE2_WS_URL")
+            local game_admin2 = assert(os.getenv("TEST_GAME2_ADMIN_HOST"), "缺少 TEST_GAME2_ADMIN_HOST")
+            run_phase3_dual_server(
+                ws_url,
+                ws_url2,
+                auth_secret,
+                admin_secret,
+                game_admin_host,
+                game_admin2,
+                area_id,
+                prev_area_id
+            )
         else
             error("未知 TEST_SMOKE_PHASE: " .. tostring(phase))
         end

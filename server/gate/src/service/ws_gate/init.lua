@@ -172,13 +172,9 @@ local function resolve_client_ip(peer_addr, headers, trust_proxy)
     if not trust_proxy or type(headers) ~= "table" then
         return peer_ip
     end
-    local real_ip = sanitize_ip(find_header(headers, "x-real-ip"))
-    if real_ip then
-        return real_ip
-    end
     local forwarded = find_header(headers, "x-forwarded-for")
     if forwarded then
-        -- 取最右侧（受信任反向代理追加）的有效 IP，防止客户端伪造左侧 X-Forwarded-For 头。
+        -- 优先取最右侧（受信任反向代理追加）的有效 IP，防止客户端伪造 X-Real-IP 或左侧 X-Forwarded-For 头。
         local last_ip
         for part in forwarded:gmatch("[^,]+") do
             local candidate = sanitize_ip(part)
@@ -189,6 +185,10 @@ local function resolve_client_ip(peer_addr, headers, trust_proxy)
         if last_ip then
             return last_ip
         end
+    end
+    local real_ip = sanitize_ip(find_header(headers, "x-real-ip"))
+    if real_ip then
+        return real_ip
     end
     return peer_ip
 end

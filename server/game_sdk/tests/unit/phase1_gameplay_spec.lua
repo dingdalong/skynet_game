@@ -153,22 +153,43 @@ describe("Phase 1 玩法核心基础包", function()
         assert.are.equal(2, g_node2:init())
         assert.are.equal(2, db_inc_calls)
 
-        -- 2. .uuid_mgr 节点单实例共享序列 + 单取/批取仅 1 次本地 RPC + 增加服务不耗新编号
+        -- 2. .uuid_mgr 按需懒申号 + 从 etc.cfg 自动拼 <node.name>-<server_id> + 单取/批取仅 1 次本地 RPC
         local scope = Scope.new({
             ["uuid_mgr"] = false,
             ["skynet"] = { error = function() end },
             log = { info = function() end, warn = function() end, failure = function() end },
+            ["etc.cfg"] = { node = { name = "game" }, server = { server_id = 7 } },
         })
         finally(function()
             scope:restore()
         end)
 
         local UuidMgrService = require("uuid_mgr")
+
+        -- 2a. 未显式传 node_name 时自动从 etc.cfg 拼出 game-7，且 init() 只做配置校验、零 DB 占号
+        local find_before_unused = db_find_calls
+        local inc_before_unused = db_inc_calls
+        local unused_svc = UuidMgrService:new()
+        unused_svc:init({
+            rpc = fake_db_rpc,
+            alert_mod = fake_alert,
+            now_fn = function() return wall end,
+            sleep_fn = function() wall = wall + 1 end,
+            queue_factory = make_coro_queue,
+        })
+        assert.are.equal("game-7", unused_svc.node_name)
+        assert.are.equal(0, unused_svc.fix_id)
+        assert.are.equal(0, unused_svc:info({}).fix_id)
+        assert.are.equal(find_before_unused, db_find_calls)
+        assert.are.equal(inc_before_unused, db_inc_calls)
+        assert.is_nil(counters_col["uuid_node:game-7"])
+
+        -- 2b. 重启同名节点 game_1：init() 零 DB/零等待；首次取号时懒申请并复用 fix_id = 1，不增加 uuid_node_seq 计数！
         local mgr_sleeps = 0
         local mgr_pause_on_sleep = false
         local svc = UuidMgrService:new()
-        -- 重启同名节点 game_1：复用 fix_id = 1，不增加 uuid_node_seq 计数！
         local inc_before_restart = db_inc_calls
+        local find_before_restart = db_find_calls
         local boot_sec_before = wall
         svc:init({
             node_name = "game_1",
@@ -185,9 +206,11 @@ describe("Phase 1 玩法核心基础包", function()
             end,
             queue_factory = make_coro_queue,
         })
-        assert.are.equal(1, svc.fix_id)
-        assert.are.equal(inc_before_restart, db_inc_calls) -- 重启零消耗新编号
-        assert.are.equal(boot_sec_before + 1, wall)        -- 初始化等入下一秒，彻底消除同秒重启撞号
+        assert.are.equal("game_1", svc.node_name)
+        assert.are.equal(0, svc.fix_id)                    -- 启动不立即占号
+        assert.are.equal(find_before_restart, db_find_calls)
+        assert.are.equal(inc_before_restart, db_inc_calls) -- 启动零写库
+        assert.are.equal(boot_sec_before, wall)            -- 启动不阻塞等秒
 
         local mgr_rpc_calls = 0
         local fake_mgr_rpc = {
@@ -210,6 +233,9 @@ describe("Phase 1 玩法核心基础包", function()
         local id1 = Uuid.gen()
         assert.are.equal(13, #id1)
         assert.are.equal(1, mgr_rpc_calls)
+        assert.are.equal(1, svc.fix_id)                    -- 首次取号懒复用已有 fix_id = 1
+        assert.are.equal(inc_before_restart, db_inc_calls) -- 重启零消耗新编号
+        assert.are.equal(boot_sec_before + 1, wall)        -- 首次取号等入下一秒，彻底消除同秒重启撞号
         local p1 = Uuid.split(id1)
         assert.are.equal(wall, p1.timestamp)
         assert.are.equal(1, p1.fix_id)
@@ -448,21 +474,21 @@ describe("Phase 1 玩法核心基础包", function()
         assert.are.equal(7200, clock.get_offset())
         assert.are.same({ { 0, 7200 } }, clock_changes)
 
-        -- server_meta 未设置开服时间时允许起服，is_opened=false，open_day=1
-        local meta_doc = nil
+        -- server_meta 按 server_id 隔离文档 _id，未设置开服时间时允许起服，is_opened=false，open_day=1
+        local meta_docs = {}
         local mock_rpc = {
-            call = function(_addr, cmd)
+            call = function(_addr, cmd, _col, q)
                 assert.are.equal("find_one", cmd)
-                return base_error.succ, meta_doc
+                return base_error.succ, meta_docs[q._id]
             end,
-            call_no_timeout = function(_addr, cmd, _col, _q, fields)
+            call_no_timeout = function(_addr, cmd, _col, q, fields)
                 assert.are.equal("store_fields", cmd)
-                meta_doc = { _id = "server", open_time = fields.open_time }
+                meta_docs[q._id] = { _id = q._id, open_time = fields.open_time }
                 return base_error.succ, 1
             end,
         }
         server_meta.set_deps({ multicast = mock_mc, datacenter = mock_dc, rpc = mock_rpc })
-        assert.is_nil(server_meta.init())
+        assert.is_nil(server_meta.init({ server_id = 1 }))
         local meta_changes = {}
         assert.is_true(server_meta.attach(function(new_ts, prev_ts)
             meta_changes[#meta_changes + 1] = { prev = prev_ts, cur = new_ts }
@@ -474,6 +500,8 @@ describe("Phase 1 玩法核心基础包", function()
         local open_ts = calendar.parse_datetime("2024-01-10 10:00:00", cal)
         local ok_set = server_meta.set_open_time(open_ts, { env = "prod", now = t2 })
         assert.is_true(ok_set)
+        assert.are.equal(open_ts, meta_docs["server:1"].open_time)
+        assert.is_nil(meta_docs["server:2"])
         assert.are.same({ { prev = nil, cur = open_ts } }, meta_changes)
         assert.is_false(server_meta.is_opened(open_ts - 1))
         assert.are.equal(1, server_meta.open_day(open_ts - 86400 * 3, cal))
@@ -494,6 +522,11 @@ describe("Phase 1 玩法核心基础包", function()
             { prev = nil,     cur = open_ts },
             { prev = open_ts, cur = open_ts + 3600 },
         }, meta_changes)
+
+        -- 同大区不同 server_id 读写各自独立的 server_meta 文档
+        assert.is_true(server_meta.set_open_time(open_ts + 7200, { env = "dev", now = t2, server_id = 2 }))
+        assert.are.equal(open_ts + 3600, meta_docs["server:1"].open_time)
+        assert.are.equal(open_ts + 7200, meta_docs["server:2"].open_time)
     end)
 
     it("game.datatable 两段式校验与局部热更：drop 跨表校验 item、拦截小数、热更即刻生效且失败零发布", function()

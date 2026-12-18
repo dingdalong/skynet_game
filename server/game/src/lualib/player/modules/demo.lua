@@ -3,6 +3,7 @@ local PlayerModule = require("player.module")
 local game_error = require("game.error")
 local datatable = require("game.datatable")
 local player_call = require("game.player_call")
+local uuid = require("game.uuid")
 
 local DEMO_ITEM_ID = 1001
 local MAX_MESSAGE_BYTES = 1024
@@ -49,6 +50,7 @@ DemoModule.commands = {
 
 DemoModule.gm = {
     set_count = "gm_set_count",
+    gen_uuid = "gm_gen_uuid",
 }
 
 ---@param player game.Player
@@ -169,6 +171,12 @@ function DemoModule:gm_set_count(args)
     local data = assert(self.data, "demo 模块缺少 ORM 数据节点")
     data.echo_count = count
     return { echo_count = data.echo_count }
+end
+
+---@param _args table?
+---@return { uuid: string }
+function DemoModule:gm_gen_uuid(_args)
+    return { uuid = uuid.gen() }
 end
 
 ---@param _prev_day integer

@@ -29,9 +29,9 @@ end
 function UuidMgrService:init(params)
     local opts = type(params) == "table" and params or {}
     self.generator = uuid.new(opts)
-    self.fix_id = self.generator:init()
-    self.node_name = self.generator.node_name or ""
-    log.info("uuid_mgr", "init", "节点 UUID 发号服务已就绪 node=%s fix_id=%d", self.node_name, self.fix_id)
+    self.node_name = self.generator:validate_config()
+    self.fix_id = 0
+    log.info("uuid_mgr", "init", "节点 UUID 发号服务已就绪（按需懒申号） node=%s", self.node_name)
 end
 
 ---@param _ base.CommandContext?
@@ -43,6 +43,11 @@ function UuidMgrService:alloc_range(_, count)
     local gen = assert(self.generator, "uuid_mgr 尚未初始化")
     local n = count == nil and 1 or count
     local ts_offset, fix_id, start_seq = gen:alloc_range(n)
+    if self.fix_id == 0 then
+        self.fix_id = fix_id
+        self.node_name = gen.node_name or self.node_name
+        log.info("uuid_mgr", "alloc_fix_id", "节点首次取号已分配固定编号 node=%s fix_id=%d", self.node_name, self.fix_id)
+    end
     self.rpc_calls_total = self.rpc_calls_total + 1
     self.allocated_total = self.allocated_total + n
     return ts_offset, fix_id, start_seq

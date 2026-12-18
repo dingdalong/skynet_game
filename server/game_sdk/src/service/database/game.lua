@@ -432,8 +432,8 @@ function Database:init()
         { key = { { "data.name", 1 } }, name = "data_name" },
     })
     self:ensure_indexes("accounts", {
-        { key = { { "account", 1 } },   name = "account",   unique = true },
-        { key = { { "player_id", 1 } }, name = "player_id", unique = true },
+        { key = { { "account", 1 }, { "server_id", 1 } }, name = "account_server", unique = true },
+        { key = { { "player_id", 1 } },                   name = "player_id",      unique = true },
     })
     self:ensure_indexes("pending_ops", {
         {

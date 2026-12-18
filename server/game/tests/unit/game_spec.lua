@@ -50,14 +50,26 @@ describe("game config and main", function()
         assert.are.equal("redis.base", common.redis.service)
         assert.are.equal("skynet_game:", common.redis.key_prefix)
 
-        -- hmac 模式缺少 auth.secret 时 fail-fast
-        assert.has_error(function()
-            game_config.build(common, nil, schema, nil)
-        end)
+        -- 缺少 server.area_id / server.server_id 时 fail-fast
+        assert.error_matches(function()
+            game_config.build(common, { auth = { secret = "test-secret" } }, schema, nil)
+        end, "server.area_id")
 
-        -- 提供 auth.secret 后校验通过
-        local cfg = game_config.build(common, { auth = { secret = "test-secret" } }, schema, nil)
+        -- hmac 模式缺少 auth.secret 时 fail-fast
+        assert.error_matches(function()
+            game_config.build(common, { server = { area_id = 10, server_id = 2 } }, schema, nil)
+        end, "auth.secret")
+
+        -- 提供 server ID 与 auth.secret 后校验通过，并自动推导库名与 Redis 前缀
+        local cfg = game_config.build(common, {
+            server = { area_id = 10, server_id = 2 },
+            auth = { secret = "test-secret" },
+        }, schema, nil)
         assert.are.equal("game", cfg.node.name)
+        assert.are.equal(10, cfg.server.area_id)
+        assert.are.equal(2, cfg.server.server_id)
+        assert.are.equal("skynet_game_10", cfg.database.name)
+        assert.are.equal("skynet_game_10:", cfg.redis.key_prefix)
         assert.are.equal("127.0.0.1", cfg.admin.host)
         assert.are.equal(19202, cfg.admin.port)
         assert.are.equal(2, cfg.topology.agents_per_game)
@@ -66,6 +78,7 @@ describe("game config and main", function()
         -- node.name 不在 topology.game_nodes 中时 fail-fast
         assert.has_error(function()
             game_config.build(common, {
+                server = { area_id = 10, server_id = 2 },
                 node = { name = "game-orphan" },
                 auth = { secret = "test-secret" },
             }, schema, nil)
@@ -75,12 +88,14 @@ describe("game config and main", function()
         assert.has_error(function()
             game_config.build(common, {
                 runtime = { env = "prod" },
+                server = { area_id = 10, server_id = 2 },
                 auth = { mode = "dev" },
             }, schema, nil)
         end)
         assert.has_error(function()
             game_config.build(common, {
                 runtime = { env = "prod" },
+                server = { area_id = 10, server_id = 2 },
                 auth = { secret = "prod-secret" },
                 gm = { client_enabled = true },
             }, schema, nil)
@@ -89,6 +104,7 @@ describe("game config and main", function()
         -- 合法 min_client_version（含单段、多段、v 前缀）通过校验
         for _, valid_ver in ipairs({ "1", "1.2", "1.2.0", "v1.2.0" }) do
             local ver_cfg = game_config.build(common, {
+                server = { area_id = 10, server_id = 2 },
                 auth = { secret = "test-secret" },
                 game = { min_client_version = valid_ver },
             }, schema, nil)
@@ -99,6 +115,7 @@ describe("game config and main", function()
         for _, bad_ver in ipairs({ "release-2.0", "1..2", "1.2.", ".1.2", "..1", "1.2.0-rc1", "v" }) do
             assert.error_matches(function()
                 game_config.build(common, {
+                    server = { area_id = 10, server_id = 2 },
                     auth = { secret = "test-secret" },
                     game = { min_client_version = bad_ver },
                 }, schema, nil)
@@ -107,6 +124,7 @@ describe("game config and main", function()
 
         -- 单 game 节点无需在 cluster.peers 中配置自身地址
         local single_cfg = game_config.build(common, {
+            server = { area_id = 10, server_id = 2 },
             auth = { secret = "test-secret" },
             topology = { game_nodes = { "game" }, agents_per_game = 2 },
             cluster = { peers = { gate = "127.0.0.1:19001" } },
@@ -115,6 +133,7 @@ describe("game config and main", function()
 
         -- 多 game 节点互配对端地址通过校验；缺少其他逻辑节点地址时启动报错并指出节点名
         local multi_ok = game_config.build(common, {
+            server = { area_id = 10, server_id = 2 },
             auth = { secret = "test-secret" },
             topology = { game_nodes = { "game", "game2" }, agents_per_game = 2 },
             cluster = { peers = { gate = "127.0.0.1:19001", game2 = "127.0.0.1:19003" } },
@@ -123,6 +142,7 @@ describe("game config and main", function()
 
         assert.error_matches(function()
             game_config.build(common, {
+                server = { area_id = 10, server_id = 2 },
                 auth = { secret = "test-secret" },
                 topology = { game_nodes = { "game", "game2" }, agents_per_game = 2 },
             }, schema, nil)
@@ -133,6 +153,7 @@ describe("game config and main", function()
         no_redis_common.redis = nil
         assert.error_matches(function()
             game_config.build(no_redis_common, {
+                server = { area_id = 10, server_id = 2 },
                 auth = { secret = "test-secret" },
             }, schema, nil)
         end, "redis")

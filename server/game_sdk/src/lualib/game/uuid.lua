@@ -37,7 +37,7 @@ for i = 1, #BASE32_ALPHABET do
 end
 
 ---@class game.UuidGeneratorOptions
----@field node_name string? 稳定节点名（用于按节点名登记并复用永久 fix_id，默认读 `etc.cfg.node.name`）
+---@field node_name string? 稳定节点标识（默认自动拼装 `<etc.cfg.node.name>-<etc.cfg.server.server_id>`，单测可显式覆盖）
 ---@field db_addr network.RpcAddress? 登记节点固定编号的数据库服务地址（默认 `".database"`）
 ---@field rpc table? 可选 RPC 依赖注入
 ---@field alert_mod table? 可选告警依赖注入
@@ -238,17 +238,50 @@ function Generator:_wait_until_sec(target_sec, reason, max_wait_sec)
     return now
 end
 
----@param fn function
----@param ... any
----@return ...
-function Generator:_run_serialized(fn, ...)
+---@return fun(fn: function, ...): ...
+function Generator:_ensure_queue()
     if self._queue == nil then
         -- 生产直接依赖 skynet.queue，缺失立即失败绝不无锁降级；纯 Lua 单测按需注入 queue_factory。
         local factory = self._queue_factory or require("skynet.queue")
         assert(type(factory) == "function", "uuid_mgr 缺少有效的 skynet.queue 串行队列工厂")
         self._queue = factory()
     end
-    return self._queue(fn, self, ...)
+    return self._queue
+end
+
+---@param fn function
+---@param ... any
+---@return ...
+function Generator:_run_serialized(fn, ...)
+    local queue = self:_ensure_queue()
+    return queue(fn, self, ...)
+end
+
+---解析并校验本节点 UUID 登记名（默认从 `etc.cfg` 拼装 `<node.name>-<server.server_id>`，不触碰数据库）。
+---@return string
+function Generator:resolve_node_name()
+    local node_name = self.node_name
+    if node_name == nil then
+        local cfg = require("etc.cfg")
+        local base_name = type(cfg) == "table" and type(cfg.node) == "table" and cfg.node.name or nil
+        bson_util.assert_safe_string(base_name, "uuid cfg.node.name")
+        local server_id = type(cfg) == "table" and type(cfg.server) == "table" and cfg.server.server_id or nil
+        assert(
+            type(server_id) == "number" and math.type(server_id) == "integer" and server_id >= 1,
+            "uuid 缺少合法的 server.server_id 配置"
+        )
+        node_name = string.format("%s-%d", base_name, server_id)
+    end
+    bson_util.assert_safe_string(node_name, "uuid node_name")
+    self.node_name = node_name
+    return node_name
+end
+
+---启动期仅校验节点标识与串行队列依赖，不写库占号；真正取号时再按需懒申请 `fix_id`。
+---@return string node_name
+function Generator:validate_config()
+    self:_ensure_queue()
+    return self:resolve_node_name()
 end
 
 ---@return integer
@@ -256,13 +289,7 @@ function Generator:_resolve_fix_id()
     if self.fix_id ~= nil then
         return self.fix_id
     end
-    local node_name = self.node_name
-    if node_name == nil then
-        local cfg = require("etc.cfg")
-        node_name = type(cfg) == "table" and type(cfg.node) == "table" and cfg.node.name or nil
-    end
-    bson_util.assert_safe_string(node_name, "uuid node_name")
-    self.node_name = node_name
+    local node_name = self:resolve_node_name()
 
     local rpc = self._rpc or require("network.rpc")
     local mapping_id = NODE_KEY_PREFIX .. node_name

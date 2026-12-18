@@ -25,6 +25,8 @@ local VALID_AUTH_MODES = {
 ---@field agents_per_game integer
 
 ---@class game.ServerMetaConfig
+---@field area_id integer?
+---@field server_id integer?
 ---@field open_time integer
 
 ---@class game.CalendarConfig
@@ -348,6 +350,8 @@ function GameConfig.defaults()
         agents_per_game = 2,
     }
     defaults.server = {
+        area_id = nil,
+        server_id = nil,
         open_time = 0,
     }
     defaults.calendar = {
@@ -397,6 +401,15 @@ function GameConfig.game_env()
     local node_name = Loader.env("NODE_NAME")
     if node_name ~= nil then
         env.node = { name = node_name }
+    end
+
+    local area_id = Loader.env_number("AREA_ID")
+    local server_id = Loader.env_number("SERVER_ID")
+    if area_id ~= nil or server_id ~= nil then
+        env.server = {
+            area_id = area_id,
+            server_id = server_id,
+        }
     end
 
     local data_dir = Loader.env("DATA_DIR")
@@ -580,6 +593,30 @@ local function validate_http_client(hc, env_name)
     end
 end
 
+---@param server table
+---@return integer area_id
+---@return integer server_id
+local function validate_server(server)
+    local area_id = Loader.integer_field(server.area_id, "server.area_id", 1)
+    local server_id = Loader.integer_field(server.server_id, "server.server_id", 1)
+    if server.open_time ~= nil then
+        Loader.integer_field(server.open_time, "server.open_time", 0)
+    end
+    return area_id, server_id
+end
+
+---游戏领域级配置归一化（先于底座 validate_base 执行）：强校验大区/服 ID，并统一推导库名与 Redis 前缀。
+---@param config table
+function GameConfig.normalize_game(config)
+    local area_id = validate_server(Loader.table_field(config.server, "server"))
+    if type(config.database) == "table" then
+        config.database.name = "skynet_game_" .. area_id
+    end
+    if type(config.redis) == "table" then
+        config.redis.key_prefix = "skynet_game_" .. area_id .. ":"
+    end
+end
+
 ---游戏领域级配置校验。
 ---@param config table
 function GameConfig.validate_game(config)
@@ -608,12 +645,7 @@ function GameConfig.validate_game(config)
     if config.topology ~= nil then
         validate_topology(Loader.table_field(config.topology, "topology"))
     end
-    if config.server ~= nil then
-        local server = Loader.table_field(config.server, "server")
-        if server.open_time ~= nil then
-            Loader.integer_field(server.open_time, "server.open_time", 0)
-        end
-    end
+    validate_server(Loader.table_field(config.server, "server"))
     if config.calendar ~= nil then
         local calendar = Loader.table_field(config.calendar, "calendar")
         Loader.integer_field(calendar.tz_offset_sec, "calendar.tz_offset_sec", -43200, 50400)
@@ -656,6 +688,7 @@ local function wrap_schema(schema)
             return env
         end,
         normalize = function(config)
+            GameConfig.normalize_game(config)
             if type(schema) == "table" and schema.normalize then
                 schema.normalize(config, GameConfig)
             end

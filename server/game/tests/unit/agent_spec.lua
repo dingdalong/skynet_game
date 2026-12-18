@@ -3120,7 +3120,7 @@ message GuardData {
                 end,
             },
         })
-        server_meta.init({ boot_id = "agent-shared-boot-xyz" })
+        server_meta.init({ boot_id = "agent-shared-boot-xyz", server_id = 1 })
 
         local env = setup_agent()
         finally(function()

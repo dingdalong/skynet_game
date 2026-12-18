@@ -21,6 +21,7 @@ local function make_config(overrides)
             skynet_root = "../skynet_base/3rd/skynet/",
         },
         node = { name = "gate" },
+        server = { area_id = 1, server_id = 1, open_time = 0 },
         protocol = { schema_dir = "../../proto" },
         data = { dir = "../../data" },
         topology = {
@@ -324,8 +325,17 @@ describe("gate node", function()
         end)
 
         local common = require("etc.cfg.common")
-        local built = game_config.build(common, { runtime = { env = "prod" } }, schema)
+        assert.error_matches(function()
+            game_config.build(common, { runtime = { env = "prod" } }, schema)
+        end, "server.area_id")
+
+        local built = game_config.build(common, {
+            runtime = { env = "prod" },
+            server = { area_id = 1, server_id = 1 },
+        }, schema)
         assert.are.equal("gate", built.node.name)
+        assert.are.equal(1, built.server.area_id)
+        assert.are.equal(1, built.server.server_id)
         assert.are.equal(19201, built.admin.port)
         assert.is_false(built.auth.required)
         assert.is_false(built.gate.ws.trust_proxy)
@@ -336,10 +346,13 @@ describe("gate node", function()
         assert.are.equal("127.0.0.1", built.admin.host)
 
         local overridden = game_config.build(common, nil, schema, {
+            server = { area_id = 2, server_id = 3 },
             admin = { port = 19991 },
             gate = { ws = { port = 19200, path = "/game", trust_proxy = true } },
             cluster = { peers = { game = "10.0.0.2:19002" } },
         })
+        assert.are.equal(2, overridden.server.area_id)
+        assert.are.equal(3, overridden.server.server_id)
         assert.are.equal(19991, overridden.admin.port)
         assert.are.equal(19200, overridden.gate.ws.port)
         assert.are.equal("/game", overridden.gate.ws.path)
@@ -391,23 +404,36 @@ describe("gate node", function()
         assert.are.equal("10.0.0.9:19002", parsed_env.cluster.peers.game)
 
         assert.error_matches(function()
-            game_config.build(common, { gate = { ws = { path = "ws" } } }, schema)
+            game_config.build(common, { server = { area_id = 1, server_id = 1 }, gate = { ws = { path = "ws" } } },
+                schema)
         end, "gate.ws.path")
 
         assert.error_matches(function()
-            game_config.build(common, { gate = { ws = { max_frame_bytes = 300000 } } }, schema)
+            game_config.build(
+                common,
+                { server = { area_id = 1, server_id = 1 }, gate = { ws = { max_frame_bytes = 300000 } } },
+                schema
+            )
         end, "gate.ws.max_frame_bytes")
 
         assert.error_matches(function()
-            game_config.build(common, { gate = { ws = { max_frame_bytes = protocol.HEADER_SIZE - 1 } } }, schema)
+            game_config.build(
+                common,
+                { server = { area_id = 1, server_id = 1 }, gate = { ws = { max_frame_bytes = protocol.HEADER_SIZE - 1 } } },
+                schema
+            )
         end, "gate.ws.max_frame_bytes")
 
-        local min_frame_cfg = game_config.build(common, { gate = { ws = { max_frame_bytes = protocol.HEADER_SIZE } } },
-            schema)
+        local min_frame_cfg = game_config.build(
+            common,
+            { server = { area_id = 1, server_id = 1 }, gate = { ws = { max_frame_bytes = protocol.HEADER_SIZE } } },
+            schema
+        )
         assert.are.equal(protocol.HEADER_SIZE, min_frame_cfg.gate.ws.max_frame_bytes)
 
         assert.error_matches(function()
             game_config.build(common, {
+                server = { area_id = 1, server_id = 1 },
                 topology = { game_nodes = { "game", "game_2" }, agents_per_game = 2 },
             }, schema)
         end, "cluster.peers")
@@ -462,7 +488,12 @@ describe("gate node", function()
             ["x-real-ip"] = "203.0.113.8",
             ["x-forwarded-for"] = "198.51.100.7, 10.0.0.1",
         })
-        assert.are.equal("203.0.113.8", s2.ip)
+        assert.are.equal("10.0.0.1", s2.ip)
+
+        local s2_fallback = h_proxy.connect_client(14, "10.0.0.5:43214", {
+            ["x-real-ip"] = "203.0.113.8",
+        })
+        assert.are.equal("203.0.113.8", s2_fallback.ip)
 
         local s3 = h_proxy.connect_client(12, "10.0.0.5:43212", {
             ["x-forwarded-for"] = "203.0.113.99, 198.51.100.7",

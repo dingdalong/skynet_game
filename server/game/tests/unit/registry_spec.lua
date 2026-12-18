@@ -39,7 +39,7 @@ describe("player.registry", function()
         assert.are.same(gm1, gm2)
         assert.are.equal("gm_set_count", gm1.method)
         assert.is_nil(reg:get_gm("other.set_count"))
-        assert.are.same({ "set_count" }, reg:list_gm())
+        assert.are.same({ "gen_uuid", "set_count" }, reg:list_gm())
     end)
 
     it("遇到重复模块名、重复请求、重复 GM、系统消息覆盖、缺失方法或缺失 *Res 时 fail-fast", function()

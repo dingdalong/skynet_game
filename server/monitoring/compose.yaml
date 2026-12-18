@@ -59,6 +59,8 @@ services:
     init: true
     environment:
       GAME_ENV: dev
+      AREA_ID: "99"
+      SERVER_ID: "99"
       MONGO_HOST: mongo
       MONGO_PORT: "27017"
       MONGO_ROOT_PASSWORD_FILE: /run/secrets/mongo.password
@@ -102,6 +104,8 @@ services:
     init: true
     environment:
       GAME_ENV: dev
+      AREA_ID: "99"
+      SERVER_ID: "99"
       ADMIN_SECRET_FILE: /run/secrets/admin.secret
       GATE_ADMIN_HOST: 0.0.0.0
       GATE_ADMIN_PORT: "19201"

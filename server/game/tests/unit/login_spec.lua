@@ -96,7 +96,32 @@ local function setup_login(opts)
     opts = opts or {}
     local now_sec = opts.now_sec or 1700000000
     local monotonic_ticks = 1000
+    local server_id = opts.server_id or 1
     local accounts = opts.accounts or {}
+    for _, acc in pairs(accounts) do
+        if type(acc) == "table" and acc.server_id == nil then
+            acc.server_id = server_id
+        end
+    end
+    local function find_account(filter)
+        assert.are.equal("number", type(filter.server_id), "accounts 查询必须携带 server_id")
+        for _, acc in pairs(accounts) do
+            if
+                type(acc) == "table"
+                and acc.server_id == filter.server_id
+                and (filter.account == nil or acc.account == filter.account)
+                and (filter.player_id == nil or acc.player_id == filter.player_id)
+            then
+                return acc
+            end
+        end
+        return nil
+    end
+    local function put_account(doc)
+        local key = accounts[doc.account] == nil and doc.account or (doc.account .. ":" .. tostring(doc.server_id))
+        accounts[key] = doc
+        return doc
+    end
     local orders = opts.orders or {}
     local mail_sends = {}
     local next_pid_num = 100000
@@ -131,6 +156,7 @@ local function setup_login(opts)
     local cfg = {
         runtime = { env = opts.env or "dev" },
         node = { name = "game" },
+        server = { area_id = opts.area_id or 1, server_id = server_id },
         redis = opts.redis,
         calendar = { tz_offset_sec = 8 * 3600, reset_offset_sec = 0 },
         data = { dir = opts.data_dir or "../../data" },
@@ -319,15 +345,7 @@ local function setup_login(opts)
                             return hook_code, hook_val
                         end
                     end
-                    if filter.account then
-                        return base_error.succ, accounts[filter.account]
-                    end
-                    for _, acc in pairs(accounts) do
-                        if acc.player_id == filter.player_id then
-                            return base_error.succ, acc
-                        end
-                    end
-                    return base_error.succ, nil
+                    return base_error.succ, find_account(filter)
                 end
                 if target == ".database" and cmd == "find_and_modify" then
                     local col, arg1 = ...
@@ -338,11 +356,13 @@ local function setup_login(opts)
                                 return hook_code, hook_val
                             end
                         end
-                        local acc_name = arg1.query.account
-                        if not accounts[acc_name] then
-                            accounts[acc_name] = table.deep_copy(arg1.update["$setOnInsert"])
+                        assert.are.equal(server_id, arg1.query.server_id)
+                        assert.are.equal(server_id, arg1.update["$setOnInsert"].server_id)
+                        local existing = find_account(arg1.query)
+                        if not existing then
+                            existing = put_account(table.deep_copy(arg1.update["$setOnInsert"]))
                         end
-                        return base_error.succ, accounts[acc_name]
+                        return base_error.succ, existing
                     end
                 end
                 if target == ".database" and cmd == "find" then
@@ -435,15 +455,7 @@ local function setup_login(opts)
                     if db_find_hook then
                         db_find_hook(filter)
                     end
-                    if filter.account then
-                        return base_error.succ, accounts[filter.account]
-                    end
-                    for _, acc in pairs(accounts) do
-                        if acc.player_id == filter.player_id then
-                            return base_error.succ, acc
-                        end
-                    end
-                    return base_error.succ, nil
+                    return base_error.succ, find_account(filter)
                 end
                 if target == ".database" and cmd == "find" then
                     local col, filter = ...
@@ -581,14 +593,16 @@ local function setup_login(opts)
                     return base_error.succ, 1
                 end
                 if cmd == "find_and_modify" and col == "accounts" then
-                    local acc_name = arg1.query.account
-                    if not accounts[acc_name] then
-                        accounts[acc_name] = table.deep_copy(arg1.update["$setOnInsert"])
+                    assert.are.equal(server_id, arg1.query.server_id)
+                    assert.are.equal(server_id, arg1.update["$setOnInsert"].server_id)
+                    local existing = find_account(arg1.query)
+                    if not existing then
+                        existing = put_account(table.deep_copy(arg1.update["$setOnInsert"]))
                     end
-                    return base_error.succ, accounts[acc_name]
+                    return base_error.succ, existing
                 end
                 if cmd == "update_fields" and col == "accounts" then
-                    local acc = accounts[arg1.account]
+                    local acc = find_account(arg1)
                     if not acc then
                         return base_error.succ, 0
                     end
@@ -2052,7 +2066,7 @@ describe("login service", function()
                 end,
             },
         })
-        server_meta.init({ boot_id = "shared-node-boot-001" })
+        server_meta.init({ boot_id = "shared-node-boot-001", server_id = 1 })
 
         local observed_topo = nil
         local env = setup_login({
@@ -2128,5 +2142,66 @@ describe("login service", function()
         -- 恢复后重试 Login:close 成功返回 true。
         fail_agent2 = false
         assert.is_true(env.service:close())
+    end)
+
+    it("同大区不同 server_id 按 account+server_id 隔离建号与封禁，并拒绝跨服按 player_id 封禁", function()
+        local shared_accounts = {
+            s1_alice = { account = "alice", server_id = 1, player_id = "100001", ban_until = 0, is_gm = false },
+            s2_alice = { account = "alice", server_id = 2, player_id = "100002", ban_until = 0, is_gm = false },
+        }
+        local env1 = setup_login({ server_id = 1, accounts = shared_accounts })
+        finally(function()
+            env1.service:close()
+            env1.scope:restore()
+        end)
+
+        -- 1 服按 account 封禁仅影响 server_id=1，不碰 server_id=2
+        local ban1 = env1.service:gm_execute({}, "ban", { account = "alice", ban_until = 1700009999 })
+        assert.is_true(ban1.ok)
+        assert.are.equal("100001", ban1.result.player_id)
+        assert.are.equal(1700009999, shared_accounts.s1_alice.ban_until)
+        assert.are.equal(0, shared_accounts.s2_alice.ban_until)
+
+        -- 1 服按 2 服的 player_id 调用 _gm_ban 与 set_ban 必须返回 NOT_FOUND
+        local cross_gm = env1.service:gm_execute({}, "ban", { player_id = "100002", ban_until = 1700009999 })
+        assert.is_false(cross_gm.ok)
+        assert.are.equal(game_error.NOT_FOUND, cross_gm.code)
+        local cross_set = env1.service:set_ban({}, "100002", 1700009999)
+        assert.is_false(cross_set.ok)
+        assert.are.equal(game_error.NOT_FOUND, cross_set.code)
+        assert.are.equal(0, shared_accounts.s2_alice.ban_until)
+
+        -- 1 服被封账号登录被拒
+        local login1 = env1.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gb-1",
+            session_id = 1,
+            seq = 1,
+            budget_ticks = 1000,
+            token = auth.sign_hmac("alice", 1700000300, AUTH_SECRET),
+        })
+        assert.is_false(login1.ok)
+        assert.are.equal(game_error.BANNED, login1.code)
+
+        -- 同账号在 2 服照常登录并命中 server_id=2 的角色 100002
+        env1.service:close()
+        env1.scope:restore()
+        local env2 = setup_login({ server_id = 2, accounts = shared_accounts })
+        finally(function()
+            env2.service:close()
+            env2.scope:restore()
+        end)
+        local login2 = env2.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gb-2",
+            session_id = 2,
+            seq = 1,
+            budget_ticks = 1000,
+            token = auth.sign_hmac("alice", 1700000300, AUTH_SECRET),
+        })
+        assert.is_true(login2.ok)
+        assert.are.equal("100002", login2.player_id)
     end)
 end)

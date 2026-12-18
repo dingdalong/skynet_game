@@ -59,6 +59,7 @@ SHA256_HEX(BODY)
 > 充值订单管理、异常核账与客服补偿归属外部 GM 后台（见 [充值职责](external-and-commerce.md#gm-payment)）；游戏服内建命令仅覆盖服级运维与只读对账，不提供充值补发入口。
 
 - **服级 GM（`POST /gm/:command`）**：命令与入参见 [login/init.lua](../../game/src/service/login/init.lua)。`game.gm` 记录命令执行的成功与失败。验签或 JSON 校验失败由接入层拒绝，不进入命令审计。RPC 异常时须另行核实执行结果。
+- **同大区多服的 GM 作用范围约定**：`ban` 仅查询并封禁当前服（`server_id`）角色，跨服传他服 `player_id` 返回 `NOT_FOUND`，整账号封禁由外部平台负责；`inbox_enqueue` 约定由外部 GM 后台按玩家所在服投递（误发至同大区他服也不丢不重，玩家最晚下次登录消费）；`inbox_stuck` / `orders_stuck` 不传 `player_id` 时返回整个大区库中的滞留记录。
 - **跨节点同步**：维护、配表、日志级别、时钟偏移和开服时间会尝试同步至其他 `game` 节点。`reload_data` 先在本节点发布，再通知对端。对端失败时已发布的节点不会自动回滚，须逐节点核实版本。
 - **客户端 `GmReq` 两层硬隔离**：
   1. **准入隔离**：仅当非生产环境开启 `gm.client_enabled`（`prod` 启动期强阻断），或该玩家账号/存档具备 `is_gm` 权限时放行，否则返回 `FORBIDDEN`。

@@ -65,6 +65,11 @@ describe("player.modules.demo", function()
                     }
                 end,
             },
+            ["game.uuid"] = {
+                gen = function()
+                    return "0000000000001"
+                end,
+            },
             ["player.modules.demo"] = false,
         })
         finally(function()
@@ -145,6 +150,9 @@ describe("player.modules.demo", function()
         assert.is_nil(gm_bad)
         assert.are.equal(game_error.BAD_REQUEST, gm_bad_code)
 
+        -- GM gen_uuid
+        assert.are.same({ uuid = "0000000000001" }, mod:gm_gen_uuid({}))
+
         -- 跨天重置 daily_echo_count
         mod:on_new_day(10, 11)
         assert.are.equal(0, mod.data.daily_echo_count)
@@ -181,6 +189,11 @@ describe("player.modules.demo", function()
                         cmd_name = cmd_name,
                         args = args,
                     }
+                end,
+            },
+            ["game.uuid"] = {
+                gen = function()
+                    return "0000000000001"
                 end,
             },
             ["player.modules.demo"] = false,

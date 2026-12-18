@@ -46,6 +46,8 @@ describe("game_sdk", function()
         local defaults = game_config.defaults()
         assert.are.equal("prod", defaults.runtime.env)
         assert.are.equal("node", defaults.node.name)
+        assert.is_nil(defaults.server.area_id)
+        assert.is_nil(defaults.server.server_id)
         assert.are.equal("../../proto", defaults.protocol.schema_dir)
         assert.are.equal("../../data", defaults.data.dir)
         assert.are.same({ "game" }, defaults.topology.game_nodes)
@@ -57,36 +59,74 @@ describe("game_sdk", function()
         assert.are.equal("127.0.0.1", defaults.admin.host)
         assert.are.equal(500, defaults.admin.metrics_timeout_ticks)
 
-        -- gate 侧设置 auth.required = false 时无需 auth.secret
+        -- 缺少 server.area_id 或 server.server_id（或非法值）必须 fail-fast
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                node = { name = "gate" },
+                server = { server_id = 1 },
+                auth = { required = false },
+                admin = { port = 19201 },
+            })
+        end, "server.area_id")
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                node = { name = "gate" },
+                server = { area_id = 1 },
+                auth = { required = false },
+                admin = { port = 19201 },
+            })
+        end, "server.server_id")
+        assert.error_matches(function()
+            game_config.build(defaults, {
+                node = { name = "gate" },
+                server = { area_id = 0, server_id = 1 },
+                auth = { required = false },
+                admin = { port = 19201 },
+            })
+        end, "server.area_id")
+
+        -- gate 侧设置 auth.required = false 时无需 auth.secret，且无 database/redis 时跳过库名与前缀推导
         local gate_cfg = game_config.build(defaults, {
             node = { name = "gate" },
+            server = { area_id = 1, server_id = 2 },
             cluster = { auth = "none", bind_host = "127.0.0.1", port = 19001 },
             auth = { required = false },
             admin = { port = 19201 },
         })
         assert.are.equal("gate", gate_cfg.node.name)
+        assert.are.equal(1, gate_cfg.server.area_id)
+        assert.are.equal(2, gate_cfg.server.server_id)
+        assert.is_nil(gate_cfg.database)
+        assert.is_nil(gate_cfg.redis)
         assert.are.equal(19201, gate_cfg.admin.port)
 
         -- game 侧 hmac 模式且 auth.required ~= false 时缺少 auth.secret 必须失败
         assert.error_matches(function()
             game_config.build(defaults, {
                 node = { name = "game" },
+                server = { area_id = 1, server_id = 1 },
                 admin = { port = 19202 },
             })
         end, "auth.secret")
 
-        -- 补齐 auth.secret 后通过校验
+        -- 补齐 auth.secret 后通过校验，并按 area_id 自动推导 database.name 与 redis.key_prefix
         local game_cfg = game_config.build(defaults, {
             node = { name = "game" },
+            server = { area_id = 5, server_id = 3 },
+            database = game_config.mongo_database(),
+            redis = game_config.redis(),
             auth = { secret = "super-secret" },
             admin = { port = 19202 },
         })
         assert.are.equal("super-secret", game_cfg.auth.secret)
+        assert.are.equal("skynet_game_5", game_cfg.database.name)
+        assert.are.equal("skynet_game_5:", game_cfg.redis.key_prefix)
 
         -- prod 环境严格禁止 auth.mode = "dev" 与 gm.client_enabled = true
         assert.error_matches(function()
             game_config.build(defaults, {
                 runtime = { env = "prod" },
+                server = { area_id = 1, server_id = 1 },
                 auth = { mode = "dev" },
                 admin = { port = 19202 },
             })
@@ -95,6 +135,7 @@ describe("game_sdk", function()
         assert.error_matches(function()
             game_config.build(defaults, {
                 runtime = { env = "prod" },
+                server = { area_id = 1, server_id = 1 },
                 auth = { secret = "prod-secret" },
                 gm = { client_enabled = true },
                 admin = { port = 19202 },
@@ -104,6 +145,7 @@ describe("game_sdk", function()
         -- topology 重复节点名、非法 env、缺少 admin.port 均被拒绝
         assert.error_matches(function()
             game_config.build(defaults, {
+                server = { area_id = 1, server_id = 1 },
                 topology = { game_nodes = { "game", "game" }, agents_per_game = 2 },
                 auth = { required = false },
                 admin = { port = 19201 },
@@ -113,6 +155,7 @@ describe("game_sdk", function()
         assert.error_matches(function()
             game_config.build(defaults, {
                 runtime = { env = "qa" },
+                server = { area_id = 1, server_id = 1 },
                 auth = { required = false },
                 admin = { port = 19201 },
             })
@@ -120,12 +163,13 @@ describe("game_sdk", function()
 
         assert.error_matches(function()
             game_config.build(defaults, {
+                server = { area_id = 1, server_id = 1 },
                 auth = { required = false },
                 admin = { enabled = true, port = nil },
             })
         end, "admin.port")
 
-        -- DATA_DIR 环境变量覆盖 data.dir 并规范化尾斜杠，拒绝无效根路径
+        -- DATA_DIR / AREA_ID / SERVER_ID 环境变量覆盖并自动推导库名与前缀，拒绝无效根路径
         local Loader = require("config.loader")
         local orig_env = Loader.env
         local orig_secret_file = Loader.secret_file
@@ -134,6 +178,8 @@ describe("game_sdk", function()
             Loader.secret_file = orig_secret_file
         end)
         local fake_env = {
+            AREA_ID = "8",
+            SERVER_ID = "2",
             DATA_DIR = "/tmp/skynet_game_data///",
             NODE_NAME = "game",
             HTTP_CLIENT_EGRESS_PROXY_URL = "http://127.0.0.1:18080/proxy",
@@ -147,6 +193,7 @@ describe("game_sdk", function()
             return nil
         end
         local parsed_game_env = game_config.game_env()
+        assert.are.same({ area_id = 8, server_id = 2 }, parsed_game_env.server)
         assert.are.same({ dir = "/tmp/skynet_game_data///" }, parsed_game_env.data)
         assert.are.same({
             egress_proxy_url = "http://127.0.0.1:18080/proxy",
@@ -154,9 +201,15 @@ describe("game_sdk", function()
             default_timeout_sec = 8,
         }, parsed_game_env.http_client)
         local overridden_data = game_config.build(defaults, {
+            database = game_config.mongo_database(),
+            redis = game_config.redis(),
             auth = { required = false },
             admin = { port = 19202 },
         }, nil, parsed_game_env)
+        assert.are.equal(8, overridden_data.server.area_id)
+        assert.are.equal(2, overridden_data.server.server_id)
+        assert.are.equal("skynet_game_8", overridden_data.database.name)
+        assert.are.equal("skynet_game_8:", overridden_data.redis.key_prefix)
         assert.are.equal("/tmp/skynet_game_data", overridden_data.data.dir)
         assert.are.equal("http://127.0.0.1:18080/proxy", overridden_data.http_client.egress_proxy_url)
         assert.are.equal(64, overridden_data.http_client.max_concurrency)
@@ -164,6 +217,7 @@ describe("game_sdk", function()
 
         assert.error_matches(function()
             game_config.build(defaults, {
+                server = { area_id = 1, server_id = 1 },
                 http_client = { egress_proxy_url = "https://bad.proxy" },
                 auth = { required = false },
                 admin = { port = 19202 },
@@ -176,6 +230,7 @@ describe("game_sdk", function()
         assert.is_true(game_config.is_private_or_loopback_ip("10.0.0.1"))
         assert.error_matches(function()
             game_config.build(defaults, {
+                server = { area_id = 1, server_id = 1 },
                 http_client = { egress_proxy_url = "http://010.0.0.1:18080/proxy" },
                 auth = { required = false },
                 admin = { port = 19202 },
@@ -183,6 +238,7 @@ describe("game_sdk", function()
         end, "http_client.egress_proxy_url")
         assert.error_matches(function()
             game_config.build(defaults, {
+                server = { area_id = 1, server_id = 1 },
                 http_client = { egress_proxy_url = "http://localhost:18080/proxy" },
                 auth = { required = false },
                 admin = { port = 19202 },
@@ -204,6 +260,7 @@ describe("game_sdk", function()
         assert.error_matches(function()
             game_config.build(defaults, {
                 runtime = { env = "prod" },
+                server = { area_id = 1, server_id = 1 },
                 http_client = { allow_unsafe_direct = true },
                 auth = { required = false },
                 admin = { port = 19202 },
@@ -212,6 +269,7 @@ describe("game_sdk", function()
 
         assert.error_matches(function()
             game_config.build(defaults, {
+                server = { area_id = 1, server_id = 1 },
                 data = { dir = "///" },
                 auth = { required = false },
                 admin = { port = 19202 },
@@ -305,8 +363,9 @@ describe("game_sdk", function()
         assert.is_nil(indexed_collections.players[2].unique)
         assert.are.same({ "data.name", 1, n = 2 }, indexed_collections.players[2].key.ordered)
         assert.are.equal(2, #indexed_collections.accounts)
-        assert.are.equal("account", indexed_collections.accounts[1].name)
+        assert.are.equal("account_server", indexed_collections.accounts[1].name)
         assert.is_true(indexed_collections.accounts[1].unique)
+        assert.are.same({ "account", 1, "server_id", 1, n = 4 }, indexed_collections.accounts[1].key.ordered)
         assert.are.equal("player_id", indexed_collections.accounts[2].name)
         assert.is_true(indexed_collections.accounts[2].unique)
         assert.are.same({ "player_id", 1, n = 2 }, indexed_collections.accounts[2].key.ordered)
@@ -462,7 +521,10 @@ describe("game_sdk", function()
         end)
 
         server_meta.set_deps(fake_deps)
-        server_meta.init()
+        assert.error_matches(function()
+            server_meta.init()
+        end, "server_id")
+        server_meta.init({ server_id = 1 })
         local boot_from_init = server_meta.get_boot_id()
         assert.is_string(boot_from_init)
         assert.are.equal(32, #boot_from_init)

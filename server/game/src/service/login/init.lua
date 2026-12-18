@@ -209,6 +209,7 @@ function Login:init()
     datatable.attach()
 
     local game_cfg = self.config.game
+    local server_id = self:_server_id()
     self.boot_id = assert(server_meta.get_boot_id(), "login 启动前必须先执行 server_meta.init()")
     self.id_gen = GameId:new()
     self.login_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
@@ -224,8 +225,9 @@ function Login:init()
     log.info(
         "login",
         "init",
-        "登录服务已就绪 node=%s boot_id=%s topology_hash=%s",
+        "登录服务已就绪 node=%s server_id=%d boot_id=%s topology_hash=%s",
         self.config.node.name,
+        server_id,
         self.boot_id,
         self.topology_hash
     )
@@ -273,6 +275,16 @@ function Login:close()
     clock.detach()
     server_meta.detach()
     return true
+end
+
+---@return integer
+function Login:_server_id()
+    local server_id = self.config and self.config.server and self.config.server.server_id
+    assert(
+        type(server_id) == "number" and math.type(server_id) == "integer" and server_id >= 1,
+        "login 缺少合法的 server.server_id 配置"
+    )
+    return server_id
 end
 
 ---@return number
@@ -665,7 +677,14 @@ function Login:login(_, req)
         end
     end
 
-    local find_code, acc = self:_db_call_bounded(budget_ticks, started_at, "find_one", "accounts", { account = account })
+    local server_id = self:_server_id()
+    local find_code, acc = self:_db_call_bounded(
+        budget_ticks,
+        started_at,
+        "find_one",
+        "accounts",
+        { account = account, server_id = server_id }
+    )
     if find_code == base_error.timeout then
         self.login_fail_total = self.login_fail_total + 1
         return { ok = false, code = game_error.SERVER_BUSY, error = "account lookup timeout" }
@@ -705,10 +724,11 @@ function Login:login(_, req)
         end
 
         local upsert_code, doc = self:_db_call_bounded(budget_ticks, started_at, "find_and_modify", "accounts", {
-            query = { account = account },
+            query = { account = account, server_id = server_id },
             update = {
                 ["$setOnInsert"] = {
                     account = account,
+                    server_id = server_id,
                     player_id = new_pid,
                     created_at = clock.now(),
                     ban_until = 0,
@@ -720,8 +740,13 @@ function Login:login(_, req)
         })
         if upsert_code == base_error.call_fail then
             -- 多节点同账号并发首次登录时 MongoDB 唯一索引可能抛 E11000，回读一次已建账号。
-            local retry_code, retry_acc =
-                self:_db_call_bounded(budget_ticks, started_at, "find_one", "accounts", { account = account })
+            local retry_code, retry_acc = self:_db_call_bounded(
+                budget_ticks,
+                started_at,
+                "find_one",
+                "accounts",
+                { account = account, server_id = server_id }
+            )
             if retry_code == base_error.succ and type(retry_acc) == "table" and type(retry_acc.player_id) == "string" then
                 upsert_code = base_error.succ
                 doc = retry_acc
@@ -837,6 +862,7 @@ function Login:login(_, req)
     audit.emit("login", {
         player_id = player_id,
         account = account,
+        server_id = server_id,
         ip = req.ip or "",
         gate_node = req.gate_node,
         game_node = game_node,
@@ -989,11 +1015,12 @@ end
 ---@return integer? err_code
 ---@return string? err_msg
 function Login:_commit_ban(acc, until_ts, message)
+    local server_id = self:_server_id()
     local upd_code, matched = network_rpc.call_no_timeout(
         ".database",
         "update_fields",
         "accounts",
-        { account = acc.account },
+        { account = acc.account, server_id = server_id },
         { ban_until = until_ts },
         { upsert = false }
     )
@@ -1010,6 +1037,7 @@ function Login:_commit_ban(acc, until_ts, message)
 
     audit.emit("ban", {
         account = acc.account,
+        server_id = server_id,
         player_id = acc.player_id,
         ban_until = until_ts,
     })
@@ -1033,12 +1061,23 @@ function Login:set_ban(_, account_or_player_id, ban_until, message)
         return { ok = false, code = game_error.BAD_REQUEST, error = "message must be a string" }
     end
 
-    local code, acc = network_rpc.call(".database", "find_one", "accounts", { account = account_or_player_id })
+    local server_id = self:_server_id()
+    local code, acc = network_rpc.call(
+        ".database",
+        "find_one",
+        "accounts",
+        { account = account_or_player_id, server_id = server_id }
+    )
     if code ~= base_error.succ then
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "account query failed" }
     end
     if not acc then
-        code, acc = network_rpc.call(".database", "find_one", "accounts", { player_id = account_or_player_id })
+        code, acc = network_rpc.call(
+            ".database",
+            "find_one",
+            "accounts",
+            { player_id = account_or_player_id, server_id = server_id }
+        )
         if code ~= base_error.succ then
             return { ok = false, code = game_error.INTERNAL_ERROR, error = "account query failed" }
         end
@@ -1230,11 +1269,22 @@ function Login:_gm_ban(args)
         return { ok = false, code = game_error.BAD_REQUEST, error = "message must be a string" }
     end
 
+    local server_id = self:_server_id()
     local code, acc
     if has_account then
-        code, acc = network_rpc.call(".database", "find_one", "accounts", { account = args.account })
+        code, acc = network_rpc.call(
+            ".database",
+            "find_one",
+            "accounts",
+            { account = args.account, server_id = server_id }
+        )
     else
-        code, acc = network_rpc.call(".database", "find_one", "accounts", { player_id = args.player_id })
+        code, acc = network_rpc.call(
+            ".database",
+            "find_one",
+            "accounts",
+            { player_id = args.player_id, server_id = server_id }
+        )
     end
     if code ~= base_error.succ then
         return { ok = false, code = game_error.INTERNAL_ERROR, error = "account query failed" }

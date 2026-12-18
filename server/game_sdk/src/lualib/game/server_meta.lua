@@ -9,7 +9,7 @@ local DATACENTER_CHANNEL_KEY = "server_meta_channel"
 local DATACENTER_BOOT_ID_KEY = "node_boot_id"
 local DEFAULT_DB_ADDR = ".database"
 local DEFAULT_COLLECTION = "server_meta"
-local META_DOC_ID = "server"
+local META_DOC_PREFIX = "server:"
 
 local modname = ...
 local existing = (type(modname) == "string" and package.loaded[modname]) or package.loaded["game.server_meta"]
@@ -28,10 +28,12 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@field now integer?
 ---@field fallback_open_time integer?
 ---@field boot_id string?
+---@field server_id integer?
 
 ---@class game.ServerMetaState
 ---@field open_time integer?
 ---@field boot_id string?
+---@field server_id integer?
 ---@field channel table?
 ---@field channel_id integer?
 ---@field pub_channel table?
@@ -41,6 +43,7 @@ local state = (type(existing) == "table" and type(existing._state) == "table") a
     or {
         open_time = nil,
         boot_id = nil,
+        server_id = nil,
         channel = nil,
         channel_id = nil,
         pub_channel = nil,
@@ -78,6 +81,27 @@ local function normalize_open_time(raw)
     return nil
 end
 
+---@param opts game.ServerMetaOptions?
+---@return integer server_id
+---@return string doc_id
+local function resolve_server_doc(opts)
+    local server_id = opts and opts.server_id
+    if server_id == nil then
+        local ok_cfg, cfg = pcall(require, "etc.cfg")
+        if ok_cfg and type(cfg) == "table" and type(cfg.server) == "table" then
+            server_id = cfg.server.server_id
+        end
+    end
+    if server_id == nil then
+        server_id = state.server_id
+    end
+    assert(
+        type(server_id) == "number" and math.type(server_id) == "integer" and server_id >= 1,
+        "server_meta 缺少合法的 server.server_id 配置"
+    )
+    return server_id, META_DOC_PREFIX .. tostring(server_id)
+end
+
 ---配置默认依赖注入（主要供单元测试使用）。
 ---@param deps game.ServerMetaDeps?
 function ServerMeta.set_deps(deps)
@@ -96,9 +120,11 @@ function ServerMeta.init(opts)
     local datacenter = get_dep("datacenter", "skynet.datacenter", opts)
     local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
     local collection = (opts and opts.collection) or DEFAULT_COLLECTION
+    local server_id, doc_id = resolve_server_doc(opts)
 
-    local code, doc = rpc.call(db_addr, "find_one", collection, { _id = META_DOC_ID })
+    local code, doc = rpc.call(db_addr, "find_one", collection, { _id = doc_id })
     assert(code == base_error.succ, "加载 server_meta 失败 code=" .. tostring(code))
+    state.server_id = server_id
 
     local loaded_open_time = type(doc) == "table" and normalize_open_time(doc.open_time) or nil
     if loaded_open_time == nil then
@@ -254,7 +280,8 @@ function ServerMeta.set_open_time(open_time, opts)
     local rpc = get_dep("rpc", "network.rpc", opts)
     local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
     local collection = (opts and opts.collection) or DEFAULT_COLLECTION
-    local code = rpc.call_no_timeout(db_addr, "store_fields", collection, { _id = META_DOC_ID }, {
+    local _, doc_id = resolve_server_doc(opts)
+    local code = rpc.call_no_timeout(db_addr, "store_fields", collection, { _id = doc_id }, {
         open_time = open_time,
         updated_at = os.time(),
     }, { upsert = true })
@@ -307,6 +334,7 @@ function ServerMeta.reset()
     ServerMeta.detach()
     state.open_time = nil
     state.boot_id = nil
+    state.server_id = nil
     state.pub_channel = nil
     state.channel_id = nil
     state.deps = nil
