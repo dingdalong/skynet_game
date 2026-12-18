@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_game_sdk import (
+    check_config_env_allowlist,
     check_lua_source_redlines,
     check_no_line_refs,
     check_rendered_compose_json,
@@ -162,6 +163,30 @@ class DeployRedlineTests(unittest.TestCase):
                 check_rendered_compose_json("bad", cfg, errs, **kwargs)
                 self.assertEqual(len(errs), 1)
                 self.assertIn(keyword, errs[0])
+
+
+class ConfigEnvAllowlistTests(unittest.TestCase):
+    def test_config_env_allowlist(self):
+        ok_code = """
+local a = Loader.env("AREA_ID")
+local auth = Loader.secret_file("AUTH_SECRET_FILE", { field = "auth.secret" })
+-- Loader.env("GAME_ENV")
+"""
+        errs: list[str] = []
+        check_config_env_allowlist("server/game_sdk/src/lualib/game/config.lua", ok_code, errs)
+        self.assertEqual(errs, [])
+
+        for code, keyword in (
+            ('local x = Loader.env("GAME_ENV")\n', "GAME_ENV"),
+            ('local x = loader.env_number("GAME_MAX_ONLINE")\n', "GAME_MAX_ONLINE"),
+            ('local x = loader.secret_file("OTHER_SECRET")\n', "OTHER_SECRET"),
+            ('local x = loader.cluster_peer("GATE_ADDR")\n', "GATE_ADDR"),
+        ):
+            with self.subTest(code=code):
+                bad_errs: list[str] = []
+                check_config_env_allowlist("server/game/etc/cfg/schema.lua", code, bad_errs)
+                self.assertEqual(len(bad_errs), 1)
+                self.assertIn(keyword, bad_errs[0])
 
 
 if __name__ == "__main__":

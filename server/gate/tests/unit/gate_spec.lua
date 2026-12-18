@@ -36,7 +36,6 @@ local function make_config(overrides)
         },
         gm = { client_enabled = false },
         admin = {
-            enabled = true,
             host = "127.0.0.1",
             port = 19201,
         },
@@ -343,14 +342,18 @@ describe("gate node", function()
         assert.are.equal(65536, built.gate.ws.max_frame_bytes)
         assert.are.equal(5, built.gate.liveness.ping_interval_sec)
         assert.are.equal(3, built.gate.liveness.fail_threshold)
-        assert.are.equal("127.0.0.1", built.admin.host)
+        assert.are.equal("0.0.0.0", built.admin.host)
+        assert.are.equal("0.0.0.0", built.cluster.bind_host)
+        assert.are.equal("game:19002", built.cluster.peers.game)
+        assert.are.equal("0.0.0.0", built.gate.ws.host)
+        assert.is_nil(schema.env)
 
-        local overridden = game_config.build(common, nil, schema, {
+        local overridden = game_config.build(common, {
             server = { area_id = 2, server_id = 3 },
             admin = { port = 19991 },
             gate = { ws = { port = 19200, path = "/game", trust_proxy = true } },
             cluster = { peers = { game = "10.0.0.2:19002" } },
-        })
+        }, schema)
         assert.are.equal(2, overridden.server.area_id)
         assert.are.equal(3, overridden.server.server_id)
         assert.are.equal(19991, overridden.admin.port)
@@ -358,50 +361,6 @@ describe("gate node", function()
         assert.are.equal("/game", overridden.gate.ws.path)
         assert.is_true(overridden.gate.ws.trust_proxy)
         assert.are.equal("10.0.0.2:19002", overridden.cluster.peers.game)
-
-        local env_map = {
-            GATE_ADMIN_HOST = "0.0.0.0",
-            GATE_ADMIN_PORT = "19301",
-            GATE_WS_HOST = "0.0.0.0",
-            GATE_WS_PORT = "19110",
-            GATE_WS_PATH = "/ws2",
-            GATE_WS_TRUST_PROXY = "true",
-            GATE_WS_MAX_CONNECTIONS = "1024",
-            GATE_WS_MAX_FRAME_BYTES = "32768",
-            GATE_WS_LOGIN_TIMEOUT_SEC = "4",
-            GATE_WS_IDLE_TIMEOUT_SEC = "30",
-            GATE_WS_RATE_CAPACITY = "12",
-            GATE_WS_RATE_PER_SEC = "6",
-            GATE_WS_MAX_VIOLATIONS = "3",
-            GATE_LIVENESS_PING_INTERVAL_SEC = "3",
-            GATE_LIVENESS_FAIL_THRESHOLD = "2",
-        }
-        local fake_loader = {
-            env = function(key)
-                return env_map[key]
-            end,
-            env_number = function(key)
-                local raw = env_map[key]
-                return raw and (tonumber(raw) or raw) or nil
-            end,
-            cluster_peer = function()
-                return "10.0.0.9:19002"
-            end,
-        }
-        local parsed_env = schema.env(fake_loader)
-        assert.are.equal("0.0.0.0", parsed_env.admin.host)
-        assert.are.equal(19301, parsed_env.admin.port)
-        assert.is_true(parsed_env.gate.ws.trust_proxy)
-        assert.are.equal(1024, parsed_env.gate.ws.max_connections)
-        assert.are.equal(32768, parsed_env.gate.ws.max_frame_bytes)
-        assert.are.equal(4, parsed_env.gate.ws.login_timeout_sec)
-        assert.are.equal(30, parsed_env.gate.ws.idle_timeout_sec)
-        assert.are.equal(12, parsed_env.gate.ws.rate_capacity)
-        assert.are.equal(6, parsed_env.gate.ws.rate_per_sec)
-        assert.are.equal(3, parsed_env.gate.ws.max_violations)
-        assert.are.equal(3, parsed_env.gate.liveness.ping_interval_sec)
-        assert.are.equal(2, parsed_env.gate.liveness.fail_threshold)
-        assert.are.equal("10.0.0.9:19002", parsed_env.cluster.peers.game)
 
         assert.error_matches(function()
             game_config.build(common, { server = { area_id = 1, server_id = 1 }, gate = { ws = { path = "ws" } } },
@@ -1716,7 +1675,7 @@ describe("gate node", function()
         local fake_cfg = {
             protocol = { schema_dir = "../../proto" },
             cluster = { port = 19001 },
-            admin = { enabled = true },
+            admin = { host = "0.0.0.0", port = 19201 },
         }
         local fake_instance = {
             launch = function(_, name, count, _params, reg_name)

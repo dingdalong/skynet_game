@@ -32,6 +32,16 @@ ANCHOR_RE = re.compile(r'<a\s+id="([^"]+)"\s*>', re.I)
 SOCKET_BIND_RE = re.compile(r"\bsocket\.bind\b")
 GETENV_RE = re.compile(r"\b(?:os|skynet)\.getenv\b")
 GETENV_ALLOWED = {"server/game_sdk/src/lualib/game/config.lua"}
+CONFIG_ENV_ALLOWLIST = frozenset(
+    {
+        "AREA_ID",
+        "SERVER_ID",
+        "AUTH_SECRET_FILE",
+        "ADMIN_SECRET_FILE",
+        "HTTP_CLIENT_EGRESS_PROXY_URL",
+    }
+)
+CONFIG_ENV_CALL_RE = re.compile(r"""\.(?:env|env_number|secret_file|cluster_peer)\s*\(\s*["']([^"']+)["']""")
 
 WEBSOCKET_RE = re.compile(r"\bhttp\.websocket\b")
 WEBSOCKET_ALLOWED_PREFIXES = ("server/gate/src/",)
@@ -422,6 +432,20 @@ def check_rendered_compose_json(
                     )
 
 
+def check_config_env_allowlist(rel_repo: str, raw_text: str, errors: list[str]) -> None:
+    """校验配置层仅读取白名单内的环境变量（ID、地址与密码文件路径）。"""
+    raw_lines = raw_text.splitlines()
+    code_text = strip_lua_comments(raw_text)
+    for match in CONFIG_ENV_CALL_RE.finditer(code_text):
+        env_name = match.group(1)
+        if env_name not in CONFIG_ENV_ALLOWLIST:
+            lineno = code_text.count("\n", 0, match.start()) + 1
+            raw_line = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else ""
+            errors.append(
+                f"配置层禁止新增白名单外环境变量 {env_name!r}（仅允许 ID、地址与密码文件路径）: {rel_repo}:{lineno}: {raw_line}"
+            )
+
+
 def check_redlines(errors: list[str]) -> int:
     roots = [GAME_SDK_ROOT / "src"] + [REPO_ROOT / "server" / node / "src" for node in GAME_NODES]
     scanned = 0
@@ -433,6 +457,19 @@ def check_redlines(errors: list[str]) -> int:
             rel_repo = rel_repo_str(lua_file)
             raw_text = lua_file.read_text(encoding="utf-8")
             check_lua_source_redlines(rel_repo, raw_text, errors)
+
+    config_files = [GAME_SDK_ROOT / "src" / "lualib" / "game" / "config.lua"]
+    for node in GAME_NODES:
+        cfg_dir = REPO_ROOT / "server" / node / "etc" / "cfg"
+        if cfg_dir.is_dir():
+            config_files.extend(sorted(cfg_dir.glob("*.lua")))
+    for cfg_file in config_files:
+        if not cfg_file.is_file():
+            continue
+        rel_repo = rel_repo_str(cfg_file)
+        if not rel_repo.startswith(("server/game_sdk/src/", "server/gate/src/", "server/game/src/")):
+            scanned += 1
+        check_config_env_allowlist(rel_repo, cfg_file.read_text(encoding="utf-8"), errors)
     return scanned
 
 

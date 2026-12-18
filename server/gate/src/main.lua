@@ -10,7 +10,5 @@ node.init(function(instance)
     alert.install()
     nodes.open(config.cluster.port)
     instance:launch("ws_gate", 1, nil, ".ws_gate")
-    if config.admin and config.admin.enabled then
-        instance:launch("admin", 1, nil, ".admin")
-    end
+    instance:launch("admin", 1, nil, ".admin")
 end)

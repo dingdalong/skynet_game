@@ -1122,7 +1122,6 @@ describe("game.inbox, game.datatable & service.admin", function()
                 cfg = {
                     node = { name = "game" },
                     admin = {
-                        enabled = true,
                         host = "127.0.0.1",
                         port = 19202,
                         secret = secret,
@@ -1242,7 +1241,7 @@ describe("game.inbox, game.datatable & service.admin", function()
                 http_server_class = FakeHttpServer,
                 cfg = {
                     node = { name = "gate" },
-                    admin = { enabled = true, host = "127.0.0.1", port = 19201 },
+                    admin = { host = "127.0.0.1", port = 19201 },
                 },
             },
         })
@@ -1367,7 +1366,6 @@ describe("game.inbox, game.datatable & service.admin", function()
                 cfg = {
                     node = { name = "game" },
                     admin = {
-                        enabled = true,
                         host = "127.0.0.1",
                         port = 19202,
                         secret = secret,
@@ -1435,7 +1433,7 @@ describe("game.inbox, game.datatable & service.admin", function()
                 end,
                 cfg = {
                     node = { name = "game" },
-                    admin = { enabled = true, host = "127.0.0.1", port = 19203, secret = nil },
+                    admin = { host = "127.0.0.1", port = 19203, secret = nil },
                 },
             },
         })

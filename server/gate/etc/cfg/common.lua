@@ -8,21 +8,20 @@ defaults.auth = defaults.auth or {}
 defaults.auth.required = false
 
 defaults.admin = defaults.admin or {}
-defaults.admin.host = defaults.admin.host or "127.0.0.1"
 defaults.admin.port = 19201
 
 defaults.cluster = {
     auth = "none",
-    bind_host = "127.0.0.1",
+    bind_host = "0.0.0.0",
     port = 19001,
     peers = {
-        game = "127.0.0.1:19002",
+        game = "game:19002",
     },
 }
 
 defaults.gate = {
     ws = {
-        host = "127.0.0.1",
+        host = "0.0.0.0",
         port = 19100,
         path = "/ws",
         trust_proxy = false,

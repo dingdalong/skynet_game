@@ -1,6 +1,6 @@
 # 系统架构与部署运维指南
 
-本手册提供 `skynet_game` 的**全景架构视图**与**从本地开发到生产上线的部署运维主线**，把代码分层、运行时链路、多机拓扑、网络边界、发版交付与日常运维串成一张地图。各子系统的设计细节与协议契约由对应专题手册维护，具体端口、默认值与环境变量以各节点 `etc/cfg/common.lua`、`schema.lua` 及 [server/makefile](../../makefile) 为唯一真源。
+本手册提供 `skynet_game` 的**全景架构视图**与**从本地开发到生产上线的部署运维主线**，把代码分层、运行时链路、多机拓扑、网络边界、发版交付与日常运维串成一张地图。各子系统的设计细节与协议契约由对应专题手册维护，具体端口与默认值以各节点 `etc/cfg/common.lua` 为准，环境变量以 [game/config.lua](../src/lualib/game/config.lua)、[game/etc/cfg/schema.lua](../../game/etc/cfg/schema.lua) 及 [server/makefile](../../makefile) 为唯一真源。
 
 ---
 
@@ -118,7 +118,7 @@ flowchart LR
 
 ### 2. 网络分区与端口暴露红线
 
-具体默认端口号与可覆盖环境变量以 [gate/etc/cfg/schema.lua](../../gate/etc/cfg/schema.lua)、[game/etc/cfg/schema.lua](../../game/etc/cfg/schema.lua) 及监控 compose 文件为准，部署时严守以下暴露面分区：
+具体默认端口号见 [gate/etc/cfg/common.lua](../../gate/etc/cfg/common.lua) 与 [game/etc/cfg/common.lua](../../game/etc/cfg/common.lua)，可覆盖环境变量见 [game/config.lua](../src/lualib/game/config.lua)、[game/etc/cfg/schema.lua](../../game/etc/cfg/schema.lua) 及监控 compose 文件，部署时严守以下暴露面分区：
 
 | 端口 / 端点 | 所属组件 | 允许暴露范围 | 安全约束 |
 | --- | --- | --- | --- |
@@ -170,7 +170,7 @@ flowchart LR
 ### 1. 启停顺序与依赖
 
 - **启动顺序**：基础设施（`MongoDB`、`Redis`、可选出站代理 `Sidecar`）就绪 → 启动 `game` 节点（等待 `/healthz` 就绪，期间完成索引预建、配表校验与 Redis 连通性检查）→ 启动 `gate` 节点（等待 `/healthz` 就绪并开放客户端接入）。监控中心与各机 `Alloy` 独立启停，不阻塞游戏服启动。
-- **优雅停服顺序**：先向 `gate` 触发优雅停服（截断新接入并通知断线），待 `gate` 退出后再向 `game` 触发优雅停服；标准入口为 `sh server/deploy/run.sh <环境> stop`（底座 `entrypoint.sh` 将 `SIGTERM`/`SIGINT` 翻译为 `control_dir/skynet-stop` 并等待优雅退出，绝不强杀；非容器场景亦可直接写 `skynet-stop` 或调用 `skynet_base/deploy/console.sh stop`）。
+- **优雅停服顺序**：先向 `gate` 触发优雅停服（截断新接入并通知断线），待 `gate` 退出后再向 `game` 触发优雅停服；标准入口为 `sh server/deploy/run.sh <环境> stop`（底座 `entrypoint.sh` 将 `SIGTERM`/`SIGINT` 翻译为 `control_dir/skynet-stop` 并等待优雅退出，绝不强杀）。
 - **节点内服务关服逆序**：底座 `Node` 严格按启动逆序关闭服务（见 [gate/src/main.lua](../../gate/src/main.lua) 与 [game/src/main.lua](../../game/src/main.lua)）：
   - `gate`：`.admin` → `.ws_gate` → `.alert`；
   - `game`：`.admin` → `.login` → `.agent_1..N`（玩家增量交接落库）→ `.http_client` → `.mail` → `.uuid_mgr` → `.redis` → `.database`（等待全部待写排空，DB 暂不可用时保持等待并告警，绝不超时丢档）→ `.alert`。

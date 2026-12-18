@@ -9,10 +9,10 @@ defaults.redis = loader.redis()
 
 defaults.cluster = {
     auth = "none",
-    bind_host = "127.0.0.1",
+    bind_host = "0.0.0.0",
     port = 19002,
     peers = {
-        gate = "127.0.0.1:19001",
+        gate = "gate:19001",
     },
 }
 
@@ -24,7 +24,6 @@ defaults.auth = defaults.auth or {}
 defaults.auth.required = true
 
 defaults.admin = defaults.admin or {}
-defaults.admin.host = defaults.admin.host or "127.0.0.1"
 defaults.admin.port = 19202
 
 defaults.game = {

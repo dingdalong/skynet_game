@@ -17,7 +17,7 @@ flowchart LR
     GM["外部 GM / 运维（内网 HMAC）"] -- "POST /gm/:cmd" --> GAME
 ```
 
-> 完整运行时架构、多机生产拓扑、端口暴露红线、启停顺序与发版/离线交付流程见 **[系统架构与部署运维指南](server/game_sdk/docs/architecture-and-deployment.md)**。默认端口与环境变量真源见 [gate/etc/cfg/common.lua](server/gate/etc/cfg/common.lua)（[schema.lua](server/gate/etc/cfg/schema.lua)）与 [game/etc/cfg/common.lua](server/game/etc/cfg/common.lua)（[schema.lua](server/game/etc/cfg/schema.lua)）。
+> 完整运行时架构、多机生产拓扑、端口暴露红线、启停顺序与发版/离线交付流程见 **[系统架构与部署运维指南](server/game_sdk/docs/architecture-and-deployment.md)**。默认端口见 [gate/etc/cfg/common.lua](server/gate/etc/cfg/common.lua) 与 [game/etc/cfg/common.lua](server/game/etc/cfg/common.lua)，环境变量真源见 [game/config.lua](server/game_sdk/src/lualib/game/config.lua) 与 [game/etc/cfg/schema.lua](server/game/etc/cfg/schema.lua)。
 
 ## 文档导航
 

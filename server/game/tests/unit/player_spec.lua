@@ -1237,32 +1237,6 @@ message BadData {
         assert.is_true(writes[1]["$set"]["data.flags.touched"])
     end)
 
-    it("game schema.env 支持 GAME_REPLAY_RING_SIZE 与 GAME_REPLAY_RING_MAX_BYTES 环境变量覆盖", function()
-        local schema = require("etc.cfg.schema")
-        local vars = {
-            GAME_REPLAY_RING_SIZE = "3",
-            GAME_REPLAY_RING_MAX_BYTES = "4096",
-        }
-        local fake_loader = {
-            mongo_database_env = function()
-                return nil
-            end,
-            env = function(k)
-                return vars[k]
-            end,
-            env_number = function(k)
-                local raw = vars[k]
-                return raw and (tonumber(raw) or raw) or nil
-            end,
-            cluster_peer = function()
-                return nil
-            end,
-        }
-        local env = schema.env(fake_loader)
-        assert.are.equal(3, env.game.replay_ring_size)
-        assert.are.equal(4096, env.game.replay_ring_max_bytes)
-    end)
-
     it("认领后存档前崩溃绝不重发且可被 list_stuck 发现；队外 mark_done 并发新增 claimed 条目不丢失", function()
         local docs = {
             ["op-crash"] = {

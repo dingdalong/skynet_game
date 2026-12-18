@@ -75,25 +75,33 @@ start_nodes() {
     slot=${12:-1}
     mkdir -p "$ctrl_game" "$ctrl_gate"
 
+    cat >"$ctrl_game/override.lua" <<EOF
+return {
+    runtime = { env = "dev" },
+    auth = { mode = "hmac" },
+    data = { dir = "$data_dir" },
+    admin = { host = "127.0.0.1", port = $game_admin_port },
+    cluster = {
+        bind_host = "127.0.0.1",
+        port = $game_cluster_port,
+        peers = { gate = "127.0.0.1:$gate_cluster_port" },
+    },
+}
+EOF
+
     (
         cd "$server_dir/game"
-        export GAME_ENV="dev"
+        export SKYNET_CFG_OVERRIDE="$ctrl_game/override.lua"
         export AREA_ID="$area_id"
         export SERVER_ID="$server_id"
         export NODE_CONTROL_DIR="$ctrl_game"
-        export DATA_DIR="$data_dir"
         export MONGO_HOST="${MONGO_HOST:-127.0.0.1}"
         export MONGO_PORT="${MONGO_PORT:-27017}"
         export MONGO_ROOT_PASSWORD_FILE="$password_file"
         export REDIS_HOST="${REDIS_HOST:-127.0.0.1}"
         export REDIS_PORT="${REDIS_PORT:-6379}"
-        export AUTH_MODE="hmac"
         export AUTH_SECRET_FILE="$auth_secret_file"
         export ADMIN_SECRET_FILE="$admin_secret_file"
-        export GAME_ADMIN_PORT="$game_admin_port"
-        export CLUSTER_BIND_HOST="127.0.0.1"
-        export GAME_CLUSTER_PORT="$game_cluster_port"
-        export GATE_ADDR="127.0.0.1:$gate_cluster_port"
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$game_log" 2>&1 &
     if [ "$slot" = "2" ]; then
@@ -104,20 +112,27 @@ start_nodes() {
         wait_ready "$game_pid" "$ctrl_game/skynet-ready"
     fi
 
+    cat >"$ctrl_gate/override.lua" <<EOF
+return {
+    runtime = { env = "dev" },
+    admin = { host = "127.0.0.1", port = $gate_admin_port },
+    cluster = {
+        bind_host = "127.0.0.1",
+        port = $gate_cluster_port,
+        peers = { game = "127.0.0.1:$game_cluster_port" },
+    },
+    gate = {
+        ws = { host = "127.0.0.1", port = $gate_ws_port, path = "/ws" },
+    },
+}
+EOF
+
     (
         cd "$server_dir/gate"
-        export GAME_ENV="dev"
+        export SKYNET_CFG_OVERRIDE="$ctrl_gate/override.lua"
         export AREA_ID="$area_id"
         export SERVER_ID="$server_id"
         export NODE_CONTROL_DIR="$ctrl_gate"
-        export ADMIN_SECRET_FILE="$admin_secret_file"
-        export GATE_ADMIN_PORT="$gate_admin_port"
-        export CLUSTER_BIND_HOST="127.0.0.1"
-        export GATE_CLUSTER_PORT="$gate_cluster_port"
-        export GAME_ADDR="127.0.0.1:$game_cluster_port"
-        export GATE_WS_HOST="127.0.0.1"
-        export GATE_WS_PORT="$gate_ws_port"
-        export GATE_WS_PATH="/ws"
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$gate_log" 2>&1 &
     if [ "$slot" = "2" ]; then

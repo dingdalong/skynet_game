@@ -18,7 +18,7 @@
 
 ## 一、`admin` HTTP 服务与暴露边界
 
-- **仅内网或回环暴露**：每个节点启动独立 `.admin` 服务，默认仅绑定回环地址；**只有 `game` 的 admin 端口可以映射，只在 [gm-port.yaml](../../deploy/stacks/gm-port.yaml) 里写，绑内网 IP，由安全组只放行 GM 后台**，`gate` 的 admin 端口严禁映射（端口红线详见 [architecture-and-deployment.md](architecture-and-deployment.md)）。`gate` 仅挂载 `GET /healthz` 与 `GET /metrics`；`game` 额外挂载签名 `POST /gm/:command` 并转发至 `.login:gm_execute`。
+- **仅容器内网或受控私网暴露**：每个节点启动独立 `.admin` 服务，容器内默认监听 `0.0.0.0`（仅容器内网可达，供同机采集器经容器内网抓取）；**只有 `game` 的 admin 端口可以映射，只在 [gm-port.yaml](../../deploy/stacks/gm-port.yaml) 里写，绑内网 IP，由安全组只放行 GM 后台**，`gate` 的 admin 端口严禁映射（端口红线详见 [architecture-and-deployment.md](architecture-and-deployment.md)）。`gate` 仅挂载 `GET /healthz` 与 `GET /metrics`；`game` 额外挂载签名 `POST /gm/:command` 并转发至 `.login:gm_execute`。
 - **入站请求体保护**：底层复用了底座 `helper.http_server` 与 Skynet 原生 `httpd.read_request` 的接收期请求体大小限制（超限直接返回 `413`）及读超时保护，GM 接口仅接受 JSON Object 或空体。具体 HTTP 状态码映射以 [admin/init.lua](../src/service/admin/init.lua) 为准。
 
 ---

@@ -44,9 +44,8 @@ local VALID_AUTH_MODES = {
 ---@field client_enabled boolean
 
 ---@class game.AdminConfig
----@field enabled boolean
 ---@field host string
----@field port integer?
+---@field port integer
 ---@field secret string?
 ---@field max_body_bytes integer
 ---@field read_timeout_sec number
@@ -309,24 +308,6 @@ function GameConfig.version_at_least(client_version, min_version)
     return true
 end
 
----解析布尔环境变量（支持 `true`/`1`/`false`/`0`，大小写不敏感；非法值原样返回交由校验报错）。
----@param name string
----@return boolean|string|nil
-function GameConfig.env_boolean(name)
-    local raw = Loader.env(name)
-    if raw == nil then
-        return nil
-    end
-    local lower = raw:lower()
-    if lower == "true" or lower == "1" then
-        return true
-    end
-    if lower == "false" or lower == "0" then
-        return false
-    end
-    return raw
-end
-
 ---读取游戏服通用默认配置（在底座默认段之上补充游戏领域公共段）。
 ---@return table
 function GameConfig.defaults()
@@ -369,8 +350,7 @@ function GameConfig.defaults()
         client_enabled = false,
     }
     defaults.admin = {
-        enabled = true,
-        host = "127.0.0.1",
+        host = "0.0.0.0",
         port = nil,
         secret = nil,
         max_body_bytes = 1048576,
@@ -388,20 +368,10 @@ function GameConfig.defaults()
     return defaults
 end
 
----读取游戏领域公共环境变量覆盖。
+---读取游戏领域公共环境变量覆盖（仅允许大区/服 ID、密钥文件路径与出口代理地址）。
 ---@return table
 function GameConfig.game_env()
     local env = {}
-
-    local game_env = Loader.env("GAME_ENV")
-    if game_env ~= nil then
-        env.runtime = { env = game_env }
-    end
-
-    local node_name = Loader.env("NODE_NAME")
-    if node_name ~= nil then
-        env.node = { name = node_name }
-    end
 
     local raw_area = Loader.env("AREA_ID")
     local raw_server = Loader.env("SERVER_ID")
@@ -414,46 +384,24 @@ function GameConfig.game_env()
         }
     end
 
-    local data_dir = Loader.env("DATA_DIR")
-    if data_dir ~= nil then
-        env.data = { dir = data_dir }
-    end
-
-    local auth_mode = Loader.env("AUTH_MODE")
     local auth_secret = Loader.secret_file("AUTH_SECRET_FILE", { field = "auth.secret" })
-    if auth_mode ~= nil or auth_secret ~= nil then
+    if auth_secret ~= nil then
         env.auth = {
-            mode = auth_mode,
             secret = auth_secret,
         }
     end
 
-    local gm_client_enabled = GameConfig.env_boolean("GM_CLIENT_ENABLED")
-    if gm_client_enabled ~= nil then
-        env.gm = { client_enabled = gm_client_enabled }
-    end
-
-    local admin_enabled = GameConfig.env_boolean("ADMIN_ENABLED")
-    local admin_host = Loader.env("ADMIN_HOST")
-    local admin_port = Loader.env_number("ADMIN_PORT")
     local admin_secret = Loader.secret_file("ADMIN_SECRET_FILE", { field = "admin.secret" })
-    if admin_enabled ~= nil or admin_host ~= nil or admin_port ~= nil or admin_secret ~= nil then
+    if admin_secret ~= nil then
         env.admin = {
-            enabled = admin_enabled,
-            host = admin_host,
-            port = admin_port,
             secret = admin_secret,
         }
     end
 
     local hc_proxy = Loader.env("HTTP_CLIENT_EGRESS_PROXY_URL")
-    local hc_max_conc = Loader.env_number("HTTP_CLIENT_MAX_CONCURRENCY")
-    local hc_timeout = Loader.env_number("HTTP_CLIENT_TIMEOUT_SEC")
-    if hc_proxy ~= nil or hc_max_conc ~= nil or hc_timeout ~= nil then
+    if hc_proxy ~= nil then
         env.http_client = {
             egress_proxy_url = hc_proxy,
-            max_concurrency = hc_max_conc,
-            default_timeout_sec = hc_timeout,
         }
     end
 
@@ -535,21 +483,8 @@ end
 
 ---@param admin table
 local function validate_admin(admin)
-    if admin.enabled == nil then
-        admin.enabled = true
-    else
-        Loader.boolean_field(admin.enabled, "admin.enabled")
-    end
-    if admin.host == nil then
-        admin.host = "127.0.0.1"
-    else
-        Loader.string_field(admin.host, "admin.host")
-    end
-    if admin.enabled then
-        Loader.integer_field(admin.port, "admin.port", 1, 65535)
-    elseif admin.port ~= nil then
-        Loader.integer_field(admin.port, "admin.port", 0, 65535)
-    end
+    Loader.string_field(admin.host, "admin.host")
+    Loader.integer_field(admin.port, "admin.port", 1, 65535)
     if admin.secret ~= nil then
         Loader.string_field(admin.secret, "admin.secret")
     end
@@ -669,9 +604,7 @@ function GameConfig.validate_game(config)
     if config.auth ~= nil then
         validate_auth(Loader.table_field(config.auth, "auth"), env_name)
     end
-    if config.admin ~= nil then
-        validate_admin(Loader.table_field(config.admin, "admin"))
-    end
+    validate_admin(Loader.table_field(config.admin, "admin"))
     if config.http_client ~= nil then
         validate_http_client(Loader.table_field(config.http_client, "http_client"), env_name)
     end

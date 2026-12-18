@@ -56,7 +56,8 @@ describe("game_sdk", function()
         assert.are.equal(0, defaults.calendar.reset_offset_sec)
         assert.are.equal("hmac", defaults.auth.mode)
         assert.is_false(defaults.gm.client_enabled)
-        assert.are.equal("127.0.0.1", defaults.admin.host)
+        assert.are.equal("0.0.0.0", defaults.admin.host)
+        assert.is_nil(defaults.admin.enabled)
         assert.are.equal(500, defaults.admin.metrics_timeout_ticks)
 
         -- 缺少 server.area_id 或 server.server_id（或非法值）必须 fail-fast
@@ -165,11 +166,30 @@ describe("game_sdk", function()
             game_config.build(defaults, {
                 server = { area_id = 1, server_id = 1 },
                 auth = { required = false },
-                admin = { enabled = true, port = nil },
+                admin = { port = nil },
             })
         end, "admin.port")
 
-        -- DATA_DIR / AREA_ID / SERVER_ID 环境变量覆盖并自动推导库名与前缀，拒绝无效根路径
+        assert.error_matches(function()
+            local no_host = table.deep_copy(defaults)
+            no_host.admin.host = nil
+            game_config.build(no_host, {
+                server = { area_id = 1, server_id = 1 },
+                auth = { required = false },
+                admin = { port = 19201 },
+            })
+        end, "admin.host")
+
+        assert.error_matches(function()
+            local no_admin = table.deep_copy(defaults)
+            no_admin.admin = nil
+            game_config.build(no_admin, {
+                server = { area_id = 1, server_id = 1 },
+                auth = { required = false },
+            })
+        end, "admin")
+
+        -- game_env 读取 ID、密钥文件路径与出口代理地址并自动推导库名与前缀
         local Loader = require("config.loader")
         local orig_env = Loader.env
         local orig_secret_file = Loader.secret_file
@@ -180,29 +200,27 @@ describe("game_sdk", function()
         local fake_env = {
             AREA_ID = "8",
             SERVER_ID = "2",
-            DATA_DIR = "/tmp/skynet_game_data///",
-            NODE_NAME = "game",
             HTTP_CLIENT_EGRESS_PROXY_URL = "http://127.0.0.1:18080/proxy",
-            HTTP_CLIENT_MAX_CONCURRENCY = "64",
-            HTTP_CLIENT_TIMEOUT_SEC = "8",
+        }
+        local fake_secrets = {
+            AUTH_SECRET_FILE = "env-auth-secret",
+            ADMIN_SECRET_FILE = "env-admin-secret",
         }
         Loader.env = function(key)
             return fake_env[key]
         end
-        Loader.secret_file = function()
-            return nil
+        Loader.secret_file = function(key)
+            return fake_secrets[key]
         end
         local parsed_game_env = game_config.game_env()
         assert.are.same({ area_id = 8, server_id = 2 }, parsed_game_env.server)
-        assert.are.same({ dir = "/tmp/skynet_game_data///" }, parsed_game_env.data)
-        assert.are.same({
-            egress_proxy_url = "http://127.0.0.1:18080/proxy",
-            max_concurrency = 64,
-            default_timeout_sec = 8,
-        }, parsed_game_env.http_client)
+        assert.are.same({ secret = "env-auth-secret" }, parsed_game_env.auth)
+        assert.are.same({ secret = "env-admin-secret" }, parsed_game_env.admin)
+        assert.are.same({ egress_proxy_url = "http://127.0.0.1:18080/proxy" }, parsed_game_env.http_client)
         local overridden_data = game_config.build(defaults, {
             database = game_config.mongo_database(),
             redis = game_config.redis(),
+            data = { dir = "/tmp/skynet_game_data///" },
             auth = { required = false },
             admin = { port = 19202 },
         }, nil, parsed_game_env)
@@ -212,8 +230,6 @@ describe("game_sdk", function()
         assert.are.equal("skynet_game_8:", overridden_data.redis.key_prefix)
         assert.are.equal("/tmp/skynet_game_data", overridden_data.data.dir)
         assert.are.equal("http://127.0.0.1:18080/proxy", overridden_data.http_client.egress_proxy_url)
-        assert.are.equal(64, overridden_data.http_client.max_concurrency)
-        assert.are.equal(8, overridden_data.http_client.default_timeout_sec)
 
         -- 严格拒绝 AREA_ID / SERVER_ID 小数、科学计数法、前导零与 Lua 浮点，防止库名与 Compose 清库错位
         for _, bad_val in ipairs({ "1.0", "1e2", "01", "0x10", "0", "-1" }) do

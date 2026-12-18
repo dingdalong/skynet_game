@@ -17,7 +17,6 @@ services:
         hard: 65536
     environment:
       SKYNET_CFG_OVERRIDE: /opt/skynet/server/deploy/config/${GAME_CONFIG:?缺少 GAME_CONFIG}.lua
-      SKYNET_LOG_LEVEL:
       AREA_ID: ${AREA_ID}
       SERVER_ID: ${SERVER_ID}
       MONGO_HOST: ${MONGO_HOST:?缺少 MONGO_HOST}
@@ -31,11 +30,6 @@ services:
       REDIS_PASSWORD_FILE: /run/secrets/redis.password
       AUTH_SECRET_FILE: /run/secrets/auth.secret
       ADMIN_SECRET_FILE: /run/secrets/admin.secret
-      GAME_ADMIN_HOST: 0.0.0.0
-      GAME_ADMIN_PORT: "19202"
-      CLUSTER_BIND_HOST: 0.0.0.0
-      GAME_CLUSTER_PORT: "19002"
-      GATE_ADDR: gate:19001
       SKYNET_DEBUG_CONSOLE_PORT: "18002"
       HTTP_CLIENT_EGRESS_PROXY_URL:
     secrets:
@@ -75,17 +69,8 @@ services:
         hard: 65536
     environment:
       SKYNET_CFG_OVERRIDE: /opt/skynet/server/deploy/config/${GAME_CONFIG:?缺少 GAME_CONFIG}.lua
-      SKYNET_LOG_LEVEL:
       AREA_ID: ${AREA_ID}
       SERVER_ID: ${SERVER_ID}
-      GATE_ADMIN_HOST: 0.0.0.0
-      GATE_ADMIN_PORT: "19201"
-      CLUSTER_BIND_HOST: 0.0.0.0
-      GATE_CLUSTER_PORT: "19001"
-      GAME_ADDR: game:19002
-      GATE_WS_HOST: 0.0.0.0
-      GATE_WS_PORT: "19100"
-      GATE_WS_PATH: /ws
       SKYNET_DEBUG_CONSOLE_PORT: "18001"
     ports:
       - "${GATE_WS_BIND_HOST:-127.0.0.1}:191${PORT_FIX:-00}:19100"

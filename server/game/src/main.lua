@@ -23,7 +23,5 @@ node.init(function(instance)
     instance:launch_indexed("agent", config.topology.agents_per_game)
     instance:launch("login", 1, nil, ".login")
     nodes.open(config.cluster.port)
-    if config.admin and config.admin.enabled then
-        instance:launch("admin", 1, { gm_service = ".login" }, ".admin")
-    end
+    instance:launch("admin", 1, { gm_service = ".login" }, ".admin")
 end)

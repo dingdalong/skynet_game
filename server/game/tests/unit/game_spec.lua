@@ -38,9 +38,10 @@ describe("game config and main", function()
         local schema = require("etc.cfg.schema")
 
         assert.are.equal("game", common.node.name)
+        assert.are.equal("0.0.0.0", common.cluster.bind_host)
         assert.are.equal(19002, common.cluster.port)
-        assert.are.equal("127.0.0.1:19001", common.cluster.peers.gate)
-        assert.are.equal("127.0.0.1", common.admin.host)
+        assert.are.equal("gate:19001", common.cluster.peers.gate)
+        assert.are.equal("0.0.0.0", common.admin.host)
         assert.are.equal(19202, common.admin.port)
         assert.are.equal(2, common.topology.agents_per_game)
         assert.is_true(common.auth.required)
@@ -70,7 +71,7 @@ describe("game config and main", function()
         assert.are.equal(2, cfg.server.server_id)
         assert.are.equal("skynet_game_10", cfg.database.name)
         assert.are.equal("skynet_game_10:", cfg.redis.key_prefix)
-        assert.are.equal("127.0.0.1", cfg.admin.host)
+        assert.are.equal("0.0.0.0", cfg.admin.host)
         assert.are.equal(19202, cfg.admin.port)
         assert.are.equal(2, cfg.topology.agents_per_game)
         assert.are.equal(120, cfg.game.save_jitter_sec)
@@ -159,54 +160,28 @@ describe("game config and main", function()
         end, "redis")
     end)
 
-    it("Schema.env 支持游戏节点专属环境变量覆盖", function()
+    it("Schema.env 仅保留 MongoDB 与 Redis 环境变量覆盖", function()
         local scope = Scope.new(make_loader_env({}))
         finally(function()
             scope:restore()
         end)
 
         local schema = require("etc.cfg.schema")
-        local vars = {
-            CLUSTER_BIND_HOST = "0.0.0.0",
-            GAME_CLUSTER_PORT = "29002",
-            GATE_ADDR = "10.0.0.2:29001",
-            GAME_ADMIN_HOST = "0.0.0.0",
-            GAME_ADMIN_PORT = "29202",
-            GAME_SESSION_TIMEOUT_SEC = "15",
-            GAME_SAVE_INTERVAL_SEC = "120",
-            GAME_MAX_ONLINE = "5000",
-            GAME_MIN_CLIENT_VERSION = "1.2.0",
-        }
         local fake_loader = {
             mongo_database_env = function()
-                return { host = "127.0.0.1", port = 27017, password = "pw" }
+                return { host = "10.0.0.8", port = 27017, password = "pw" }
             end,
             redis_env = function()
                 return { host = "10.0.0.9", port = 6380 }
             end,
-            env = function(k)
-                return vars[k]
-            end,
-            env_number = function(k)
-                local raw = vars[k]
-                return raw and (tonumber(raw) or raw) or nil
-            end,
-            cluster_peer = function(addr_k)
-                return vars[addr_k]
-            end,
         }
 
         local env = schema.env(fake_loader)
-        assert.are.equal("0.0.0.0", env.cluster.bind_host)
-        assert.are.equal(29002, env.cluster.port)
-        assert.are.equal("10.0.0.2:29001", env.cluster.peers.gate)
-        assert.are.equal("0.0.0.0", env.admin.host)
-        assert.are.equal(29202, env.admin.port)
-        assert.are.equal(15, env.game.session_timeout_sec)
-        assert.are.equal(120, env.game.save_interval_sec)
-        assert.are.equal(5000, env.game.max_online)
-        assert.are.equal("1.2.0", env.game.min_client_version)
+        assert.are.same({ host = "10.0.0.8", port = 27017, password = "pw" }, env.database)
         assert.are.same({ host = "10.0.0.9", port = 6380 }, env.redis)
+        assert.is_nil(env.cluster)
+        assert.is_nil(env.admin)
+        assert.is_nil(env.game)
     end)
 
     it("main.lua 按严格逆序优雅停机顺序启动全节点服务", function()
@@ -255,7 +230,7 @@ describe("game config and main", function()
                 redis = { service = "redis.base" },
                 topology = { game_nodes = { "game" }, agents_per_game = 2 },
                 cluster = { port = 19002 },
-                admin = { enabled = true, port = 19202 },
+                admin = { host = "0.0.0.0", port = 19202 },
             },
             main = false,
         })

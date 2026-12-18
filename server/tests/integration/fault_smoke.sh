@@ -91,32 +91,46 @@ start_game() {
     save_interval_override=${7:-}
     mkdir -p "$ctrl_game"
 
+    {
+        cat <<EOF
+return {
+    runtime = { env = "dev" },
+    auth = { mode = "hmac" },
+    data = { dir = "$data_dir" },
+    admin = { host = "127.0.0.1", port = 19202 },
+    cluster = {
+        bind_host = "127.0.0.1",
+        port = 19002,
+        peers = { gate = "127.0.0.1:19001" },
+    },
+    game = {
+        session_timeout_sec = $session_timeout_sec,
+        replay_ring_size = $ring_size,
+EOF
+        if [ -n "$save_interval_override" ]; then
+            printf '        save_interval_sec = %s,\n' "$save_interval_override"
+        fi
+        cat <<'EOF'
+    },
+}
+EOF
+    } >"$ctrl_game/override.lua"
+
     (
         cd "$server_dir/game"
-        export GAME_ENV="dev"
+        export SKYNET_CFG_OVERRIDE="$ctrl_game/override.lua"
         export AREA_ID="99"
         export SERVER_ID="1"
         export NODE_CONTROL_DIR="$ctrl_game"
-        export DATA_DIR="$data_dir"
         export MONGO_HOST="${MONGO_HOST:-127.0.0.1}"
         export MONGO_PORT="$mongo_port_override"
         export MONGO_ROOT_PASSWORD_FILE="$password_file"
         export REDIS_HOST="${REDIS_HOST:-127.0.0.1}"
         export REDIS_PORT="${REDIS_PORT:-6379}"
-        export AUTH_MODE="hmac"
         export AUTH_SECRET_FILE="$auth_secret_file"
         export ADMIN_SECRET_FILE="$admin_secret_file"
-        export GAME_ADMIN_PORT="19202"
-        export CLUSTER_BIND_HOST="127.0.0.1"
-        export GAME_CLUSTER_PORT="19002"
-        export GATE_ADDR="127.0.0.1:19001"
-        export GAME_SESSION_TIMEOUT_SEC="$session_timeout_sec"
-        export GAME_REPLAY_RING_SIZE="$ring_size"
         if [ -n "$debug_console_port" ]; then
             export SKYNET_DEBUG_CONSOLE_PORT="$debug_console_port"
-        fi
-        if [ -n "$save_interval_override" ]; then
-            export GAME_SAVE_INTERVAL_SEC="$save_interval_override"
         fi
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$game_log" 2>&1 &
@@ -136,27 +150,40 @@ start_gate() {
     login_timeout=${9:-10}
     mkdir -p "$ctrl_gate"
 
+    cat >"$ctrl_gate/override.lua" <<EOF
+return {
+    runtime = { env = "dev" },
+    admin = { host = "127.0.0.1", port = 19201 },
+    cluster = {
+        bind_host = "127.0.0.1",
+        port = 19001,
+        peers = { game = "127.0.0.1:19002" },
+    },
+    gate = {
+        ws = {
+            host = "127.0.0.1",
+            port = 19100,
+            path = "/ws",
+            max_connections = $max_conns,
+            max_frame_bytes = $max_frame,
+            rate_capacity = $rate_cap,
+            rate_per_sec = $rate_sec,
+            login_timeout_sec = $login_timeout,
+        },
+        liveness = {
+            ping_interval_sec = $ping_interval,
+            fail_threshold = $fail_threshold,
+        },
+    },
+}
+EOF
+
     (
         cd "$server_dir/gate"
-        export GAME_ENV="dev"
+        export SKYNET_CFG_OVERRIDE="$ctrl_gate/override.lua"
         export AREA_ID="99"
         export SERVER_ID="1"
         export NODE_CONTROL_DIR="$ctrl_gate"
-        export ADMIN_SECRET_FILE="$admin_secret_file"
-        export GATE_ADMIN_PORT="19201"
-        export CLUSTER_BIND_HOST="127.0.0.1"
-        export GATE_CLUSTER_PORT="19001"
-        export GAME_ADDR="127.0.0.1:19002"
-        export GATE_WS_HOST="127.0.0.1"
-        export GATE_WS_PORT="19100"
-        export GATE_WS_PATH="/ws"
-        export GATE_LIVENESS_PING_INTERVAL_SEC="$ping_interval"
-        export GATE_LIVENESS_FAIL_THRESHOLD="$fail_threshold"
-        export GATE_WS_MAX_CONNECTIONS="$max_conns"
-        export GATE_WS_MAX_FRAME_BYTES="$max_frame"
-        export GATE_WS_RATE_CAPACITY="$rate_cap"
-        export GATE_WS_RATE_PER_SEC="$rate_sec"
-        export GATE_WS_LOGIN_TIMEOUT_SEC="$login_timeout"
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$gate_log" 2>&1 &
     gate_pid=$!
@@ -356,7 +383,7 @@ if ! kill -0 "$game_pid" 2>/dev/null; then
     exit 1
 fi
 
-"$server_dir/skynet_base/deploy/console.sh" status 19212 >"$log_dir/game-5a-status.log"
+"$server_dir/skynet_base/3rd/skynet-console/bin/skynet-console" -p 19212 'call .main "status"' >"$log_dir/game-5a-status.log"
 grep -q '\.admin .* closed' "$log_dir/game-5a-status.log"
 grep -q '\.login .* closed' "$log_dir/game-5a-status.log"
 grep -q '\.agent_[0-9]* .* closed' "$log_dir/game-5a-status.log"

@@ -629,7 +629,7 @@ local function run_phase1(
         support.equal(stuck1_body and stuck1_body.ok, true)
         support.equal(stuck1_body.result.count, 0, "阶段 1 消费后不应存在任何滞留 claimed 或 failed 条目")
 
-        -- 13. 签名 POST /gm/reload_data（针对临时 DATA_DIR）：合法热重载生效 + 非法配置 400 原子回滚
+        -- 13. 签名 POST /gm/reload_data（针对临时配表目录）：合法热重载生效 + 非法配置 400 原子回滚
         support.write(
             demo_path,
             [[return {

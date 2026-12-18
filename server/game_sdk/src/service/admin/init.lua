@@ -326,7 +326,7 @@ function Admin:init(params)
 
     local server_cls = (self._deps and self._deps.http_server_class) or HttpServer
     self.server = server_cls:new({
-        host = admin_cfg.host or "127.0.0.1",
+        host = admin_cfg.host,
         port = admin_cfg.port,
         router = router,
         max_body_bytes = admin_cfg.max_body_bytes,

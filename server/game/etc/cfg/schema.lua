@@ -9,53 +9,9 @@ function Schema.env(loader)
         env.database = database
     end
 
-    local redis_env = loader.redis_env and loader.redis_env() or nil
+    local redis_env = loader.redis_env()
     if redis_env then
         env.redis = redis_env
-    end
-
-    local bind_host = loader.env("CLUSTER_BIND_HOST")
-    local cluster_port = loader.env_number("GAME_CLUSTER_PORT")
-    local gate_peer = loader.cluster_peer("GATE_ADDR", "GATE_CLUSTER_PORT")
-    if bind_host or cluster_port ~= nil or gate_peer then
-        env.cluster = {
-            bind_host = bind_host,
-            port = cluster_port,
-            peers = gate_peer and { gate = gate_peer } or nil,
-        }
-    end
-
-    local admin_host = loader.env("GAME_ADMIN_HOST")
-    local admin_port = loader.env_number("GAME_ADMIN_PORT")
-    if admin_host ~= nil or admin_port ~= nil then
-        env.admin = {
-            host = admin_host,
-            port = admin_port,
-        }
-    end
-
-    local session_timeout_sec = loader.env_number("GAME_SESSION_TIMEOUT_SEC")
-    local replay_ring_size = loader.env_number("GAME_REPLAY_RING_SIZE")
-    local replay_ring_max_bytes = loader.env_number("GAME_REPLAY_RING_MAX_BYTES")
-    local save_interval_sec = loader.env_number("GAME_SAVE_INTERVAL_SEC")
-    local max_online = loader.env_number("GAME_MAX_ONLINE")
-    local min_client_version = loader.env("GAME_MIN_CLIENT_VERSION")
-    if
-        session_timeout_sec ~= nil
-        or replay_ring_size ~= nil
-        or replay_ring_max_bytes ~= nil
-        or save_interval_sec ~= nil
-        or max_online ~= nil
-        or min_client_version ~= nil
-    then
-        env.game = {
-            session_timeout_sec = session_timeout_sec,
-            replay_ring_size = replay_ring_size,
-            replay_ring_max_bytes = replay_ring_max_bytes,
-            save_interval_sec = save_interval_sec,
-            max_online = max_online,
-            min_client_version = min_client_version,
-        }
     end
 
     return env
