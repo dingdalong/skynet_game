@@ -33,6 +33,7 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@class game.ServerMetaState
 ---@field open_time integer?
 ---@field boot_id string?
+---@field ready boolean
 ---@field channel table?
 ---@field channel_id integer?
 ---@field pub_channel table?
@@ -42,12 +43,16 @@ local state = (type(existing) == "table" and type(existing._state) == "table") a
     or {
         open_time = nil,
         boot_id = nil,
+        ready = false,
         channel = nil,
         channel_id = nil,
         pub_channel = nil,
         on_change = nil,
         deps = nil,
     }
+if state.ready == nil then
+    state.ready = state.channel ~= nil or state.pub_channel ~= nil or state.boot_id ~= nil
+end
 
 ---@class game.ServerMeta
 ---@field _state game.ServerMetaState
@@ -94,6 +99,11 @@ local function resolve_server_doc(opts)
         "server_meta 缺少合法的 server.server_id 配置"
     )
     return META_DOC_PREFIX .. tostring(server_id)
+end
+
+---@param action string
+local function assert_ready(action)
+    assert(state.ready == true, "game.server_meta 尚未就绪，请先执行 init 或 attach: " .. action)
 end
 
 ---配置默认依赖注入（主要供单元测试使用）。
@@ -145,6 +155,7 @@ function ServerMeta.init(opts)
     datacenter.set(DATACENTER_GROUP, DATACENTER_CHANNEL_KEY, state.pub_channel.channel)
     datacenter.set(DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY, state.open_time or 0)
     datacenter.set(DATACENTER_GROUP, DATACENTER_BOOT_ID_KEY, boot_id)
+    state.ready = true
     return state.open_time
 end
 
@@ -168,31 +179,35 @@ function ServerMeta._on_multicast(msg)
     end
 end
 
----在业务服务 `init()` 中订阅开服时间变更并初始化本地缓存。
+---在业务服务 `init()` 中订阅开服时间变更并初始化本地缓存；频道尚未初始化时直接抛错（fail-fast）。
 ---@param on_change (fun(new_open_time: integer?, prev_open_time: integer?))?
 ---@param opts game.ServerMetaOptions?
----@return boolean attached
+---@return true
 function ServerMeta.attach(on_change, opts)
     assert(on_change == nil or type(on_change) == "function", "on_change 必须是函数或 nil")
     assert(opts == nil or type(opts) == "table", "opts 必须是 table 或 nil")
 
     if state.channel ~= nil then
         state.on_change = on_change
+        state.ready = true
         return true
     end
 
     local ok_dc, datacenter = pcall(get_dep, "datacenter", "skynet.datacenter", opts)
-    if not ok_dc or type(datacenter) ~= "table" or type(datacenter.get) ~= "function" then
-        return false
-    end
+    assert(
+        ok_dc and type(datacenter) == "table" and type(datacenter.get) == "function",
+        "game.server_meta.attach 缺少合法的 datacenter 依赖: " .. tostring(not ok_dc and datacenter or "")
+    )
     local ok_ch, ch_id = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_CHANNEL_KEY)
-    if not ok_ch or ch_id == nil then
-        return false
-    end
-    local ok_ot, stored_ot = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY)
-    state.open_time = ok_ot and normalize_open_time(stored_ot) or nil
-    local ok_boot, stored_boot = pcall(datacenter.get, DATACENTER_GROUP, DATACENTER_BOOT_ID_KEY)
-    if ok_boot and type(stored_boot) == "string" and stored_boot ~= "" then
+    assert(
+        ok_ch and ch_id ~= nil,
+        "game.server_meta 尚未初始化组播通道，请先在 main 中调用 init"
+        .. (not ok_ch and (": " .. tostring(ch_id)) or "")
+    )
+    local stored_ot = datacenter.get(DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY)
+    state.open_time = normalize_open_time(stored_ot)
+    local stored_boot = datacenter.get(DATACENTER_GROUP, DATACENTER_BOOT_ID_KEY)
+    if type(stored_boot) == "string" and stored_boot ~= "" then
         state.boot_id = stored_boot
     end
 
@@ -207,6 +222,7 @@ function ServerMeta.attach(on_change, opts)
     })
     ch:subscribe()
     state.channel = ch
+    state.ready = true
     return true
 end
 
@@ -218,6 +234,7 @@ function ServerMeta.publish_local(open_time, opts)
     local prev = state.open_time
     local normalized = normalize_open_time(open_time)
     state.open_time = normalized
+    state.ready = true
     local ok_dc, datacenter = pcall(get_dep, "datacenter", "skynet.datacenter", opts)
     if ok_dc and type(datacenter) == "table" and type(datacenter.set) == "function" then
         pcall(datacenter.set, DATACENTER_GROUP, DATACENTER_OPEN_TIME_KEY, normalized or 0)
@@ -286,30 +303,34 @@ function ServerMeta.set_open_time(open_time, opts)
     return true, nil
 end
 
----返回当前缓存的开服时间戳（未设置时返回 `nil`）。
+---返回当前缓存的开服时间戳（未设置时返回 `nil`；未就绪时直接抛错）。
 ---@return integer?
 function ServerMeta.get_open_time()
+    assert_ready("get_open_time")
     return state.open_time
 end
 
----返回当前节点进程级共享启动标识（由 `main.lua` 调用 `ServerMeta.init()` 写入 `datacenter`，供 `login` 与 `agent` 同源读取）。
+---返回当前节点进程级共享启动标识（由 `main.lua` 调用 `ServerMeta.init()` 写入 `datacenter`，供 `login` 与 `agent` 同源读取；未就绪时直接抛错）。
 ---@return string?
 function ServerMeta.get_boot_id()
+    assert_ready("get_boot_id")
     return state.boot_id
 end
 
----返回服务器在指定时间（默认 `game.clock.now()`）是否已正式开服。
+---返回服务器在指定时间（默认 `game.clock.now()`）是否已正式开服（未就绪时直接抛错）。
 ---@param now integer?
 ---@return boolean
 function ServerMeta.is_opened(now)
+    assert_ready("is_opened")
     return calendar.is_opened(now or clock.now(), state.open_time)
 end
 
----返回当前开服第几天（A 方案：未设置开服时间或尚未到开服逻辑日时安全返回 `1`）。
+---返回当前开服第几天（A 方案：未设置开服时间或尚未到开服逻辑日时安全返回 `1`；未就绪时直接抛错）。
 ---@param now integer?
 ---@param cal_cfg (game.CalendarConfig|{ calendar: game.CalendarConfig? })?
 ---@return integer
 function ServerMeta.open_day(now, cal_cfg)
+    assert_ready("open_day")
     return calendar.open_day(now or clock.now(), state.open_time, cal_cfg)
 end
 
@@ -320,6 +341,7 @@ function ServerMeta.detach()
         state.channel = nil
     end
     state.on_change = nil
+    state.ready = false
 end
 
 ---彻底重置模块状态（仅供单元测试使用）。

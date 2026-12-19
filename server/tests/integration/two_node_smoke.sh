@@ -73,6 +73,8 @@ start_nodes() {
     gate_admin_port=${10:-19201}
     gate_ws_port=${11:-19100}
     slot=${12:-1}
+    game_console_port=${13:-}
+    gate_console_port=${14:-}
     mkdir -p "$ctrl_game" "$ctrl_gate"
 
     cat >"$ctrl_game/override.lua" <<EOF
@@ -102,6 +104,9 @@ EOF
         export REDIS_PORT="${REDIS_PORT:-6379}"
         export AUTH_SECRET_FILE="$auth_secret_file"
         export ADMIN_SECRET_FILE="$admin_secret_file"
+        if [ -n "$game_console_port" ]; then
+            export SKYNET_DEBUG_CONSOLE_PORT="$game_console_port"
+        fi
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$game_log" 2>&1 &
     if [ "$slot" = "2" ]; then
@@ -133,6 +138,9 @@ EOF
         export AREA_ID="$area_id"
         export SERVER_ID="$server_id"
         export NODE_CONTROL_DIR="$ctrl_gate"
+        if [ -n "$gate_console_port" ]; then
+            export SKYNET_DEBUG_CONSOLE_PORT="$gate_console_port"
+        fi
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$gate_log" 2>&1 &
     if [ "$slot" = "2" ]; then
@@ -211,15 +219,91 @@ reset_data_dir() {
     cp -R "$repo_dir/data" "$data_dir"
 }
 
+verify_preload_alert_hooks() {
+    game_console_port=$1
+    gate_console_port=$2
+    game_log=$3
+    gate_log=$4
+    console_bin="$server_dir/skynet_base/3rd/skynet-console/bin/skynet-console"
+    probe_fail="$temp_dir/preload_probe_fail.lua"
+    probe_sys="$temp_dir/preload_probe_sys.lua"
+    probe_alert="$temp_dir/preload_probe_alert.lua"
+
+    cat >"$probe_fail" <<'EOF'
+local action = assert(...)
+require("log").failure("preload_probe", action, "synthetic_alert_" .. action)
+print("OK:" .. action)
+EOF
+    cat >"$probe_sys" <<'EOF'
+assert(package.loaded["game.alert"] == nil, "system service must not load game.alert")
+assert(package.loaded["log"] == nil, "system service must not load log")
+print("SYS_CLEAN")
+EOF
+    cat >"$probe_alert" <<'EOF'
+assert(require("log").get_alert_hook() == nil, ".alert must not install alert hook on itself")
+print("ALERT_CLEAN")
+EOF
+
+    # 1. 验证 game 节点 .main / .mail / .redis 的 log.failure 均自动到达 .alert
+    for svc in .main .mail .redis; do
+        tag="game_${svc#.}"
+        out=$("$console_bin" -p "$game_console_port" "inject $svc $probe_fail $tag")
+        printf '%s\n' "$out" | grep -q "OK:$tag"
+    done
+    # 2. 验证 gate 节点 .main / .ws_gate 的 log.failure 均自动到达 .alert
+    for svc in .main .ws_gate; do
+        tag="gate_${svc#.}"
+        out=$("$console_bin" -p "$gate_console_port" "inject $svc $probe_fail $tag")
+        printf '%s\n' "$out" | grep -q "OK:$tag"
+    done
+
+    # 等待异步 skynet.send 到达 .alert 并写出 [alert] 日志
+    for pair in \
+        "$game_log:game_main" \
+        "$game_log:game_mail" \
+        "$game_log:game_redis" \
+        "$gate_log:gate_main" \
+        "$gate_log:gate_ws_gate"; do
+        target_log=${pair%%:*}
+        target_tag=${pair#*:}
+        attempt=0
+        until grep -q "\[alert\].*\"action\":\"$target_tag\"" "$target_log" 2>/dev/null; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 50 ]; then
+                printf '未收到 preload 自动告警: %s (%s)\n' "$target_tag" "$target_log" >&2
+                exit 1
+            fi
+            sleep 0.05
+        done
+    done
+
+    # 3. 验证系统服务（.launcher / datacenterd）未加载 game.alert / log，且 .alert 自身未安装告警钩子
+    for port in "$game_console_port" "$gate_console_port"; do
+        out_launcher=$("$console_bin" -p "$port" "inject .launcher $probe_sys")
+        printf '%s\n' "$out_launcher" | grep -q "SYS_CLEAN"
+        dc_addr=$("$console_bin" -p "$port" "list" | awk '/datacenterd/{print $1; exit}')
+        if [ -z "$dc_addr" ]; then
+            printf '未在 console list 中找到 datacenterd 服务 (port=%s)\n' "$port" >&2
+            exit 1
+        fi
+        out_dc=$("$console_bin" -p "$port" "inject $dc_addr $probe_sys")
+        printf '%s\n' "$out_dc" | grep -q "SYS_CLEAN"
+        out_alert=$("$console_bin" -p "$port" "inject .alert $probe_alert")
+        printf '%s\n' "$out_alert" | grep -q "ALERT_CLEAN"
+    done
+}
+
 umask 077
 printf '%s\n' "${MONGO_ROOT_PASSWORD:?缺少 MONGO_ROOT_PASSWORD}" >"$password_file"
 printf '%s\n' "$auth_secret" >"$auth_secret_file"
 printf '%s\n' "$admin_secret" >"$admin_secret_file"
 
-# Segment 1: 实时协议、鉴权、sharetable 配表、跨玩家推送、宽限重连补帧、顶号踢出、全量签名 GM、配表热重载回滚与指标校验
+# Segment 1: 实时协议、鉴权、sharetable 配表、跨玩家推送、宽限重连补帧、顶号踢出、全量签名 GM、配表热重载回滚、preload 告警钩子与指标校验
 reset_data_dir
-start_nodes "$temp_dir/ctrl-game-1" "$temp_dir/ctrl-gate-1" "$game_log_1" "$gate_log_1"
+start_nodes "$temp_dir/ctrl-game-1" "$temp_dir/ctrl-gate-1" "$game_log_1" "$gate_log_1" \
+    99 1 19002 19001 19202 19201 19100 1 19292 19291
 run_probe 1 TWO_NODE_SMOKE_PHASE1_OK
+verify_preload_alert_hooks 19292 19291 "$game_log_1" "$gate_log_1"
 stop_nodes "$temp_dir/ctrl-game-1" "$temp_dir/ctrl-gate-1" "阶段 1"
 
 # Segment 2: 优雅停机落盘 + 同 MongoDB 重启加载持久化与离线收件箱校验

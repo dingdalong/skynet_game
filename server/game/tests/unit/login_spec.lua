@@ -621,8 +621,32 @@ local function setup_login(opts)
         login = false,
     })
 
-    if opts.skip_boot_id ~= true and server_meta.get_boot_id() == nil then
-        server_meta._state.boot_id = opts.boot_id or "test-node-boot"
+    if opts.skip_boot_id ~= true and not server_meta._state.ready then
+        local meta_dc = {
+            ["game:server_meta_channel"] = 1,
+            ["game:server_meta_open_time"] = 0,
+            ["game:node_boot_id"] = opts.boot_id or "test-node-boot",
+        }
+        server_meta.set_deps({
+            datacenter = {
+                set = function(g, k, v)
+                    meta_dc[g .. ":" .. k] = v
+                end,
+                get = function(g, k)
+                    return meta_dc[g .. ":" .. k]
+                end,
+            },
+            multicast = {
+                new = function(o)
+                    return {
+                        channel = (o and o.channel) or 1,
+                        subscribe = function() end,
+                        unsubscribe = function() end,
+                        publish = function() end,
+                    }
+                end,
+            },
+        })
     end
 
     local Login = require("login")
@@ -2054,6 +2078,7 @@ describe("login service", function()
 
     it("Login 复用 server_meta 节点级 boot_id，向 agent 透传 topology_hash 并回传 agent 的 game_boot", function()
         server_meta.reset()
+        local meta_dc = {}
         server_meta.set_deps({
             rpc = {
                 call = function()
@@ -2061,14 +2086,21 @@ describe("login service", function()
                 end,
             },
             datacenter = {
-                set = function() end,
-                get = function()
-                    return nil
+                set = function(g, k, v)
+                    meta_dc[g .. ":" .. k] = v
+                end,
+                get = function(g, k)
+                    return meta_dc[g .. ":" .. k]
                 end,
             },
             multicast = {
-                new = function()
-                    return { channel = 1, subscribe = function() end, unsubscribe = function() end }
+                new = function(o)
+                    return {
+                        channel = (o and o.channel) or 1,
+                        subscribe = function() end,
+                        unsubscribe = function() end,
+                        publish = function() end,
+                    }
                 end,
             },
         })

@@ -413,7 +413,6 @@ end
 
 function Database:init()
     Base.init(self)
-    alert.install()
 
     local cfg = require("etc.cfg")
     self.enforce_known_collections = type(cfg) == "table"

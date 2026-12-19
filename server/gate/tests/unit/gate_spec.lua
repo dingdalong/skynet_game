@@ -1693,11 +1693,6 @@ describe("gate node", function()
                     events[#events + 1] = "protobuf.load:" .. dir
                 end,
             },
-            ["game.alert"] = {
-                install = function()
-                    events[#events + 1] = "alert.install"
-                end,
-            },
             ["network.nodes"] = {
                 open = function(port)
                     events[#events + 1] = "nodes.open:" .. tostring(port)
@@ -1713,7 +1708,6 @@ describe("gate node", function()
         assert.are.same({
             "protobuf.load:../../proto",
             "launch:alert:1:.alert",
-            "alert.install",
             "nodes.open:19001",
             "launch:ws_gate:1:.ws_gate",
             "launch:admin:1:.admin",

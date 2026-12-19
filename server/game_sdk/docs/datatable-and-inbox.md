@@ -22,14 +22,14 @@
 flowchart LR
     MAIN["game/main.lua"] -- "1. load_dir()" --> ST["skynet.sharetable"]
     MAIN -- "2. 创建组播并登记频道" --> DC["skynet.datacenter"]
-    SVC["login / agent_1..N"] -- "3. init(): datatable.attach()" --> MC["skynet.multicast 订阅"]
+    SVC["业务服务（首次 get 自动订阅，agent 显式 attach 挂回调）"] -- "3. 订阅热更频道" --> MC["skynet.multicast 订阅"]
     GM["POST /gm/reload_data"] -- "4. datatable.reload()" --> ST
     GM -- "5. publish({ names })" --> MC
     MC -- "6. state.cache[name] = nil" --> SVC
     SVC -- "7. 下次 get(name) 按需 query" --> ST
 ```
 
-所有消费配表的服务在 `init()` 中调用 `datatable.attach()` 订阅变更频道，在 `close()` 中调用 `datatable.detach()` 退订并清理本地缓存。
+业务服务首次调用 `datatable.get()` 且 `datacenter` 已有频道时自动完成组播订阅（并发协程等待首个订阅结束再查表，避免漏掉热更通知），需要自定义重载回调的服务（如 `agent`）照旧在 `init()` 中显式调用 `datatable.attach(cb)`；服务在 `close()` 中调用 `datatable.detach()` 退订并清理本地缓存（退订后不再自动重订）。
 
 ### 1.2 为什么用 `io.open + load` 而非 `loadfile`
 

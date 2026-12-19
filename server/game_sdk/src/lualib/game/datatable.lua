@@ -13,6 +13,7 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@field multicast table?
 ---@field datacenter table?
 ---@field lfs table?
+---@field skynet table?
 ---@field datacheck (fun(name: string): (fun(data: table, get_table?: fun(other: string): table): any, any)?)?
 ---@field queue (fun(): fun(fn: function, ...): ...)?
 
@@ -31,6 +32,9 @@ local existing = (type(modname) == "string" and package.loaded[modname]) or pack
 ---@field table_names table<string, boolean>
 ---@field deps_by_table table<string, table<string, boolean>> 记录每张表在 datacheck 中调用 get_table 依赖过的上游表名
 ---@field reload_queue (fun(fn: function, ...): ...)?
+---@field detached boolean
+---@field attaching boolean
+---@field attach_waiters thread[]
 local state = (type(existing) == "table" and type(existing._state) == "table") and existing._state
     or {
         cache = {},
@@ -43,6 +47,9 @@ local state = (type(existing) == "table" and type(existing._state) == "table") a
         table_names = {},
         deps_by_table = {},
         reload_queue = nil,
+        detached = false,
+        attaching = false,
+        attach_waiters = {},
     }
 if type(state.versions) ~= "table" then
     state.versions = {}
@@ -50,6 +57,32 @@ end
 if type(state.deps_by_table) ~= "table" then
     state.deps_by_table = {}
 end
+if state.detached == nil then
+    state.detached = false
+end
+if state.attaching == nil then
+    state.attaching = false
+end
+if type(state.attach_waiters) ~= "table" then
+    state.attach_waiters = {}
+end
+
+local ATTACH_GUARD_MT = {
+    __close = function(guard)
+        local st = guard.state
+        if st.attaching then
+            st.attaching = false
+            local waiters = st.attach_waiters
+            st.attach_waiters = {}
+            local skynet_mod = guard.skynet
+            if skynet_mod ~= nil and type(skynet_mod.wakeup) == "function" then
+                for i = 1, #waiters do
+                    skynet_mod.wakeup(waiters[i])
+                end
+            end
+        end
+    end,
+}
 
 ---@class game.DataTable
 ---@field _state game.DataTableState
@@ -784,7 +817,108 @@ function DataTable._on_multicast(msg)
     end
 end
 
----在业务服务 `init()` 中接入配表重载组播通道，支持注册可选重载回调。
+---@param opts game.DataTableOptions?
+---@return table?
+local function get_skynet_for_wait(opts)
+    local skynet_mod = (opts and opts.deps and opts.deps.skynet)
+        or (state.deps and state.deps.skynet)
+        or package.loaded["skynet"]
+    if type(skynet_mod) == "table" and type(skynet_mod.wait) == "function" and type(skynet_mod.wakeup) == "function" then
+        return skynet_mod
+    end
+    return nil
+end
+
+---@param opts game.DataTableOptions?
+---@return table? datacenter
+---@return table? multicast
+local function resolve_auto_attach_deps(opts)
+    local has_injected = (opts and opts.deps ~= nil) or state.deps ~= nil
+    local dc = (opts and opts.deps and opts.deps.datacenter) or (state.deps and state.deps.datacenter)
+    local mc = (opts and opts.deps and opts.deps.multicast) or (state.deps and state.deps.multicast)
+    if dc ~= nil and mc ~= nil then
+        return dc, mc
+    end
+    if has_injected then
+        -- 只注入了 sharetable 等部分依赖的单测不触发自动订阅，避免尝试加载真实 Skynet 模块。
+        return nil, nil
+    end
+    if package.loaded["skynet"] == nil then
+        return nil, nil
+    end
+    local ok_dc, real_dc = pcall(require, "skynet.datacenter")
+    local ok_mc, real_mc = pcall(require, "skynet.multicast")
+    if ok_dc and ok_mc and type(real_dc) == "table" and type(real_mc) == "table" then
+        return real_dc, real_mc
+    end
+    return nil, nil
+end
+
+---@param skynet_mod table?
+---@return boolean waited_done
+local function wait_while_attaching(skynet_mod)
+    while state.attaching do
+        if skynet_mod == nil then
+            return false
+        end
+        local co = coroutine.running()
+        state.attach_waiters[#state.attach_waiters + 1] = co
+        skynet_mod.wait(co)
+    end
+    return true
+end
+
+---在首次 `get()` 尚未订阅且未显式 `detach()` 时，仅当 `datacenter` 已发布频道时自动订阅（并发协程等待首个订阅完成）。
+---@param opts game.DataTableOptions?
+local function try_auto_attach(opts)
+    if state.channel ~= nil or state.detached then
+        return
+    end
+    local datacenter, multicast = resolve_auto_attach_deps(opts)
+    if datacenter == nil or multicast == nil then
+        return
+    end
+
+    local skynet_mod = get_skynet_for_wait(opts)
+    if not wait_while_attaching(skynet_mod) then
+        return
+    end
+    if state.channel ~= nil or state.detached then
+        return
+    end
+
+    state.attaching = true
+    local _attach_guard <close> = setmetatable({
+        state = state,
+        skynet = skynet_mod,
+    }, ATTACH_GUARD_MT)
+    local _ = _attach_guard
+
+    local ch_id = datacenter.get(DATACENTER_GROUP, DATACENTER_KEY)
+    if ch_id == nil then
+        -- 例如 main 起服 load_dir 校验阶段尚未发布频道，放行给后续 sharetable.query 报出真实缺表错误。
+        return
+    end
+    if state.channel ~= nil or state.detached then
+        return
+    end
+
+    state.channel_id = ch_id
+    local ch = multicast.new({
+        channel = ch_id,
+        dispatch = function(_self, _source, msg)
+            DataTable._on_multicast(msg)
+        end,
+    })
+    ch:subscribe()
+    if state.detached then
+        pcall(ch.unsubscribe, ch)
+        return
+    end
+    state.channel = ch
+end
+
+---在业务服务 `init()` 中接入配表重载组播通道，支持注册可选重载回调（无回调需求的服务由首次 `get()` 自动订阅）。
 ---@param on_reload (fun(names: string[]))?
 ---@param opts game.DataTableOptions?
 ---@return true
@@ -792,15 +926,34 @@ function DataTable.attach(on_reload, opts)
     assert(on_reload == nil or type(on_reload) == "function", "on_reload 必须是函数或 nil")
     assert(opts == nil or type(opts) == "table", "opts 必须是 table 或 nil")
 
+    state.detached = false
+    local skynet_mod = get_skynet_for_wait(opts)
+    wait_while_attaching(skynet_mod)
+
     if state.channel ~= nil then
         state.on_reload = on_reload
         return true
     end
 
+    state.attaching = true
+    local _attach_guard <close> = setmetatable({
+        state = state,
+        skynet = skynet_mod,
+    }, ATTACH_GUARD_MT)
+    local _ = _attach_guard
+
     local multicast = get_dep("multicast", "skynet.multicast", opts)
     local datacenter = get_dep("datacenter", "skynet.datacenter", opts)
     local ch_id = datacenter.get(DATACENTER_GROUP, DATACENTER_KEY)
     assert(ch_id ~= nil, "game.datatable 尚未初始化组播通道，请先在 main 中调用 load_dir")
+
+    if state.channel ~= nil then
+        state.on_reload = on_reload
+        return true
+    end
+    if state.detached then
+        return true
+    end
 
     state.on_reload = on_reload
     state.channel_id = ch_id
@@ -811,16 +964,23 @@ function DataTable.attach(on_reload, opts)
         end,
     })
     ch:subscribe()
+    if state.detached then
+        pcall(ch.unsubscribe, ch)
+        return true
+    end
     state.channel = ch
     return true
 end
 
----读取并缓存指定配表（只读 `sharetable` 视图；缺失时立即报错）。
+---读取并缓存指定配表（只读 `sharetable` 视图；未订阅且未 `detach` 时自动订阅热更频道，缺失时立即报错）。
 ---@param name string
 ---@param opts game.DataTableOptions?
 ---@return table
 function DataTable.get(name, opts)
     assert(type(name) == "string" and name ~= "", "配表名必须是非空字符串")
+    if state.channel == nil and not state.detached then
+        try_auto_attach(opts)
+    end
     local cached = state.cache[name]
     if cached ~= nil then
         return cached
@@ -833,7 +993,9 @@ function DataTable.get(name, opts)
         tbl = sharetable.query(name)
         assert(type(tbl) == "table", "配表不存在或尚未加载: " .. name)
         if (state.versions[name] or 0) == ver then
-            state.cache[name] = tbl
+            if not state.detached then
+                state.cache[name] = tbl
+            end
             return tbl
         end
         -- sharetable.query 让出期间收到重载或失效通知：优先复用已被其他协程写入的最新缓存，否则重查。
@@ -848,9 +1010,11 @@ end
 
 ---在服务 `close()` 中退订配表组播通道并清空本 VM 缓存。
 function DataTable.detach()
+    state.detached = true
     if state.channel ~= nil then
-        pcall(state.channel.unsubscribe, state.channel)
+        local ch = state.channel
         state.channel = nil
+        pcall(ch.unsubscribe, ch)
     end
     state.on_reload = nil
     clear_table(state.cache)
@@ -859,6 +1023,9 @@ end
 ---彻底重置模块内部状态（仅供单元测试使用）。
 function DataTable.reset()
     DataTable.detach()
+    state.detached = false
+    state.attaching = false
+    state.attach_waiters = {}
     state.pub_channel = nil
     state.channel_id = nil
     state.deps = nil

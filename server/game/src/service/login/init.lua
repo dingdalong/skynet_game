@@ -203,10 +203,8 @@ function Login:init()
     protobuf.attach()
     protocol.attach()
     game_error.attach()
-    alert.install()
     clock.attach()
     server_meta.attach()
-    datatable.attach()
 
     local game_cfg = self.config.game
     local server_id = self:_server_id()

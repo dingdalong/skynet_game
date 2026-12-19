@@ -597,8 +597,32 @@ local function setup_agent(opts)
         overrides["player.save_schema"] = opts.save_schema
     end
 
-    if opts.skip_boot_id ~= true and server_meta.get_boot_id() == nil then
-        server_meta._state.boot_id = opts.boot_id or "test-agent-boot"
+    if opts.skip_boot_id ~= true and not server_meta._state.ready then
+        local meta_dc = {
+            ["game:server_meta_channel"] = 1,
+            ["game:server_meta_open_time"] = 0,
+            ["game:node_boot_id"] = opts.boot_id or "test-agent-boot",
+        }
+        server_meta.set_deps({
+            datacenter = {
+                set = function(g, k, v)
+                    meta_dc[g .. ":" .. k] = v
+                end,
+                get = function(g, k)
+                    return meta_dc[g .. ":" .. k]
+                end,
+            },
+            multicast = {
+                new = function(o)
+                    return {
+                        channel = (o and o.channel) or 1,
+                        subscribe = function() end,
+                        unsubscribe = function() end,
+                        publish = function() end,
+                    }
+                end,
+            },
+        })
     end
 
     local scope = Scope.new(overrides)
@@ -3102,6 +3126,7 @@ message GuardData {
     it("Agent 复用 server_meta 节点级 game_boot 并拦截跨节点 topology_hash 不匹配的登录与重连", function()
         local server_meta = require("game.server_meta")
         server_meta.reset()
+        local meta_dc = {}
         server_meta.set_deps({
             rpc = {
                 call = function()
@@ -3109,14 +3134,21 @@ message GuardData {
                 end,
             },
             datacenter = {
-                set = function() end,
-                get = function()
-                    return nil
+                set = function(g, k, v)
+                    meta_dc[g .. ":" .. k] = v
+                end,
+                get = function(g, k)
+                    return meta_dc[g .. ":" .. k]
                 end,
             },
             multicast = {
-                new = function()
-                    return { channel = 1, subscribe = function() end, unsubscribe = function() end }
+                new = function(o)
+                    return {
+                        channel = (o and o.channel) or 1,
+                        subscribe = function() end,
+                        unsubscribe = function() end,
+                        publish = function() end,
+                    }
                 end,
             },
         })

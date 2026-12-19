@@ -1023,6 +1023,206 @@ describe("game.inbox, game.datatable & service.admin", function()
         dt.reset()
     end)
 
+    it("game.datatable.get() 按需自动订阅热更频道：并发等待首个订阅完成、异常唤醒、load_dir 缺表报真实原因、detach 后不重订", function()
+        local tmp_dir = string.format("/tmp/skynet_game_dt_lazy_%d_%d", os.time(), math.random(100000, 999999))
+        assert(os.execute("mkdir -p " .. tmp_dir))
+        finally(function()
+            os.execute("rm -rf " .. tmp_dir)
+        end)
+        local function write_tmp(name, content)
+            local f = assert(io.open(tmp_dir .. "/" .. name, "wb"))
+            f:write(content)
+            f:close()
+        end
+
+        local store = {}
+        local dc_data = {}
+        local channels = {}
+        local subscribe_calls = 0
+        local pause_subscribe = false
+        local fail_subscribe = false
+        local sub_co = nil
+        local waited_cos = {}
+        local woken_cos = {}
+
+        local fake_skynet = {
+            wait = function(co)
+                waited_cos[#waited_cos + 1] = co
+                coroutine.yield("wait_attach")
+            end,
+            wakeup = function(co)
+                woken_cos[#woken_cos + 1] = co
+            end,
+        }
+
+        local deps = {
+            skynet = fake_skynet,
+            sharetable = {
+                loadtable = function(name, data)
+                    store[name] = table.deep_copy(data)
+                end,
+                query = function(name)
+                    return store[name] and table.deep_copy(store[name]) or nil
+                end,
+            },
+            datacenter = {
+                set = function(g, k, v)
+                    dc_data[g .. "." .. k] = v
+                end,
+                get = function(g, k)
+                    return dc_data[g .. "." .. k]
+                end,
+            },
+            multicast = {
+                new = function(opts)
+                    local ch_id = (opts and opts.channel) or 301
+                    channels[ch_id] = channels[ch_id] or {}
+                    local handle = {
+                        channel = ch_id,
+                        dispatch = opts and opts.dispatch,
+                    }
+                    function handle:subscribe()
+                        subscribe_calls = subscribe_calls + 1
+                        if pause_subscribe then
+                            sub_co = coroutine.running()
+                            coroutine.yield("subscribe_yield")
+                        end
+                        if fail_subscribe then
+                            error("subscribe boom", 0)
+                        end
+                        channels[ch_id][handle] = true
+                    end
+
+                    function handle:unsubscribe()
+                        channels[ch_id][handle] = nil
+                    end
+
+                    function handle:publish(msg)
+                        for sub in pairs(channels[ch_id]) do
+                            if sub.dispatch then
+                                sub.dispatch(sub, 0, msg)
+                            end
+                        end
+                    end
+
+                    return handle
+                end,
+            },
+        }
+
+        local scope = Scope.new({
+            log = { failure = function() end },
+            ["game.datatable"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local dt = require("game.datatable")
+        dt.set_deps(deps)
+
+        -- 1. load_dir 校验阶段跨表查不存在的表（此时频道未发布）：报真实“配表不存在”，不报“频道未初始化”
+        write_tmp("alpha.lua", "return { v = 1 }\n")
+        assert.error_matches(function()
+            dt.load_dir(tmp_dir, {
+                validators = {
+                    alpha = function(_data, get_table)
+                        get_table("nonexistent_table")
+                    end,
+                },
+            })
+        end, "配表不存在或尚未加载: nonexistent_table")
+        assert.are.equal(0, subscribe_calls)
+
+        -- 2. 正常 load_dir 发布频道后，不显式调用 attach()，并发两个协程调用 get()：
+        --    第二个协程必须等待第一个协程 subscribe 完成再查表，且只订阅一次；后续热更自动生效
+        assert.are.same({ "alpha" }, dt.load_dir(tmp_dir))
+        pause_subscribe = true
+        local got_a, got_b
+        local co_a = coroutine.create(function()
+            got_a = dt.get("alpha")
+        end)
+        local co_b = coroutine.create(function()
+            got_b = dt.get("alpha")
+        end)
+
+        local ok_a1, y_a1 = coroutine.resume(co_a)
+        assert.is_true(ok_a1)
+        assert.are.equal("subscribe_yield", y_a1)
+        assert.are.equal(1, subscribe_calls)
+
+        -- 协程 B 在 A 订阅未完成时进入 get()，必须挂起等待而不是绕过订阅先查表
+        local ok_b1, y_b1 = coroutine.resume(co_b)
+        assert.is_true(ok_b1)
+        assert.are.equal("wait_attach", y_b1)
+        assert.is_nil(got_b)
+        assert.are.equal(1, #waited_cos)
+        assert.are.equal(co_b, waited_cos[1])
+
+        -- 恢复协程 A 完成订阅 -> 自动唤醒协程 B -> B 恢复后复用已订阅状态查表
+        local ok_a2 = coroutine.resume(assert(sub_co))
+        assert.is_true(ok_a2)
+        assert.are.equal(1, #woken_cos)
+        assert.are.equal(co_b, woken_cos[1])
+        assert.are.equal(1, got_a.v)
+
+        local ok_b2 = coroutine.resume(co_b)
+        assert.is_true(ok_b2)
+        assert.are.equal(1, got_b.v)
+        assert.are.equal(1, subscribe_calls)
+
+        -- 验证自动订阅后热重载生效
+        write_tmp("alpha.lua", "return { v = 2 }\n")
+        assert.are.same({ "alpha" }, dt.reload(tmp_dir, { "alpha" }))
+        assert.are.equal(2, dt.get("alpha").v)
+
+        -- 3. detach() 后再次调用 get() 不重新订阅，也不写入缓存
+        dt.detach()
+        assert.is_nil(dt._state.channel)
+        assert.are.equal(2, dt.get("alpha").v)
+        assert.are.equal(1, subscribe_calls)
+        assert.is_nil(dt._state.channel)
+        assert.is_nil(dt._state.cache.alpha)
+
+        -- 4. 首个订阅抛错时，<close> 守卫必须清理 attaching 并唤醒所有等待者，不造成永久挂起
+        dt.reset()
+        dt.set_deps(deps)
+        dc_data["game.datatable_channel"] = 301
+        waited_cos = {}
+        woken_cos = {}
+        pause_subscribe = true
+        fail_subscribe = true
+
+        local err_c
+        local co_c = coroutine.create(function()
+            local ok, err = pcall(dt.get, "alpha")
+            if not ok then
+                err_c = err
+            end
+        end)
+        local got_d
+        local co_d = coroutine.create(function()
+            got_d = dt.get("alpha")
+        end)
+
+        assert.are.equal("subscribe_yield", select(2, coroutine.resume(co_c)))
+        assert.are.equal("wait_attach", select(2, coroutine.resume(co_d)))
+        assert.is_true(coroutine.resume(assert(sub_co)))
+        assert.is_truthy(tostring(err_c):find("subscribe boom", 1, true))
+        assert.is_false(dt._state.attaching)
+        assert.are.equal(1, #woken_cos)
+        assert.are.equal(co_d, woken_cos[1])
+
+        -- 修复故障后唤醒的协程 D 可正常完成自动订阅并查表
+        pause_subscribe = false
+        fail_subscribe = false
+        assert.is_true(coroutine.resume(co_d))
+        assert.are.equal(2, got_d.v)
+        assert.is_not_nil(dt._state.channel)
+
+        dt.reset()
+    end)
+
     it("service.admin 提供 /healthz、1s TTL 单飞 /metrics 与签名校验 POST /gm/:command", function()
         local now_mono = 10.0
         local now_unix = 1700001000

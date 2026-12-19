@@ -45,7 +45,7 @@
 
 ## 二、动态开服时间（`game.server_meta`）与惰性配额/冷却
 
-- **`game.server_meta`**：MongoDB 按 `server:<server_id>` 分服存放开服时间文档（同大区多服互不覆盖），允许未设置起服；同时写入节点级共享 `boot_id` 供 `login`/`agent` 与网关一致判断节点重启。签名 GM `set_open_time` 更新并广播刷新全服缓存（同 VM 回调正确传递旧值）；生产环境或未知运行环境（fail-closed 按 `prod` 处理）已正式开服后须显式传 `force = true`。未开服时 `open_day()` 返回 `1`，以 `is_opened()` 判定是否开服。
+- **`game.server_meta`**：MongoDB 按 `server:<server_id>` 分服存放开服时间文档（同大区多服互不覆盖），允许未设置起服；同时写入节点级共享 `boot_id` 供 `login`/`agent` 与网关一致判断节点重启。未执行 `init()` / `attach()`（或 `publish_local()`）前调用读取接口直接抛错，`attach()` 拿不到频道也 fail-fast 抛错。签名 GM `set_open_time` 更新并广播刷新全服缓存（同 VM 回调正确传递旧值）；生产环境或未知运行环境（fail-closed 按 `prod` 处理）已正式开服后须显式传 `force = true`。未开服时 `open_day()` 返回 `1`，以 `is_opened()` 判定是否开服。
 - **惰性配额（`game.quota`）与冷却（`game.cooldown`）**：零定时器、无需在 `on_new_day`/`on_new_week` 写样板清零，按 `game.calendar` 周期序号或 `game.clock.now()` 惰性判定，支持陈旧条目清理与 BSON 安全序列化。
 
 ---
@@ -72,4 +72,4 @@
 ## 四、声明式条件引擎（`game.condition`）与节点去重告警（`.alert`）
 
 - **`game.condition`**：原生挂载 `Player.events`（事件名见 [player/events.lua](../../game/src/lualib/player/events.lua)），支持内置与自定义条件类型并在连续热修中保留已注册类型；`add()` / `load()` 强制 `evaluate()` 同步存量进度，达成后自动退订事件并按方法名回调；回调内删除、替换或嵌套推进同一条目均基于本次局部状态与实例一致性判定，不会错触发或重复触发 `on_complete`。
-- **节点级告警（`game.alert` + `.alert`）**：节点唯一 `.alert` 服务承接各服务非让出 `skynet.send` 上报，按指纹窗口去重并配合令牌桶限流；外发 sink 异常只写 `skynet.error` 绝不回写 `log.failure`，杜绝递归告警死循环。
+- **节点级告警（`game.alert` + `.alert`）**：经 [game_sdk/etc/preload.lua](../etc/preload.lua) 在非 Skynet 系统服务且非 `.alert` 的全部业务服务（含节点 `main`）启动时自动安装 `log.failure` 告警钩子，系统服务不加载任何游戏层模块；节点唯一 `.alert` 服务承接各服务非让出 `skynet.send` 上报，按指纹窗口去重并配合令牌桶限流；外发 sink 异常只写 `skynet.error` 绝不回写 `log.failure`，杜绝递归告警死循环。

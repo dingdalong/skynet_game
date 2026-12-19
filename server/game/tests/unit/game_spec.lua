@@ -213,11 +213,6 @@ describe("game config and main", function()
                     calls[#calls + 1] = { "server_meta.init" }
                 end,
             },
-            ["game.alert"] = {
-                install = function()
-                    calls[#calls + 1] = { "alert.install" }
-                end,
-            },
             ["network.nodes"] = {
                 open = function(port)
                     calls[#calls + 1] = { "nodes.open", port }
@@ -256,7 +251,6 @@ describe("game config and main", function()
             { "datatable.load_dir", "../../data" },
             { "clock.init" },
             { "launch",             "alert",         1, nil,                       ".alert" },
-            { "alert.install" },
             { "launch",             "database.game", 1, nil,                       ".database" },
             { "launch",             "redis.base",    1, nil,                       ".redis" },
             { "launch",             "uuid_mgr",      1, nil,                       ".uuid_mgr" },
