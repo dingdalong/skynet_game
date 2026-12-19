@@ -93,7 +93,18 @@ pull_missing_images_if_needed() {
         prev_arg=$a
     done
     [ "$skip_pull" -eq 0 ] || return 0
-    img_prefix=$(compose config --environment | sed -n 's/^IMAGE_PREFIX=//p' | tail -n 1)
+    img_prefix=$(compose config --environment 2>/dev/null | sed -n 's/^IMAGE_PREFIX=//p' | tail -n 1)
+    if [ -z "$img_prefix" ]; then
+        for f in "$local_env" "$manifest"; do
+            if [ -f "$f" ] && grep -q '^IMAGE_PREFIX=' "$f"; then
+                img_prefix=$(sed -n 's/^IMAGE_PREFIX=//p' "$f" | tail -n 1)
+                break
+            fi
+        done
+    fi
+    if [ -z "$img_prefix" ]; then
+        img_prefix=${IMAGE_PREFIX:-}
+    fi
     [ -n "$img_prefix" ] || return 0
     missing_img=0
     for img in $(compose config --images); do

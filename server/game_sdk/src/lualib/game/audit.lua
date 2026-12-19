@@ -47,6 +47,9 @@ local FALLBACK_SCALAR_KEYS = {
     "error",
 }
 
+---@class game.AuditOptions
+---@field raw string[]? 顶层字段名数组：对应字段原样保留不做敏感词脱敏（如存档丢批原文 `update`）
+
 ---@class game.Audit
 local Audit = {}
 
@@ -101,9 +104,57 @@ local function sanitize_value(value, ancestors)
     return out
 end
 
+---@param opts game.AuditOptions?
+---@return table<string, boolean>?
+local function build_raw_set(opts)
+    if opts == nil then
+        return nil
+    end
+    assert(type(opts) == "table", "audit opts 必须是 table 或 nil")
+    if opts.raw == nil then
+        return nil
+    end
+    assert(type(opts.raw) == "table", "audit opts.raw 必须是非空字符串数组或 nil")
+    local raw_set = {}
+    local count = 0
+    for k, v in pairs(opts.raw) do
+        assert(
+            type(k) == "number" and math.type(k) == "integer" and k >= 1 and type(v) == "string" and v ~= "",
+            "audit opts.raw 必须是非空字符串数组"
+        )
+        raw_set[v] = true
+        count = count + 1
+    end
+    assert(count == #opts.raw, "audit opts.raw 必须是紧凑数组")
+    return next(raw_set) ~= nil and raw_set or nil
+end
+
 ---@param fields table?
+---@param raw_set table<string, boolean>?
+---@return table
+local function sanitize_top_fields(fields, raw_set)
+    if fields == nil then
+        return {}
+    end
+    local out = {}
+    local ancestors = { [fields] = out }
+    for key, item in pairs(fields) do
+        if raw_set ~= nil and raw_set[key] then
+            out[key] = item
+        elseif is_sensitive_key(key) then
+            out[key] = REDACTED
+        else
+            out[key] = sanitize_value(item, ancestors)
+        end
+    end
+    ancestors[fields] = nil
+    return out
+end
+
+---@param fields table?
+---@param raw_set table<string, boolean>?
 ---@return table?
-local function extract_safe_summary(fields)
+local function extract_safe_summary(fields, raw_set)
     if type(fields) ~= "table" then
         return nil
     end
@@ -113,7 +164,8 @@ local function extract_safe_summary(fields)
         local val = fields[key]
         local t = type(val)
         if t == "string" or t == "number" or t == "boolean" then
-            summary[key] = is_sensitive_key(key) and REDACTED or val
+            local keep_raw = raw_set ~= nil and raw_set[key] == true
+            summary[key] = (not keep_raw and is_sensitive_key(key)) and REDACTED or val
         end
     end
     return next(summary) ~= nil and summary or nil
@@ -140,16 +192,19 @@ local function write_audit_line(encoded)
     end
 end
 
----输出结构化 JSON 审计日志行（直写 `skynet.error`，不受 `log.set_level` 静默过滤，编码前自动拷贝脱敏敏感字段）。
+---输出结构化 JSON 审计日志行（直写 `skynet.error`，不受 `log.set_level` 静默过滤，编码前自动拷贝脱敏敏感字段；
+---可通过 `opts.raw` 声明无需脱敏、需原样留存恢复的顶层字段）。
 ---@param event string
 ---@param fields table?
+---@param opts game.AuditOptions?
 ---@return string encoded
-function Audit.emit(event, fields)
+function Audit.emit(event, fields, opts)
     assert(type(event) == "string" and event ~= "", "audit event 必须是非空字符串")
     assert(fields == nil or type(fields) == "table", "audit fields 必须是 table 或 nil")
+    local raw_set = build_raw_set(opts)
 
     local ts = os.time()
-    local safe_fields = fields ~= nil and sanitize_value(fields, {}) or {}
+    local safe_fields = sanitize_top_fields(fields, raw_set)
     local encoded, err = cjson.encode({
         event = event,
         ts = ts,
@@ -159,7 +214,7 @@ function Audit.emit(event, fields)
         encoded = assert(cjson.encode({
             event = event,
             ts = ts,
-            fields = extract_safe_summary(safe_fields),
+            fields = extract_safe_summary(safe_fields, raw_set),
             encode_error = tostring(err),
         }))
     end

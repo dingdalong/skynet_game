@@ -392,7 +392,8 @@ function Database:_audit_dropped_batch(player_id, batch, err_msg, err_code)
         fields.decode_error = not ok_dec and tostring(decoded) or "missing_update_payload"
     end
 
-    audit.emit("player_save_dropped", fields)
+    -- 玩家存档不含鉴权密钥且该条审计是客服恢复唯一副本，update 子表须原样保留（不被 signature/cookie 等字段脱敏误抹）。
+    audit.emit("player_save_dropped", fields, { raw = { "update" } })
     local msg = string.format(
         "玩家存档确定性写入失败，已审计原文并丢弃该批继续后续写入 player_id=%s seq=%d bytes=%d code=%s err=%s",
         player_id,

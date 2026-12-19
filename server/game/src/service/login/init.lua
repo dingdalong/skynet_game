@@ -101,7 +101,6 @@ Login.commands = {
     login = true,
     reconnect = true,
     ping = true,
-    maintenance = true,
     set_ban = true,
     online_count = true,
     gm_execute = true,
@@ -998,11 +997,10 @@ function Login:ping(_, gate_node, gate_service, gate_boot, remote_topo_hash)
     }
 end
 
----@param _ base.CommandContext?
 ---@param enabled boolean
 ---@param opts { maintain_at: integer?, whitelist: table? }?
 ---@return game.MaintenanceState
-function Login:maintenance(_, enabled, opts)
+function Login:_apply_maintenance(enabled, opts)
     self.maintenance_state.enabled = enabled == true
     if type(opts) == "table" then
         if opts.maintain_at ~= nil then
@@ -1368,7 +1366,7 @@ function Login:_gm_maintenance(args)
         return { ok = false, code = game_error.INTERNAL_ERROR, error = save_err or "save maintenance failed" }
     end
 
-    local state = self:maintenance(nil, next_enabled, {
+    local state = self:_apply_maintenance(next_enabled, {
         maintain_at = next_maintain_at,
         whitelist = next_whitelist,
     })
@@ -1403,7 +1401,7 @@ end
 ---@param opts { maintain_at: integer?, whitelist: table? }?
 ---@return game.MaintenanceState
 function Login:sync_maintenance(_, enabled, opts)
-    return self:maintenance(nil, enabled, opts)
+    return self:_apply_maintenance(enabled, opts)
 end
 
 ---@param _ base.CommandContext?

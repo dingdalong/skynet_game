@@ -323,5 +323,39 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         assert.are.equal("login", dec_cyc.fields.command)
         assert.is_nil(dec_cyc.fields.secret)
         assert.are.equal("leak-me-not", cyclic.secret)
+
+        -- opts.raw 声明的顶层原文子表（如 player_save_dropped.update）不脱敏，其余字段照常脱敏
+        local raw_payload = {
+            player_id = "100001",
+            secret = "top-level-should-redact",
+            extra = { password = "nested-should-redact" },
+            update = {
+                ["$set"] = {
+                    ["modules.profile.signature"] = "我爱冒险",
+                    ["modules.bag.items.cookie"] = 5,
+                    ["modules.guild.secret"] = "club-motto",
+                },
+                profile = {
+                    signature = "勇者签名",
+                    password = "safe-save-field",
+                    token = "save-token-raw",
+                },
+            },
+        }
+        local encoded_raw = audit.emit("player_save_dropped", raw_payload, { raw = { "update" } })
+        local dec_raw = assert(cjson.decode(encoded_raw))
+        assert.are.equal("***", dec_raw.fields.secret)
+        assert.are.equal("***", dec_raw.fields.extra.password)
+        assert.are.equal("我爱冒险", dec_raw.fields.update["$set"]["modules.profile.signature"])
+        assert.are.equal(5, dec_raw.fields.update["$set"]["modules.bag.items.cookie"])
+        assert.are.equal("club-motto", dec_raw.fields.update["$set"]["modules.guild.secret"])
+        assert.are.equal("勇者签名", dec_raw.fields.update.profile.signature)
+        assert.are.equal("safe-save-field", dec_raw.fields.update.profile.password)
+        assert.are.equal("save-token-raw", dec_raw.fields.update.profile.token)
+        assert.are.equal("top-level-should-redact", raw_payload.secret)
+        -- opts.raw 传错形态（如 map 而非数组）必须立即报错，不能静默失效
+        assert.has_error(function()
+            audit.emit("bad_raw_opt", raw_payload, { raw = { update = true } })
+        end)
     end)
 end)

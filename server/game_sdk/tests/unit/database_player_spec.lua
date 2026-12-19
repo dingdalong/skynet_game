@@ -1,4 +1,5 @@
 local bson_ok, real_bson = pcall(require, "bson")
+local cjson = require("cjson.safe")
 local Metrics = require("helper.metrics")
 local Scope = require("testkit.modules")
 
@@ -252,6 +253,12 @@ local function make_db_env(opts)
             wakeup = fake_wakeup,
             sleep = fake_sleep,
             timeout = fake_timeout,
+            error = function(line)
+                if type(line) == "string" and line:sub(1, 8) == "[audit] " then
+                    local decoded = assert(cjson.decode(line:sub(9)), "invalid audit json: " .. line)
+                    audits[#audits + 1] = decoded
+                end
+            end,
         },
         ["skynet.db.mongo"] = {
             client = function()
@@ -310,11 +317,7 @@ local function make_db_env(opts)
                 alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, meta = meta }
             end,
         },
-        ["game.audit"] = {
-            emit = function(event, fields)
-                audits[#audits + 1] = { event = event, fields = table.deep_copy(fields) }
-            end,
-        },
+        ["game.audit"] = false,
         ["etc.cfg"] = fake_cfg,
         ["database.base"] = false,
         ["database.game"] = false,
@@ -624,10 +627,15 @@ describe("database.game player persistence resilience", function()
             env.db:save_player(ctx, "100002", 1, { ["$set"] = { __bad_bson = true } }, false).reason
         )
 
-        -- 2. 路径冲突触发 MongoDB 40 号确定性错误：审计原文并告警后丢弃批 1，紧接着正常落库批 2，不隔离、不阻断重登
+        -- 2. 路径冲突触发 MongoDB 40 号确定性错误：审计原文并告警后丢弃批 1（含 signature/cookie/secret 原样保留），紧接着正常落库批 2，不隔离、不阻断重登
         local w_conflict = env.spawn(function()
             return env.db:save_player(ctx, "100002", 1, {
-                ["$set"] = { ["modules.demo.echo_count"] = 1 },
+                ["$set"] = {
+                    ["modules.demo.echo_count"] = 1,
+                    ["modules.profile.signature"] = "我爱冒险",
+                    ["modules.bag.items.cookie"] = 5,
+                    ["modules.guild.secret"] = "club-motto",
+                },
                 ["$unset"] = { ["modules.demo"] = true },
             }, true)
         end)
@@ -658,13 +666,16 @@ describe("database.game player persistence resilience", function()
         assert.is_true(load_ok.ok)
         assert.are.equal(22, load_ok.doc.modules.demo.echo_count)
 
-        -- 核对完整原文已进 player_save_dropped 审计并触发告警
+        -- 核对完整原文已进 player_save_dropped 审计并触发告警（真实 game.audit.emit 不得脱敏存档字段）
         assert.are.equal(1, #env.audits)
         assert.are.equal("player_save_dropped", env.audits[1].event)
         assert.are.equal("100002", env.audits[1].fields.player_id)
         assert.are.equal(1, env.audits[1].fields.seq)
         assert.are.equal(40, env.audits[1].fields.code)
         assert.are.equal(1, env.audits[1].fields.update["$set"]["modules.demo.echo_count"])
+        assert.are.equal("我爱冒险", env.audits[1].fields.update["$set"]["modules.profile.signature"])
+        assert.are.equal(5, env.audits[1].fields.update["$set"]["modules.bag.items.cookie"])
+        assert.are.equal("club-motto", env.audits[1].fields.update["$set"]["modules.guild.secret"])
         assert.is_true(env.audits[1].fields.update["$unset"]["modules.demo"])
         assert.are.equal("player_save_dropped", env.alerts[#env.alerts].action)
 

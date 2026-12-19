@@ -836,8 +836,10 @@ describe("login service", function()
         assert.is_false(r_ban.ok)
         assert.are.equal(game_error.BANNED, r_ban.code)
 
-        -- 维护模式拒绝普通玩家，允许白名单与 GM
-        env.service:maintenance({}, true, { maintain_at = 1700005000, whitelist = { "vip" } })
+        -- 维护模式拒绝普通玩家，允许白名单与 GM（且 maintenance 不再暴露为仅改内存的对外命令）
+        assert.is_nil(env.service.commands.maintenance)
+        assert.is_true(env.service.commands.sync_maintenance)
+        env.service:_apply_maintenance(true, { maintain_at = 1700005000, whitelist = { "vip" } })
         local r_maint = env.service:login({}, req_for("bob", "1.2.0"))
         assert.is_false(r_maint.ok)
         assert.are.equal(game_error.MAINTENANCE, r_maint.code)
@@ -845,7 +847,7 @@ describe("login service", function()
 
         assert.is_true(env.service:login({}, req_for("vip", "1.2.0")).ok)
         assert.is_true(env.service:login({}, req_for("gm_user", "1.2.0")).ok)
-        env.service:maintenance({}, false)
+        env.service:_apply_maintenance(false)
 
         -- 在线人数满（后台刷新后缓存命中） -> SERVER_BUSY
         env.set_online(10)

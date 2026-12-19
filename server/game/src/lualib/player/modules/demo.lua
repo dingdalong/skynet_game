@@ -98,7 +98,7 @@ function DemoModule:on_echo(req)
         return nil, game_error.DEMO_INVALID_TEXT, "message must be 1..1024 valid UTF-8 bytes without NUL"
     end
     local data = assert(self.data, "demo 模块缺少 ORM 数据节点")
-    local cur_echo = data.echo_count or 0
+    local cur_echo = data.echo_count
     if cur_echo >= UINT32_MAX then
         return nil, game_error.BAD_REQUEST, "echo_count overflow"
     end
@@ -108,7 +108,7 @@ function DemoModule:on_echo(req)
     local item_name = item and item.name or ""
 
     data.echo_count = cur_echo + 1
-    data.daily_echo_count = (data.daily_echo_count or 0) + 1
+    data.daily_echo_count = data.daily_echo_count + 1
     data.last_message = message
 
     return {
@@ -196,12 +196,12 @@ function DemoModule:on_inbox(op)
     if kind == "demo_grant" then
         local raw_count = payload.count
         local delta = raw_count == nil and 1 or to_uint32(raw_count)
-        local cur_echo = data.echo_count or 0
+        local cur_echo = data.echo_count
         if delta == nil or (cur_echo + delta) > UINT32_MAX then
             return false
         end
         data.echo_count = cur_echo + delta
-        data.inbox_count = (data.inbox_count or 0) + 1
+        data.inbox_count = data.inbox_count + 1
         return true
     end
     if kind == "demo_notice" then
@@ -218,7 +218,7 @@ function DemoModule:on_inbox(op)
             from_player_id = from_id or "system",
             message = msg_text or "",
         })
-        data.inbox_count = (data.inbox_count or 0) + 1
+        data.inbox_count = data.inbox_count + 1
         return true
     end
     return false
