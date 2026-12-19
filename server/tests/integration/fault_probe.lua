@@ -327,7 +327,7 @@ local function run_crash_drills(ws_url, auth_secret, admin_secret, game_admin_ho
         -- 保持 Client C 在线，通知外壳 kill -KILL game 并重启新 game
         write_barrier(barrier_dir, "s2_kill_game")
 
-        local kick = assert(client_c:wait_push("KickPush", 1000), "S2 game 硬杀重启后在线客户端应收到 KickPush")
+        local kick = assert(client_c:wait_push("KickPush", 4500), "S2 game 硬杀重启后在线客户端应收到 KickPush")
         support.equal(
             kick.body.reason,
             game_error.KICK_SERVER_RESTARTED,
@@ -336,7 +336,7 @@ local function run_crash_drills(ws_url, auth_secret, admin_secret, game_admin_ho
         support.equal(kick.body.fatal, false, "S2 KICK_SERVER_RESTARTED fatal 应为 false")
         assert(client_c:wait_close(500), "S2 收到 KICK_SERVER_RESTARTED 后 gate 应主动关闭连接")
 
-        wait_barrier(barrier_dir, "s2_game_restarted", 1500)
+        wait_barrier(barrier_dir, "s2_game_restarted", 4500)
 
         -- 重启后的 game 就绪后，Client C 重新登录并正常收发业务请求
         local relogin_frame, relogin_res = login_with_retry_after_restart(client_c, ws_url, token_c, {

@@ -59,6 +59,7 @@
 | BSON 键转换与安全存档结构校验（供非 ORM 文档与改名校验使用） | `require("game.bson_util")` | [bson_util.lua](src/lualib/game/bson_util.lua) |
 | 纯 Lua MongoDB ORM（自动脏追踪、写入期校验与 `$set`/`$unset` 字段级增量） | `require("orm")` | [orm/init.lua](3rd/mongodb-orm/orm/init.lua) |
 | MongoDB 游戏库子类（索引预建、`dev` 集合守卫、玩家顺序写/故障重试/重登 `BUSY`/关服排空与指标） | `database.game` | [game.lua](src/service/database/game.lua) |
+| 节点 Redis 启动锁服务（`.boot_lock`，防同服双开、Redis 重启抢回与关服排空后释放） | `boot_lock` | [init.lua](src/service/boot_lock/init.lua) |
 | 节点统一 UUID 发号服务（`.uuid_mgr`，固定节点编号与共享序列） | `uuid_mgr` | [init.lua](src/service/uuid_mgr/init.lua) |
 | 节点个人邮件服务（`.mail`） | `mail` | [init.lua](src/service/mail/init.lua) |
 | 节点去重限流告警服务（`.alert`） | `alert` | [init.lua](src/service/alert/init.lua) |

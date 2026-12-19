@@ -41,10 +41,11 @@ trap cleanup EXIT INT TERM
 wait_ready() {
     target_pid=$1
     ready_file=$2
+    max_tenths=${3:-150}
     attempt=0
     until [ -f "$ready_file" ]; do
         attempt=$((attempt + 1))
-        if [ "$attempt" -ge 150 ] || ! kill -0 "$target_pid" 2>/dev/null; then
+        if [ "$attempt" -ge "$max_tenths" ] || ! kill -0 "$target_pid" 2>/dev/null; then
             printf '等待节点就绪超时: %s\n' "$ready_file" >&2
             exit 1
         fi
@@ -89,6 +90,7 @@ start_game() {
     mongo_port_override=${5:-${MONGO_PORT:-27017}}
     debug_console_port=${6:-}
     save_interval_override=${7:-}
+    ready_tenths=${8:-150}
     mkdir -p "$ctrl_game"
 
     {
@@ -135,7 +137,7 @@ EOF
         exec ../skynet_base/3rd/skynet/skynet etc/config
     ) >"$game_log" 2>&1 &
     game_pid=$!
-    wait_ready "$game_pid" "$ctrl_game/skynet-ready"
+    wait_ready "$game_pid" "$ctrl_game/skynet-ready" "$ready_tenths"
 }
 
 start_gate() {
@@ -293,13 +295,15 @@ wait_log_pattern "$game_pid" "$log_dir/game-1a.log" "检测到网关重启"
 printf 'ready\n' >"$barrier_dir/s1_gate_restarted.tmp"
 mv "$barrier_dir/s1_gate_restarted.tmp" "$barrier_dir/s1_gate_restarted"
 
-# 场景 2：硬杀 game（NO skynet-stop）并立即拉起新 game，验证 gate 探活踢出在线客户端并可重新登录
+# 场景 2：硬杀 game（NO skynet-stop）并立即拉起新 game，验证启动锁等待旧锁过期后自动接管、gate 探活踢出在线客户端并可重新登录
 wait_barrier "$probe_pid" "$barrier_dir/s2_kill_game"
 kill -KILL "$game_pid"
 wait "$game_pid" 2>/dev/null || true
 game_pid=
 
-start_game "$temp_dir/ctrl-game-1b" "$log_dir/game-1b.log" 30 128
+start_game "$temp_dir/ctrl-game-1b" "$log_dir/game-1b.log" 30 128 "${MONGO_PORT:-27017}" "" "" 450
+grep -q '启动锁被占用，等待重试' "$log_dir/game-1b.log"
+grep -q '节点启动锁已获取' "$log_dir/game-1b.log"
 printf 'ready\n' >"$barrier_dir/s2_game_restarted.tmp"
 mv "$barrier_dir/s2_game_restarted.tmp" "$barrier_dir/s2_game_restarted"
 
@@ -388,9 +392,18 @@ grep -q '\.admin .* closed' "$log_dir/game-5a-status.log"
 grep -q '\.login .* closed' "$log_dir/game-5a-status.log"
 grep -q '\.agent_[0-9]* .* closed' "$log_dir/game-5a-status.log"
 grep -q '\.database .* closing' "$log_dir/game-5a-status.log"
+grep -q '\.boot_lock .* ready' "$log_dir/game-5a-status.log"
+grep -q '\.redis .* ready' "$log_dir/game-5a-status.log"
 grep -q '\.alert .* ready' "$log_dir/game-5a-status.log"
 
-# 恢复 MongoDB 连通性，无需二次触发 skynet-stop，Database 自动按序排空并正常以 0 退出。
+# 确认 .database 尚未排空期间，Redis 启动锁仍被本进程持有（绝不提前释放放行新进程）
+lock_during_drain=$("$server_dir/skynet_base/3rd/skynet-console/bin/skynet-console" -p 19212 'call .redis "get", "lock:boot:1:game"')
+if ! printf '%s\n' "$lock_during_drain" | grep -Eq '[0-9a-f]{32}'; then
+    printf 'Suite 5 关服排空期间启动锁未保持持有: %s\n' "$lock_during_drain" >&2
+    exit 1
+fi
+
+# 恢复 MongoDB 连通性，无需二次触发 skynet-stop，Database 自动按序排空 -> boot_lock 删锁 -> 正常以 0 退出。
 rm -f "$proxy_block"
 game_drain_status=0
 wait_exit "$game_pid" 150 "game(Suite 5 恢复后自动排空关服)" || game_drain_status=$?
@@ -399,6 +412,7 @@ if [ "$game_drain_status" -ne 0 ]; then
     printf 'Suite 5 恢复后排空关服退出码异常: %s\n' "$game_drain_status" >&2
     exit 1
 fi
+grep -q '关服释放启动锁完成 key=lock:boot:1:game.*released=true' "$log_dir/game-5a.log"
 grep -q '清理完成 succeeded=true' "$log_dir/game-5a.log"
 
 kill -TERM "$proxy_pid" 2>/dev/null || true

@@ -1,4 +1,5 @@
 local node = require("node")
+local crypto = require("helper.crypto")
 local protobuf = require("helper.protobuf")
 local datatable = require("game.datatable")
 local clock = require("game.clock")
@@ -7,15 +8,18 @@ local nodes = require("network.nodes")
 
 node.init(function(instance)
     local config = require("etc.cfg")
+    local boot_id = crypto.random_hex(16)
     protobuf.load(config.protocol.schema_dir)
     datatable.load_dir(config.data.dir)
     clock.init()
     instance:launch("alert", 1, nil, ".alert")
-    instance:launch(config.database.service, 1, nil, ".database")
-    -- Redis 为 game 节点启动必需依赖，未连上直接 fail-fast；运行期短暂闪断由登录锁/缓存侧自动降级。
+    -- 启动顺序：.redis -> .boot_lock -> .database -> .uuid_mgr -> 其余服务；
+    -- 关服自动倒序，确保 .database 排空全部待写后再由 .boot_lock 删锁，最后才断 .redis。
     instance:launch(config.redis.service, 1, nil, ".redis")
+    instance:launch("boot_lock", 1, { boot_id = boot_id }, ".boot_lock")
+    instance:launch(config.database.service, 1, nil, ".database")
     instance:launch("uuid_mgr", 1, nil, ".uuid_mgr")
-    server_meta.init()
+    server_meta.init({ boot_id = boot_id })
     instance:launch("mail", 1, nil, ".mail")
     instance:launch("http_client", 1, nil, ".http_client")
     instance:launch_indexed("agent", config.topology.agents_per_game)

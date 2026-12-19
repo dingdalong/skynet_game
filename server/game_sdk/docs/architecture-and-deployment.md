@@ -47,7 +47,7 @@ flowchart LR
 
     subgraph GAME_HOST["业务运行面（可横向扩展多台）"]
         GATE["gate 节点（.ws_gate · .alert · .admin）"]
-        GAME["game 节点（.login · .agent_1..N · .database · .redis · .uuid_mgr · .mail · .http_client · .alert · .admin）"]
+        GAME["game 节点（.login · .agent_1..N · .boot_lock · .database · .redis · .uuid_mgr · .mail · .http_client · .alert · .admin）"]
         CONSOLE["skynet-console（仅 127.0.0.1 现场诊断）"]
         SIDECAR["可选出站代理 Sidecar（公网 HTTPS / 域名解析）"]
         GATE -- "Cluster（login / reconnect / client / ping）" --> GAME
@@ -139,7 +139,7 @@ flowchart LR
 2. **只读共享配表与配置分层**：业务容器只读挂载 `data/` 目录，确保配表变更受控发布并通过两段式 `datacheck` 校验；随环境变化的游戏设置写入 `server/deploy/config/` 并打入镜像（`dev.lua` / `prod.lua`）。
 3. **生产环境自动阻断项**：`runtime.env == "prod"` 下 [game/config.lua](../src/lualib/game/config.lua) 在启动期强制拦截 `auth.mode = "dev"`、`gm.client_enabled = true` 与 `http_client.allow_unsafe_direct = true`。
 4. **节点与数据唯一性前提**：
-   - 同一拓扑内每个 `game` 节点名（`node.name`）保持单实例运行，路由表（`topology.game_nodes` / `agents_per_game`）在所有 `gate` 与 `game` 节点间必须一致（见 [protocol-and-push.md](protocol-and-push.md)）；监控侧 `instance` 自动合成 `<host>/<node>` 防止多机同名节点冲突；
+   - 同一拓扑内每个 `game` 节点名（`node.name`）保持单实例运行，路由表（`topology.game_nodes` / `agents_per_game`）在所有 `gate` 与 `game` 节点间必须一致（见 [protocol-and-push.md](protocol-and-push.md)）；`game` 节点通过 [boot_lock/init.lua](../src/service/boot_lock/init.lua) 在 Redis 获取带 TTL 续期的启动锁（`lock:boot:<server_id>:<node>`），自动拦截同服双开并在 Redis 重启丢键后重新占回、发现异主占用时发严重告警；监控侧 `instance` 自动合成 `<host>/<node>` 防止多机同名节点冲突；
    - 凡要求内部 UUID 全局唯一的节点，必须共享同一份固定节点编号登记源或预先划分互不重叠的编号段（见 [gameplay-core.md](gameplay-core.md#uuid-lifetime)）；
    - 生产宿主机按 [monitoring.md](../../skynet_base/docs/monitoring.md) 配置全局 Docker `json-file` 日志轮转并为各业务容器设置合理 `mem_limit`。
 
@@ -173,7 +173,7 @@ flowchart LR
 - **优雅停服顺序**：先向 `gate` 触发优雅停服（截断新接入并通知断线），待 `gate` 退出后再向 `game` 触发优雅停服；标准入口为 `sh server/deploy/run.sh <环境> stop`（底座 `entrypoint.sh` 将 `SIGTERM`/`SIGINT` 翻译为 `control_dir/skynet-stop` 并等待优雅退出，绝不强杀）。
 - **节点内服务关服逆序**：底座 `Node` 严格按启动逆序关闭服务（见 [gate/src/main.lua](../../gate/src/main.lua) 与 [game/src/main.lua](../../game/src/main.lua)）：
   - `gate`：`.admin` → `.ws_gate` → `.alert`；
-  - `game`：`.admin` → `.login` → `.agent_1..N`（玩家增量交接落库）→ `.http_client` → `.mail` → `.uuid_mgr` → `.redis` → `.database`（等待全部待写排空，DB 暂不可用时保持等待并告警，绝不超时丢档）→ `.alert`。
+  - `game`：`.admin` → `.login` → `.agent_1..N`（玩家增量交接落库）→ `.http_client` → `.mail` → `.uuid_mgr` → `.database`（等待全部待写排空，DB 暂不可用时保持等待并告警，绝不超时丢档）→ `.boot_lock`（存档排空后只删本实例启动锁）→ `.redis` → `.alert`。
 
 ### 2. 热载、热修与现场诊断
 

@@ -78,12 +78,12 @@ sh server/deploy/run.sh prod-8-1 hotfix game game/src/service/login/init.lua
 
 ## 四、一机多开与日常操作要点
 
-- **自动端口分配（`PORT_FIX`）**：容器内端口全部固定，宿主机仅对外映射客户端 WS `191NN` 与内网 GM `193NN`（`NN` 为两位数 `PORT_FIX`）。首次 `up` 时 `run.sh` 取本机已有容器（含已停止）最大 `skynet.port_fix` 标签加 1 写入该服 `local.env`，此后更新、停服、重启均不变；超过 `99` 会报错提示手工指定空闲两位数。约定：**一台机器一次只开一个新服；停服用 `stop`，永久下线才用 `down` 且先从 GM 后台摘除**。
+- **自动端口分配（`PORT_FIX`）**：容器内端口全部固定，宿主机仅对外映射客户端 WS `191NN` 与内网 GM `193NN`（`NN` 为两位数 `PORT_FIX`）。首次 `up` 时 `run.sh` 先在锁外拉齐缺失镜像，再通过宿主机锁（Linux 用 `flock`，macOS 用 `mkdir`）保护「取已有容器最大 `skynet.port_fix` 加 1 → `compose create --pull never`」并在建容器成功后写入该服 `local.env`（`create` 失败则保持 `local.env` 不变，并发首次 `up` 自动分到不同端口），此后更新、停服、重启均不再拿锁且端口号不变；超过 `99` 会报错提示手工指定空闲两位数。约定：**停服用 `stop`，永久下线才用 `down` 且先从 GM 后台摘除**。
 - **优雅停服与卡死排查**：`stacks/game.yaml` 设置 `stop_grace_period: 8760h`，底座 `entrypoint.sh` 将 `SIGTERM`/`SIGINT` 翻译为 `skynet-stop` 优雅停服请求且**绝不强杀**。若数据库故障导致关服等待，通过 `logs -f game` 查看原因；恢复数据库后会自动排空退出，若单个服务关闭失败可修复后再次执行 `stop`。
 - **正式服停服更新**：同大区所有服一起备份数据库并更新；先调游戏服签名 GM `POST /gm/maintenance` 开启维护（带测试账号白名单，维护状态会持久化进 `server_meta`，重启仍生效；同时在 GM 后台更新对外服务器列表展示）→ `run.sh prod-8-1 stop` → 覆盖新部署包（不含 `local.env` 与 `secrets/prod/`；注意 `tar -xzf` 覆盖不会清理 `data/` 中已删除的旧配表文件，如有删表须手动清理）→ 修改 `IMAGE_TAG` 并 `check`（若配置私仓 `IMAGE_PREFIX`，**必须以 `/` 结尾**，如 `harbor.internal/game/`）→ 直接 `run.sh prod-8-1 up`（起服即保持维护态，无需再等待签名过期）→ 白名单测试账号验证通过后调 `POST /gm/maintenance` 关闭维护并对外开放。
 - **不停服热更新配表**：逐文件覆盖部署目录 `data/` 下变更配表（**禁止整目录删除重建**，否则容器仍持有旧目录 inode），随后通过签名 GM 执行 `POST /gm/reload_data`。
 - **不停服逻辑热修（`hotfix`）**：先在同版本测试服演练通过；仅支持修改函数体，不可新增文件或数据字段；无源码正式服执行 `hotfix` 前，须将补丁文件放到 `<部署目录>/server/<相对 server/ 的路径>`（例如 `/data/apps/sg-8/server/game/src/service/login/init.lua`）。`run.sh hotfix` 会先将补丁拷入容器临时目录并用内置 Lua 检查语法，语法错误会直接报错退出且不动正式路径；若因改了字段、改了常量或模块执行报错等非语法原因被底座拒绝，此时容器内已是新文件，须尽快修复重跑或还原原文件重跑，且补丁必须合入下个版本镜像。
-- **迁服（`relocate`）**：先在旧机器 `run.sh prod-8-1 down`（坏机先在安全组断库，严禁同服双活写库/撞 UUID）→ 拷贝 `local.env` 与 `secrets/prod/` 到新机器并删除 `PORT_FIX` 行、修改绑定 IP → 新机器 `check` / `up` 并更新 GM 后台与负载均衡。
+- **迁服（`relocate`）**：先在旧机器 `run.sh prod-8-1 down`（坏机先在安全组断库；`game` 节点的 Redis 启动锁会自动拦截同 `AREA_ID` + `SERVER_ID` 双开，旧实例未退净或锁未过期前新机器不会启动成功）→ 拷贝 `local.env` 与 `secrets/prod/` 到新机器并删除 `PORT_FIX` 行、修改绑定 IP → 新机器 `check` / `up` 并更新 GM 后台与负载均衡。
 
 ---
 

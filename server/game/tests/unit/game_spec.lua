@@ -193,6 +193,12 @@ describe("game config and main", function()
                     start_cb = fn
                 end,
             },
+            ["helper.crypto"] = {
+                random_hex = function(n)
+                    calls[#calls + 1] = { "crypto.random_hex", n }
+                    return "fixed-main-boot-id-0123456789abcd"
+                end,
+            },
             ["helper.protobuf"] = {
                 load = function(dir)
                     calls[#calls + 1] = { "protobuf.load", dir }
@@ -209,8 +215,8 @@ describe("game config and main", function()
                 end,
             },
             ["game.server_meta"] = {
-                init = function()
-                    calls[#calls + 1] = { "server_meta.init" }
+                init = function(opts)
+                    calls[#calls + 1] = { "server_meta.init", opts }
                 end,
             },
             ["network.nodes"] = {
@@ -247,20 +253,22 @@ describe("game config and main", function()
         start_cb(fake_node)
 
         assert.are.same({
+            { "crypto.random_hex",  16 },
             { "protobuf.load",      "../../proto" },
             { "datatable.load_dir", "../../data" },
             { "clock.init" },
-            { "launch",             "alert",         1, nil,                       ".alert" },
-            { "launch",             "database.game", 1, nil,                       ".database" },
-            { "launch",             "redis.base",    1, nil,                       ".redis" },
-            { "launch",             "uuid_mgr",      1, nil,                       ".uuid_mgr" },
-            { "server_meta.init" },
-            { "launch",             "mail",          1, nil,                       ".mail" },
-            { "launch",             "http_client",   1, nil,                       ".http_client" },
-            { "launch_indexed",     "agent",         2, nil },
-            { "launch",             "login",         1, nil,                       ".login" },
+            { "launch",             "alert",                                          1, nil,                                               ".alert" },
+            { "launch",             "redis.base",                                     1, nil,                                               ".redis" },
+            { "launch",             "boot_lock",                                      1, { boot_id = "fixed-main-boot-id-0123456789abcd" }, ".boot_lock" },
+            { "launch",             "database.game",                                  1, nil,                                               ".database" },
+            { "launch",             "uuid_mgr",                                       1, nil,                                               ".uuid_mgr" },
+            { "server_meta.init",   { boot_id = "fixed-main-boot-id-0123456789abcd" } },
+            { "launch",             "mail",                                           1, nil,                                               ".mail" },
+            { "launch",             "http_client",                                    1, nil,                                               ".http_client" },
+            { "launch_indexed",     "agent",                                          2, nil },
+            { "launch",             "login",                                          1, nil,                                               ".login" },
             { "nodes.open",         19002 },
-            { "launch",             "admin",         1, { gm_service = ".login" }, ".admin" },
+            { "launch",             "admin",                                          1, { gm_service = ".login" },                         ".admin" },
         }, calls)
 
         -- 故障测试：Redis 启动期不可用时（.redis 抛错），节点直接 fail-fast 中止后续 agent/login 拉起

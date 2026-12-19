@@ -66,15 +66,48 @@ check() {
     printf '环境 %s 配置齐全\n' "$env"
 }
 
-# 一机多开：对外端口是 191NN 和 193NN。没有 NN 就取本机最大的号加 1，写进 local.env，以后不再变。
-assign_port() {
-    [ -z "${PORT_FIX:-}" ] || return 0
+# 检查是否已声明 PORT_FIX（环境变量 / 清单 / local.env），已声明则校验并返回 0。
+has_port_fix() {
+    if [ -n "${PORT_FIX:-}" ]; then
+        check_port_fix "$PORT_FIX"
+        return 0
+    fi
     for f in "$manifest" "$local_env"; do
         if [ -f "$f" ] && grep -q '^PORT_FIX=' "$f"; then
             check_port_fix "$(sed -n 's/^PORT_FIX=//p' "$f" | tail -n 1)"
             return 0
         fi
     done
+    return 1
+}
+
+# 拉镜像放到端口锁外面，避免慢速网络拉取长时间占锁；传入 --pull never 或无私仓前缀时跳过。
+pull_missing_images_if_needed() {
+    skip_pull=0
+    prev_arg=
+    for a in "$@"; do
+        case "$a" in
+            --pull=never) skip_pull=1 ;;
+            never) [ "$prev_arg" != "--pull" ] || skip_pull=1 ;;
+        esac
+        prev_arg=$a
+    done
+    [ "$skip_pull" -eq 0 ] || return 0
+    img_prefix=$(compose config --environment | sed -n 's/^IMAGE_PREFIX=//p' | tail -n 1)
+    [ -n "$img_prefix" ] || return 0
+    missing_img=0
+    for img in $(compose config --images); do
+        if ! docker image inspect "$img" >/dev/null 2>&1; then
+            missing_img=1
+            break
+        fi
+    done
+    [ "$missing_img" -eq 0 ] || compose pull
+}
+
+# 锁内临界区：复查 local.env、选最大号 + 1、带 PORT_FIX 仅 create（不启动不拉镜像），成功后再写入 local.env。
+assign_port_locked() {
+    ! has_port_fix || return 0
     ports=$(docker ps -a --filter label=skynet.port_fix --format '{{.Label "skynet.port_fix"}}')
     last=$(printf '%s\n' "$ports" | awk '/^[0-9]+$/ { sub(/^0+/, ""); if ($0 + 0 > m) m = $0 + 0 } END { print m + 0 }')
     next=$((last + 1))
@@ -82,10 +115,59 @@ assign_port() {
         printf '本机 01～99 的端口修正已用完，请在 %s 中手动指定空闲的两位数 PORT_FIX\n' "$local_env" >&2
         exit 1
     fi
+    next_pf=$(printf '%02d' "$next")
+    PORT_FIX="$next_pf" compose create --pull never
     if [ -s "$local_env" ] && [ -n "$(tail -c 1 "$local_env")" ]; then
         printf '\n' >> "$local_env"
     fi
-    printf 'PORT_FIX=%02d\n' "$next" >> "$local_env"
+    printf 'PORT_FIX=%s\n' "$next_pf" >> "$local_env"
+}
+
+dir_mtime() {
+    stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || printf '0\n'
+}
+
+# 一机多开并发安全端口分配：有 flock 用 flock（Linux 部署机，进程任意退出自动放锁）；
+# 无 flock 用 mkdir 锁（macOS 开发机）：抢到锁后才设 trap，且锁目录存在满 60 秒且持锁进程不在才当残留清理。
+assign_port() {
+    ! has_port_fix || return 0
+    pull_missing_images_if_needed "$@"
+    lock_file="${SKYNET_PORT_LOCK_FILE:-/tmp/skynet-port-fix.lock}"
+    if command -v flock >/dev/null 2>&1; then
+        [ -e "$lock_file" ] || ( umask 0022; : > "$lock_file" ) 2>/dev/null || true
+        (
+            flock -x 9
+            assign_port_locked
+        ) 9<"$lock_file"
+        return 0
+    fi
+    lock_dir="${lock_file}.d"
+    waited=0
+    while ! mkdir "$lock_dir" 2>/dev/null; do
+        now_ts=$(date +%s)
+        mtime=$(dir_mtime "$lock_dir")
+        if [ "$mtime" -gt 0 ] && [ $((now_ts - mtime)) -ge 60 ]; then
+            holder_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
+            if [ -z "$holder_pid" ] || ! ps -p "$holder_pid" >/dev/null 2>&1; then
+                if mv "$lock_dir" "${lock_dir}.stale.$$" 2>/dev/null; then
+                    rm -rf "${lock_dir}.stale.$$"
+                    continue
+                fi
+            fi
+        fi
+        waited=$((waited + 1))
+        if [ "$waited" -ge 300 ]; then
+            printf '等待端口分配锁超时: %s\n' "$lock_dir" >&2
+            exit 1
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    (
+        trap 'rm -rf "$lock_dir"' EXIT INT TERM
+        printf '%s\n' "$$" > "$lock_dir/pid.tmp"
+        mv "$lock_dir/pid.tmp" "$lock_dir/pid"
+        assign_port_locked
+    )
 }
 
 # 在容器里执行：先对暂存目录内的补丁做 Lua 语法检查，全部通过才覆盖正式路径并按底座约定发起热修。
@@ -134,7 +216,7 @@ case "$cmd" in
     check) check ;;
     up)
         check
-        ! grep -Eq '^COMPOSE_FILE=.*stacks/game\.yaml' "$manifest" || assign_port
+        ! grep -Eq '^COMPOSE_FILE=.*stacks/game\.yaml' "$manifest" || assign_port "$@"
         compose up -d --remove-orphans "$@"
         ;;
     console)
