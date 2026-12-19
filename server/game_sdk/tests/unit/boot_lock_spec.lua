@@ -299,6 +299,11 @@ describe("service.boot_lock", function()
         assert.are.equal(1, #warns)  -- 同一 holder 只打一次等待日志，避免刷屏
         assert.matches("holder=boot%-old%-alive", warns[1].msg)
         assert.matches("remaining_ms=", warns[1].msg)
+        -- init 未抢到锁时调用 close() 不应触发多余 unlock RPC，也不得动他人锁
+        local calls_before_close = #redis.rpc_calls
+        assert.is_true(svc_fail:close())
+        assert.are.equal(calls_before_close, #redis.rpc_calls)
+        assert.are.equal("boot-old-alive", redis.kv["lock:boot:2:game"].val)
 
         -- 2. 旧进程在 3 秒后释放（或过期）-> 新进程在第 2 次重试（4s）抢到锁，无需傻等满整个 TTL
         sleeps = {}

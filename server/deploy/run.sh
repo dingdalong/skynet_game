@@ -163,7 +163,9 @@ assign_port() {
         sleep 0.2 2>/dev/null || sleep 1
     done
     (
-        trap 'rm -rf "$lock_dir"' EXIT INT TERM
+        trap 'rm -rf "$lock_dir"' EXIT
+        trap 'rm -rf "$lock_dir"; trap - EXIT INT; exit 130' INT
+        trap 'rm -rf "$lock_dir"; trap - EXIT TERM; exit 143' TERM
         printf '%s\n' "$$" > "$lock_dir/pid.tmp"
         mv "$lock_dir/pid.tmp" "$lock_dir/pid"
         assign_port_locked
@@ -189,6 +191,7 @@ for file in "$@"; do
 done
 for file in "$@"; do
     f=${file#./}
+    [ -f "$stage_dir/$f" ] || continue
     dst="/opt/skynet/server/$f"
     mkdir -p "$(dirname "$dst")"
     mv -f "$stage_dir/$f" "$dst"
@@ -251,7 +254,9 @@ case "$cmd" in
             done
             printf "%s\n" "$d"
         ' hotfix-stage "$@")
-        trap 'compose exec -T "$node" rm -rf "$stage_dir" >/dev/null 2>&1 || true' EXIT INT TERM
+        trap 'compose exec -T "$node" rm -rf "$stage_dir" >/dev/null 2>&1 || true' EXIT
+        trap 'compose exec -T "$node" rm -rf "$stage_dir" >/dev/null 2>&1 || true; trap - EXIT INT; exit 130' INT
+        trap 'compose exec -T "$node" rm -rf "$stage_dir" >/dev/null 2>&1 || true; trap - EXIT TERM; exit 143' TERM
         for file in "$@"; do
             f=${file#./}
             compose cp "../$f" "$node:$stage_dir/$f"

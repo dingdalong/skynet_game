@@ -237,6 +237,7 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
             secret = "top-secret",
             auth_secret = "s2",
             authSecret = "s3",
+            v2Secret = "s4",
             user_password = "pw",
             passwd = "pw2",
             ["X-Signature"] = "sig-hex",
@@ -274,6 +275,7 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         assert.are.equal("***", f.secret)
         assert.are.equal("***", f.auth_secret)
         assert.are.equal("***", f.authSecret)
+        assert.are.equal("***", f.v2Secret)
         assert.are.equal("***", f.user_password)
         assert.are.equal("***", f.passwd)
         assert.are.equal("***", f["X-Signature"])

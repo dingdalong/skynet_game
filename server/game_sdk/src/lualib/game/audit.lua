@@ -58,7 +58,7 @@ local function is_sensitive_key(key)
     end
     local normalized = key
         :gsub("(%u+)(%u%l)", "%1_%2")
-        :gsub("(%l)(%u)", "%1_%2")
+        :gsub("([%l%d])(%u)", "%1_%2")
         :lower()
         :gsub("[^%w]+", "_")
         :gsub("^_+", "")
@@ -77,19 +77,19 @@ local function is_sensitive_key(key)
     return false
 end
 
----深拷贝并脱敏审计字段，绝不原地修改调用方传入的表；遇循环引用保留原表供上层走编码降级。
+---深拷贝并脱敏审计字段，绝不原地修改调用方传入的表；遇循环引用指向脱敏副本供上层走编码降级。
 ---@param value any
----@param ancestors table<table, boolean>
+---@param ancestors table<table, table>
 ---@return any
 local function sanitize_value(value, ancestors)
     if type(value) ~= "table" then
         return value
     end
-    if ancestors[value] then
-        return value
+    if ancestors[value] ~= nil then
+        return ancestors[value]
     end
-    ancestors[value] = true
     local out = {}
+    ancestors[value] = out
     for key, item in pairs(value) do
         if is_sensitive_key(key) then
             out[key] = REDACTED

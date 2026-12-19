@@ -62,6 +62,7 @@ local RENEW_GUARD_MT = {
 ---@field retry_interval_sec number
 ---@field max_wait_ms integer
 ---@field held boolean
+---@field acquired_once boolean
 ---@field closing boolean
 ---@field renewing boolean
 ---@field timer helper.Timer?
@@ -88,6 +89,7 @@ function BootLockService:ctor()
     self.retry_interval_sec = DEFAULT_RETRY_INTERVAL_SEC
     self.max_wait_ms = DEFAULT_TTL_MS
     self.held = false
+    self.acquired_once = false
     self.closing = false
     self.renewing = false
     self.timer = nil
@@ -195,6 +197,7 @@ function BootLockService:init(params)
         end
         if acquired == true then
             self.held = true
+            self.acquired_once = true
             break
         end
 
@@ -333,7 +336,7 @@ function BootLockService:close()
     if self.timer and not self.timer.closed then
         self.timer:close(TIMER_CLOSE_WAIT_SEC)
     end
-    if self.lock_key and self.boot_id then
+    if self.acquired_once and self.lock_key and self.boot_id then
         local code, released = self:_call_redis("unlock", self.lock_key, self.boot_id)
         self.held = false
         if code ~= base_error.succ then
