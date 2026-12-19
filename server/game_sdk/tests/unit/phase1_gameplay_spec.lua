@@ -474,7 +474,10 @@ describe("Phase 1 玩法核心基础包", function()
             end,
             call_no_timeout = function(_addr, cmd, _col, q, fields)
                 assert.are.equal("store_fields", cmd)
-                meta_docs[q._id] = { _id = q._id, open_time = fields.open_time }
+                meta_docs[q._id] = meta_docs[q._id] or { _id = q._id }
+                for k, v in pairs(fields) do
+                    meta_docs[q._id][k] = type(v) == "table" and table.deep_copy(v) or v
+                end
                 return base_error.succ, 1
             end,
         }
@@ -521,6 +524,60 @@ describe("Phase 1 玩法核心基础包", function()
         assert.is_true(server_meta.set_open_time(open_ts + 7200, { env = "dev", now = t2, server_id = 2 }))
         assert.are.equal(open_ts + 3600, meta_docs["server:1"].open_time)
         assert.are.equal(open_ts + 7200, meta_docs["server:2"].open_time)
+
+        -- 维护状态存进同一 server_meta 文档：白名单存为账号字符串数组（兼容含 '.' 邮箱），$set 不覆盖 open_time
+        local default_m = server_meta.load_maintenance({ server_id = 1 })
+        assert.are.same({ enabled = false, maintain_at = 0, whitelist = {} }, default_m)
+
+        local ok_sm, err_sm = server_meta.save_maintenance({
+            enabled = true,
+            maintain_at = open_ts + 900,
+            whitelist = { ["qa.user@example.com"] = true, ["alice"] = true, ["ignored"] = false },
+        }, { server_id = 1 })
+        assert.is_true(ok_sm, tostring(err_sm))
+        assert.are.equal(open_ts + 3600, meta_docs["server:1"].open_time)
+        assert.are.same({ "alice", "qa.user@example.com" }, meta_docs["server:1"].maintenance_whitelist)
+
+        local loaded_m = server_meta.load_maintenance({ server_id = 1 })
+        assert.are.same({
+            enabled = true,
+            maintain_at = open_ts + 900,
+            whitelist = { "alice", "qa.user@example.com" },
+        }, loaded_m)
+        -- 2 服维护状态相互隔离
+        assert.are.same({ enabled = false, maintain_at = 0, whitelist = {} }, server_meta.load_maintenance({
+            server_id = 2,
+        }))
+
+        -- DB 读失败时 load_maintenance 必须 fail-fast 抛错，DB 写失败时 save_maintenance 返回 false
+        assert.error_matches(function()
+            server_meta.load_maintenance({
+                server_id = 1,
+                deps = {
+                    rpc = {
+                        call = function()
+                            return base_error.call_fail, nil
+                        end,
+                    },
+                },
+            })
+        end, "维护状态")
+        local ok_fail_save, err_fail_save = server_meta.save_maintenance({
+            enabled = false,
+            maintain_at = 0,
+            whitelist = {},
+        }, {
+            server_id = 1,
+            deps = {
+                rpc = {
+                    call_no_timeout = function()
+                        return base_error.call_fail
+                    end,
+                },
+            },
+        })
+        assert.is_false(ok_fail_save)
+        assert.matches("maintenance", err_fail_save)
     end)
 
     it("game.datatable 两段式校验与局部热更：drop 跨表校验 item、拦截小数、热更即刻生效且失败零发布", function()

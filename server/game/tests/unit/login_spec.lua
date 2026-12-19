@@ -152,6 +152,9 @@ local function setup_login(opts)
     local redis_calls = {}
     local warnings = {}
     local alerts = {}
+    local server_meta_docs = opts.server_meta_docs or {}
+    local server_meta_load_err = opts.server_meta_load_err
+    local server_meta_save_err = opts.server_meta_save_err
 
     local cfg = {
         runtime = { env = opts.env or "dev" },
@@ -338,6 +341,13 @@ local function setup_login(opts)
                     if col == "orders" then
                         return base_error.succ, orders[filter._id] and table.deep_copy(orders[filter._id]) or nil
                     end
+                    if col == "server_meta" then
+                        if server_meta_load_err ~= nil then
+                            return server_meta_load_err, nil
+                        end
+                        local doc = server_meta_docs[filter._id]
+                        return base_error.succ, doc and table.deep_copy(doc) or nil
+                    end
                     assert.are.equal("accounts", col)
                     if db_find_hook then
                         local hook_code, hook_val = db_find_hook(filter, timeout_ticks)
@@ -450,6 +460,13 @@ local function setup_login(opts)
                     local col, filter = ...
                     if col == "orders" then
                         return base_error.succ, orders[filter._id] and table.deep_copy(orders[filter._id]) or nil
+                    end
+                    if col == "server_meta" then
+                        if server_meta_load_err ~= nil then
+                            return server_meta_load_err, nil
+                        end
+                        local doc = server_meta_docs[filter._id]
+                        return base_error.succ, doc and table.deep_copy(doc) or nil
                     end
                     assert.are.equal("accounts", col)
                     if db_find_hook then
@@ -590,6 +607,14 @@ local function setup_login(opts)
                     return base_error.succ, { _id = arg1.query._id, next_id = next_pid_num - 100000 }
                 end
                 if cmd == "store_fields" and col == "server_meta" then
+                    if server_meta_save_err ~= nil then
+                        return server_meta_save_err
+                    end
+                    local id = arg1._id
+                    server_meta_docs[id] = server_meta_docs[id] or { _id = id }
+                    for k, v in pairs(arg2) do
+                        server_meta_docs[id][k] = type(v) == "table" and table.deep_copy(v) or v
+                    end
                     return base_error.succ, 1
                 end
                 if cmd == "find_and_modify" and col == "accounts" then
@@ -2241,5 +2266,110 @@ describe("login service", function()
         })
         assert.is_true(login2.ok)
         assert.are.equal("100002", login2.player_id)
+    end)
+
+    it("维护状态持久化至 server_meta：重启自动恢复、含点邮箱白名单存数组、写库失败不改内存、启动读库失败拒绝起服", function()
+        local shared_meta = {
+            ["server:1"] = {
+                _id = "server:1",
+                open_time = 1704067200,
+            },
+        }
+        local env1 = setup_login({
+            server_id = 1,
+            server_meta_docs = shared_meta,
+        })
+        finally(function()
+            env1.service:close()
+            env1.scope:restore()
+        end)
+
+        -- 1. 正常开启维护（含带 '.' 邮箱账号）-> 写入 server_meta 且不覆盖 open_time
+        local res_on = env1.service:gm_execute({}, "maintenance", {
+            enabled = true,
+            maintain_at = 1700009000,
+            whitelist = { "qa.tester@example.com", "alice" },
+        })
+        assert.is_true(res_on.ok)
+        assert.are.equal(1704067200, shared_meta["server:1"].open_time)
+        assert.is_true(shared_meta["server:1"].maintenance_enabled)
+        assert.are.equal(1700009000, shared_meta["server:1"].maintenance_maintain_at)
+        assert.are.same({ "alice", "qa.tester@example.com" }, shared_meta["server:1"].maintenance_whitelist)
+
+        -- 2. 模拟重启：新 Login:init() 自动从 server_meta 恢复维护状态与白名单，非白名单被拒，带点邮箱放行
+        env1.service:close()
+        env1.scope:restore()
+        server_meta.reset()
+
+        local env2 = setup_login({
+            server_id = 1,
+            server_meta_docs = shared_meta,
+        })
+        finally(function()
+            env2.service:close()
+            env2.scope:restore()
+        end)
+        assert.is_true(env2.service.maintenance_state.enabled)
+        assert.are.equal(1700009000, env2.service.maintenance_state.maintain_at)
+        assert.is_true(env2.service.maintenance_state.whitelist["qa.tester@example.com"])
+
+        local r_blocked = env2.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gb-m",
+            session_id = 1,
+            seq = 1,
+            budget_ticks = 1000,
+            token = auth.sign_hmac("normal_user", 1700000300, AUTH_SECRET),
+        })
+        assert.is_false(r_blocked.ok)
+        assert.are.equal(game_error.MAINTENANCE, r_blocked.code)
+
+        local r_allowed = env2.service:login({}, {
+            gate_node = "gate",
+            gate_service = "gate",
+            gate_boot = "gb-m",
+            session_id = 2,
+            seq = 1,
+            budget_ticks = 1000,
+            token = auth.sign_hmac("qa.tester@example.com", 1700000300, AUTH_SECRET),
+        })
+        assert.is_true(r_allowed.ok)
+
+        -- 3. 切维护写库失败 -> 返回错误且绝不修改内存状态，也不向对端同步
+        env2.service:close()
+        env2.scope:restore()
+        server_meta.reset()
+
+        local env3 = setup_login({
+            server_id = 1,
+            server_meta_docs = shared_meta,
+            server_meta_save_err = base_error.call_fail,
+        })
+        finally(function()
+            env3.service:close()
+            env3.scope:restore()
+        end)
+        local r_fail = env3.service:gm_execute({}, "maintenance", {
+            enabled = false,
+            maintain_at = 0,
+            whitelist = {},
+        })
+        assert.is_false(r_fail.ok)
+        assert.are.equal(game_error.INTERNAL_ERROR, r_fail.code)
+        assert.is_true(env3.service.maintenance_state.enabled)
+        assert.is_true(env3.service.maintenance_state.whitelist["qa.tester@example.com"])
+
+        -- 4. 启动期读 server_meta 失败 -> fail-fast 阻止启动，绝不当成“不在维护”放玩家进来
+        env3.service:close()
+        env3.scope:restore()
+        server_meta.reset()
+
+        assert.error_matches(function()
+            setup_login({
+                server_id = 1,
+                server_meta_load_err = base_error.call_fail,
+            })
+        end, "维护状态")
     end)
 end)

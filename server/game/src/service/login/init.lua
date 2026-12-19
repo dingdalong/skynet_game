@@ -209,6 +209,13 @@ function Login:init()
     local game_cfg = self.config.game
     local server_id = self:_server_id()
     self.boot_id = assert(server_meta.get_boot_id(), "login 启动前必须先执行 server_meta.init()")
+    -- 启动期从 server_meta 恢复持久化维护状态；读库失败直接 fail-fast 阻止启动，绝不当成非维护放行玩家。
+    local persisted_maint = server_meta.load_maintenance({ server_id = server_id })
+    self.maintenance_state = {
+        enabled = persisted_maint.enabled == true,
+        maintain_at = persisted_maint.maintain_at or 0,
+        whitelist = normalize_whitelist(persisted_maint.whitelist),
+    }
     self.id_gen = GameId:new()
     self.login_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
     self.reconnect_bucket = TokenBucket:new(game_cfg.login_rate_capacity, game_cfg.login_rate_per_sec)
@@ -223,11 +230,12 @@ function Login:init()
     log.info(
         "login",
         "init",
-        "登录服务已就绪 node=%s server_id=%d boot_id=%s topology_hash=%s",
+        "登录服务已就绪 node=%s server_id=%d boot_id=%s topology_hash=%s maintenance=%s",
         self.config.node.name,
         server_id,
         self.boot_id,
-        self.topology_hash
+        self.topology_hash,
+        tostring(self.maintenance_state.enabled)
     )
 end
 
@@ -1344,18 +1352,34 @@ function Login:_gm_maintenance(args)
         return { ok = false, code = game_error.BAD_REQUEST, error = "content must be a string" }
     end
 
-    local state = self:maintenance(nil, args.enabled, {
-        maintain_at = maintain_at,
-        whitelist = args.whitelist,
+    local next_enabled = args.enabled == true
+    local next_maintain_at = maintain_at ~= nil and maintain_at or (self.maintenance_state.maintain_at or 0)
+    local next_whitelist = args.whitelist ~= nil and normalize_whitelist(args.whitelist)
+        or table.deep_copy(self.maintenance_state.whitelist)
+
+    -- 先写库成功再改内存与同步对端，防止写库失败却改了内存导致重启丢维护状态或状态分裂。
+    local ok_save, save_err = server_meta.save_maintenance({
+        enabled = next_enabled,
+        maintain_at = next_maintain_at,
+        whitelist = next_whitelist,
+    }, { server_id = self:_server_id() })
+    if not ok_save then
+        log.failure("login", "gm_maintenance", "持久化维护状态失败 err=" .. tostring(save_err))
+        return { ok = false, code = game_error.INTERNAL_ERROR, error = save_err or "save maintenance failed" }
+    end
+
+    local state = self:maintenance(nil, next_enabled, {
+        maintain_at = next_maintain_at,
+        whitelist = next_whitelist,
     })
 
     -- 多 game 节点部署下向所有对端 @login 同步维护状态，避免网关轮询到未开启维护的节点绕过拦截。
     local peer_targets = self:_peer_login_targets()
     if next(peer_targets) ~= nil then
         local peer_results = network_rpc.select_call(peer_targets, GM_FANOUT_TIMEOUT_TICKS, "sync_maintenance",
-            args.enabled, {
-                maintain_at = maintain_at,
-                whitelist = args.whitelist,
+            next_enabled, {
+                maintain_at = next_maintain_at,
+                whitelist = next_whitelist,
             })
         for peer_name, item in pairs(peer_results) do
             if item.code ~= base_error.succ then

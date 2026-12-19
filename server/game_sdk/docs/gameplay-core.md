@@ -45,7 +45,7 @@
 
 ## 二、动态开服时间（`game.server_meta`）与惰性配额/冷却
 
-- **`game.server_meta`**：MongoDB 按 `server:<server_id>` 分服存放开服时间文档（同大区多服互不覆盖），允许未设置起服；同时写入节点级共享 `boot_id` 供 `login`/`agent` 与网关一致判断节点重启。未执行 `init()` / `attach()`（或 `publish_local()`）前调用读取接口直接抛错，`attach()` 拿不到频道也 fail-fast 抛错。签名 GM `set_open_time` 更新并广播刷新全服缓存（同 VM 回调正确传递旧值）；生产环境或未知运行环境（fail-closed 按 `prod` 处理）已正式开服后须显式传 `force = true`。未开服时 `open_day()` 返回 `1`，以 `is_opened()` 判定是否开服。
+- **`game.server_meta`**：MongoDB 按 `server:<server_id>` 分服存放开服时间与持久化维护状态（开关、`maintain_at` 与账号字符串数组形式白名单，兼容含 `.` 邮箱且 `$set` 不覆盖开服时间；同大区多服互不覆盖），允许未设置开服时间起服，维护状态读库失败则 fail-fast 阻止起服；同时写入节点级共享 `boot_id` 供 `login`/`agent` 与网关一致判断节点重启。未执行 `init()` / `attach()`（或 `publish_local()`）前调用读取接口直接抛错，`attach()` 拿不到频道也 fail-fast 抛错。签名 GM `set_open_time` 更新并广播刷新全服缓存（同 VM 回调正确传递旧值）；生产环境或未知运行环境（fail-closed 按 `prod` 处理）已正式开服后须显式传 `force = true`。未开服时 `open_day()` 返回 `1`，以 `is_opened()` 判定是否开服。
 - **惰性配额（`game.quota`）与冷却（`game.cooldown`）**：零定时器、无需在 `on_new_day`/`on_new_week` 写样板清零，按 `game.calendar` 周期序号或 `game.clock.now()` 惰性判定，支持陈旧条目清理与 BSON 安全序列化。
 
 ---

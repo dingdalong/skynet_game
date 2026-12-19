@@ -88,10 +88,29 @@ assign_port() {
     printf 'PORT_FIX=%02d\n' "$next" >> "$local_env"
 }
 
-# 在容器里执行：按底座约定写热修请求，等结果。本节点的文件写 src/...，公共层写 ../game_sdk/src/...
+# 在容器里执行：先对暂存目录内的补丁做 Lua 语法检查，全部通过才覆盖正式路径并按底座约定发起热修。
+# 本节点的文件写 src/...，公共层写 ../game_sdk/src/...
 # shellcheck disable=SC2016
 HOTFIX_REQUEST='
-node=$1; shift
+node=$1; stage_dir=$2; shift 2
+trap '\''rm -rf "$stage_dir"'\'' EXIT
+for file in "$@"; do
+    f=${file#./}
+    HOTFIX_CHECK_FILE="$stage_dir/$f" ../skynet_base/bin/lua -e '\''
+        local p = assert(os.getenv("HOTFIX_CHECK_FILE"))
+        local fn, err = loadfile(p, "t")
+        if not fn then
+            io.stderr:write("热修语法检查失败: " .. tostring(err) .. "\n")
+            os.exit(1)
+        end
+    '\''
+done
+for file in "$@"; do
+    f=${file#./}
+    dst="/opt/skynet/server/$f"
+    mkdir -p "$(dirname "$dst")"
+    mv -f "$stage_dir/$f" "$dst"
+done
 cd "${NODE_CONTROL_DIR:-/tmp}"; token=$(date +%s)-$$
 {
     printf "%s\n" "$token"
@@ -108,7 +127,7 @@ for _ in $(seq 30); do
     [ "$(sed -n 2p skynet-hotfix-result)" != ok ] || exit 0
     break
 done
-echo "热修没有成功。容器里已经是新文件，请尽快改好再执行一次，或换回原文件再执行一次" >&2; exit 1
+echo "热修没有成功（语法检查已通过，容器里已是新文件），请尽快改好再执行一次，或换回原文件再执行一次" >&2; exit 1
 '
 
 case "$cmd" in
@@ -133,13 +152,29 @@ case "$cmd" in
         shift
         [ $# -gt 0 ] || { echo '请至少提供一个要热修的文件路径（相对 server/）' >&2; exit 1; }
         for file in "$@"; do
-            [ -f "../${file#./}" ] || { printf '找不到待热修文件: ../%s\n' "${file#./}" >&2; exit 1; }
+            f=${file#./}
+            case "$f" in
+                ''|/*|..|../*|*/..|*/../*)
+                    printf '非法待热修路径（必须相对 server/ 且不含 ..）: %s\n' "$file" >&2
+                    exit 1
+                    ;;
+            esac
+            [ -f "../$f" ] || { printf '找不到待热修文件: ../%s\n' "$f" >&2; exit 1; }
         done
+        stage_dir=$(compose exec -T "$node" sh -euc '
+            d=$(mktemp -d /tmp/skynet-hotfix.XXXXXX)
+            for file in "$@"; do
+                f=${file#./}
+                mkdir -p "$d/$(dirname "$f")"
+            done
+            printf "%s\n" "$d"
+        ' hotfix-stage "$@")
+        trap 'compose exec -T "$node" rm -rf "$stage_dir" >/dev/null 2>&1 || true' EXIT INT TERM
         for file in "$@"; do
             f=${file#./}
-            compose cp "../$f" "$node:/opt/skynet/server/$f"
+            compose cp "../$f" "$node:$stage_dir/$f"
         done
-        compose exec -T "$node" sh -euc "$HOTFIX_REQUEST" hotfix "$node" "$@"
+        compose exec -T "$node" sh -euc "$HOTFIX_REQUEST" hotfix "$node" "$stage_dir" "$@"
         ;;
     reset-db)
         # 清库：reset-db <大区 ID>。只有清单里带了 reset-db.yaml 的开发环境能用，正式服没有。

@@ -850,12 +850,31 @@ local function run_phase1(
         local phase1_fix_id = uuid.split(generated_uuid).fix_id
         support.equal(phase1_fix_id, boot_fix_id, "阶段 1 生成 UUID 的 fix_id 应与启动登记编号一致")
 
+        -- 18. 设置开服时间并开启维护（含带 '.' 邮箱白名单），验证停服重启后维护状态持久化不丢失且不覆盖开服时间
+        local expected_open_time = os.time() - 3600
+        local open_st, open_body = post_gm(game_admin_host, admin_secret, "set_open_time", {
+            open_time = expected_open_time,
+        })
+        support.equal(open_st, 200, "阶段 1 POST /gm/set_open_time 应返回 200")
+        support.equal(open_body and open_body.ok, true)
+
+        local expected_maint_at = os.time() + 1800
+        local p1_maint_st, p1_maint_body = post_gm(game_admin_host, admin_secret, "maintenance", {
+            enabled = true,
+            maintain_at = expected_maint_at,
+            whitelist = { "smoke_alice", "qa.tester@example.com" },
+        })
+        support.equal(p1_maint_st, 200, "阶段 1 停服前开启维护 POST /gm/maintenance 应返回 200")
+        support.equal(p1_maint_body and p1_maint_body.ok, true)
+
         support.write(state_file, assert(cjson.encode({
             player_a_id = login_a.player_id,
             player_a_count = 43,
             player_b_id = login_b.player_id,
             player_b_count = 7,
             uuid_fix_id = phase1_fix_id,
+            expected_open_time = expected_open_time,
+            expected_maint_at = expected_maint_at,
         })))
     end, debug.traceback)
 
@@ -1147,14 +1166,56 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(inbox2_body.result.created, true)
         support.equal(inbox2_body.result.status, "pending")
 
-        -- 验证 A 停机存盘 + 重启加载持久化（延续 set_count=42 + EchoReq=43 -> 44）
+        -- 验证重启后持久化维护状态仍生效：非白名单 B 被拒(MAINTENANCE)，白名单 A 照常登录，且 server_meta 保留 open_time 与数组白名单
+        local token_b = auth.sign_hmac("smoke_bob", os.time() + 240, auth_secret)
+        client_b:connect()
+        local maint_restart_b_frame, maint_restart_b_body = assert(client_b:login(token_b, {
+            client_version = "1.0.0",
+            client_info = { platform = "test", device_id = "dev-b-maint-restart", channel = "smoke" },
+        }))
+        support.equal(
+            maint_restart_b_frame.code,
+            game_error.MAINTENANCE,
+            "重启后持久化维护状态应仍拦截非白名单玩家 B"
+        )
+        support.equal(maint_restart_b_body, nil)
+        client_b:close()
+
+        do
+            local mclient = mongo.client({
+                host = os.getenv("MONGO_HOST") or "127.0.0.1",
+                port = tonumber(os.getenv("MONGO_PORT") or "27017"),
+                username = "root",
+                password = assert(os.getenv("MONGO_ROOT_PASSWORD"), "缺少 MONGO_ROOT_PASSWORD"),
+                authdb = "admin",
+            })
+            local ok_m, err_m = xpcall(function()
+                local meta_doc = assert(
+                    mclient:getDB("skynet_game_" .. area_id):getCollection("server_meta"):findOne({ _id = "server:1" }),
+                    "重启后 server_meta 文档应存在"
+                )
+                support.equal(meta_doc.open_time, saved_state.expected_open_time, "写维护状态不得覆盖 open_time")
+                support.equal(meta_doc.maintenance_enabled, true, "server_meta 应持久化 maintenance_enabled=true")
+                support.equal(meta_doc.maintenance_maintain_at, saved_state.expected_maint_at)
+                assert(
+                    type(meta_doc.maintenance_whitelist) == "table"
+                    and meta_doc.maintenance_whitelist[1] == "qa.tester@example.com"
+                    and meta_doc.maintenance_whitelist[2] == "smoke_alice",
+                    "maintenance_whitelist 应以排序账号数组存入 MongoDB（支持含 '.' 邮箱）"
+                )
+            end, debug.traceback)
+            mclient:disconnect()
+            assert(ok_m, err_m)
+        end
+
+        -- 验证 A 停机存盘 + 重启加载持久化（白名单在维护期仍可登录，延续 set_count=42 + EchoReq=43 -> 44）
         client_a:connect()
         local token_a = auth.sign_hmac("smoke_alice", os.time() + 240, auth_secret)
         local login_a_frame, login_a_res = assert(client_a:login(token_a, {
             client_version = "1.0.0",
             client_info = { platform = "test", device_id = "dev-a-restart", channel = "smoke" },
         }))
-        support.equal(login_a_frame.code, game_error.OK, "重启后 Client A 登录应成功")
+        support.equal(login_a_frame.code, game_error.OK, "重启后白名单 Client A 登录应成功")
         support.equal(login_a_res.player_id, expected_a_pid, "重启后应保持同一 player_id")
         local ready_a_p2 = assert(client_a:ready())
         support.equal(ready_a_p2.code, game_error.OK, "重启后 Client A Ready 应成功")
@@ -1166,9 +1227,17 @@ local function run_phase2(ws_url, auth_secret, admin_secret, game_admin_host, st
         support.equal(echo_a.count, expected_a_count + 1, "停机存盘并重启后 A Echo 计数应续接")
         support.equal(echo_a.demo_item_name, expected_demo_name)
 
+        -- 关闭维护后验证 B 登录与离线收件箱消费
+        local p2_maint_off_st, p2_maint_off_body = post_gm(game_admin_host, admin_secret, "maintenance", {
+            enabled = false,
+            maintain_at = 0,
+            whitelist = {},
+        })
+        support.equal(p2_maint_off_st, 200, "阶段 2 关闭维护 POST /gm/maintenance 应返回 200")
+        support.equal(p2_maint_off_body and p2_maint_off_body.ok, true)
+
         -- 验证 B：阶段 1 的 pending_ops 保持 done（不会重复发放），且阶段 2 离线投递的 +5 在登录时被原子认领生效
         client_b:connect()
-        local token_b = auth.sign_hmac("smoke_bob", os.time() + 240, auth_secret)
         local login_b_frame, login_b_res = assert(client_b:login(token_b, {
             client_version = "1.0.0",
             client_info = { platform = "test", device_id = "dev-b-restart", channel = "smoke" },

@@ -1,5 +1,6 @@
 local base_error = require("base_error")
 local crypto = require("helper.crypto")
+local bson_util = require("game.bson_util")
 local calendar = require("game.calendar")
 local clock = require("game.clock")
 
@@ -258,6 +259,117 @@ function ServerMeta.publish_local(open_time, opts)
         })
     end
     return normalized
+end
+
+---@param raw any
+---@return string[]? list
+---@return string? err
+local function normalize_whitelist_array(raw)
+    if raw == nil then
+        return {}, nil
+    end
+    if type(raw) ~= "table" then
+        return nil, "whitelist must be a table"
+    end
+    local seen = {}
+    local out = {}
+    for k, v in pairs(raw) do
+        local acc
+        if type(k) == "number" and math.type(k) == "integer" and type(v) == "string" and v ~= "" then
+            acc = v
+        elseif type(k) == "string" and k ~= "" and type(v) == "boolean" then
+            if v then
+                acc = k
+            end
+        else
+            return nil, "whitelist contains invalid entry"
+        end
+        if acc ~= nil then
+            local ok_s, s_err = bson_util.check_safe_string(acc, "maintenance whitelist", false)
+            if not ok_s then
+                return nil, tostring(s_err)
+            end
+            if not seen[acc] then
+                seen[acc] = true
+                out[#out + 1] = acc
+            end
+        end
+    end
+    table.sort(out)
+    return out, nil
+end
+
+---从 MongoDB `server_meta` 单文档读取本服维护状态；读库失败直接抛错（fail-fast，绝不当成非维护放行）。
+---@param opts game.ServerMetaOptions?
+---@return { enabled: boolean, maintain_at: integer, whitelist: string[] }
+function ServerMeta.load_maintenance(opts)
+    assert(opts == nil or type(opts) == "table", "opts 必须是 table 或 nil")
+    local rpc = get_dep("rpc", "network.rpc", opts)
+    local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
+    local collection = (opts and opts.collection) or DEFAULT_COLLECTION
+    local doc_id = resolve_server_doc(opts)
+
+    local code, doc = rpc.call(db_addr, "find_one", collection, { _id = doc_id })
+    assert(code == base_error.succ, "加载 server_meta 维护状态失败 code=" .. tostring(code))
+    if type(doc) ~= "table" then
+        return {
+            enabled = false,
+            maintain_at = 0,
+            whitelist = {},
+        }
+    end
+    local maintain_at = 0
+    if type(doc.maintenance_maintain_at) == "number"
+        and math.type(doc.maintenance_maintain_at) == "integer"
+        and doc.maintenance_maintain_at >= 0
+    then
+        maintain_at = doc.maintenance_maintain_at
+    end
+    local whitelist, wl_err = normalize_whitelist_array(doc.maintenance_whitelist)
+    assert(whitelist ~= nil, "server_meta 维护白名单格式非法: " .. tostring(wl_err))
+    return {
+        enabled = doc.maintenance_enabled == true,
+        maintain_at = maintain_at,
+        whitelist = whitelist,
+    }
+end
+
+---将本服维护状态经 `$set` 写入 MongoDB `server_meta`（白名单存为账号字符串数组兼容含 `.` 邮箱，且不覆盖开服时间）。
+---@param maint { enabled: boolean, maintain_at: integer?, whitelist: table? }
+---@param opts game.ServerMetaOptions?
+---@return boolean ok
+---@return string? err
+function ServerMeta.save_maintenance(maint, opts)
+    if type(maint) ~= "table" then
+        return false, "maintenance state must be a table"
+    end
+    if type(maint.enabled) ~= "boolean" then
+        return false, "maintenance enabled must be a boolean"
+    end
+    local maintain_at = maint.maintain_at == nil and 0 or maint.maintain_at
+    if type(maintain_at) ~= "number" or math.type(maintain_at) ~= "integer" or maintain_at < 0 then
+        return false, "maintenance maintain_at must be a non-negative integer"
+    end
+    local whitelist, wl_err = normalize_whitelist_array(maint.whitelist)
+    if whitelist == nil then
+        return false, wl_err
+    end
+    assert(opts == nil or type(opts) == "table", "opts 必须是 table 或 nil")
+
+    local rpc = get_dep("rpc", "network.rpc", opts)
+    local db_addr = (opts and opts.db_addr) or DEFAULT_DB_ADDR
+    local collection = (opts and opts.collection) or DEFAULT_COLLECTION
+    local doc_id = resolve_server_doc(opts)
+    local code = rpc.call_no_timeout(db_addr, "store_fields", collection, { _id = doc_id }, {
+        maintenance_enabled = maint.enabled,
+        maintenance_maintain_at = maintain_at,
+        maintenance_whitelist = whitelist,
+        maintenance_updated_at = os.time(),
+    }, { upsert = true })
+    if code ~= base_error.succ then
+        return false, "store server_meta maintenance failed: " .. tostring(code)
+    end
+    return true, nil
 end
 
 ---动态设置开服时间（写入 MongoDB `server_meta` 并广播刷新本节点全部服务缓存）。
