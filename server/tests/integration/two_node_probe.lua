@@ -1,4 +1,5 @@
 local skynet = require("skynet")
+local sharetable = require("skynet.sharetable")
 local httpc = require("http.httpc")
 local mongo = require("skynet.db.mongo")
 local bson = require("bson")
@@ -231,6 +232,20 @@ local function run_phase1(
 
     local ok, err = xpcall(function()
         httpc.timeout = HTTP_TIMEOUT_TICKS
+
+        -- 0. sharetable 真实打包校验：两个键指向同一子表，发布后均能正确读出且天然解耦
+        local shared_entry = { id = 1001, code = "demo_alpha", name = "Shared Alpha" }
+        sharetable.loadtable("smoke_shared_alias", {
+            [1001] = shared_entry,
+            by_code = { demo_alpha = shared_entry },
+        })
+        local queried_shared = assert(sharetable.query("smoke_shared_alias"), "sharetable 查询共享子表失败")
+        support.equal(queried_shared[1001].name, "Shared Alpha", "主索引应读到共享子表内容")
+        support.equal(queried_shared.by_code.demo_alpha.name, "Shared Alpha", "二级索引应读到共享子表内容")
+        assert(
+            queried_shared[1001] ~= queried_shared.by_code.demo_alpha,
+            "真实 sharetable 经 skynet.pack 发布后共享子表应各自独立"
+        )
 
         -- 1. 未登录发送业务请求 -> ErrorCode.UNAUTHORIZED (401)
         client_a:connect()

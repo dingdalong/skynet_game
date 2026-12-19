@@ -486,6 +486,19 @@ function Agent:send_kick(gate_node, gate_service, gate_boot, session_id, frame, 
     )
 end
 
+---进入指定玩家的串行队列并登记当前协程所属玩家（`<close>` 守卫自动恢复，原样透传全部返回值）。
+---@param pid string
+---@param fn fun(): ...
+---@return any ...
+function Agent:_run_player(pid, fn)
+    return self.queue:run(pid, function()
+        local prev = player_call.set_current_player(pid)
+        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
+        local _ = _pc_guard
+        return fn()
+    end)
+end
+
 ---@param player game.Player
 ---@param is_first boolean?
 function Agent:_schedule_periodic_save(player, is_first)
@@ -517,7 +530,7 @@ function Agent:_commit_async_save_loop(pid, expected_player, snapshot)
             break
         end
         if expected_player.resave_after_flight then
-            self.queue:run(pid, function()
+            self:_run_player(pid, function()
                 expected_player.resave_after_flight = false
                 if self.players[pid] ~= expected_player or self.closing or expected_player.state == "unloaded" then
                     return
@@ -536,7 +549,7 @@ function Agent:_trigger_async_save(pid, expected_player)
     end
     skynet.fork(function()
         local snapshot
-        self.queue:run(pid, function()
+        self:_run_player(pid, function()
             if self.players[pid] ~= expected_player or self.closing or expected_player.state == "unloaded" then
                 return
             end
@@ -634,9 +647,6 @@ function Agent:_settle_claimed_ops_on_abort(player, ops)
     if type(ops) ~= "table" or #ops == 0 then
         return
     end
-    local prev = player_call.set_current_player(player.player_id)
-    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-    local _ = _pc_guard
 
     player:check_rollover()
     local applied_count, failed_ops = player:apply_claimed_inbox_ops(ops)
@@ -688,7 +698,7 @@ end
 ---@param expected_player game.Player
 function Agent:_on_periodic_save(pid, expected_player)
     local snapshot
-    self.queue:run(pid, function()
+    self:_run_player(pid, function()
         if self.players[pid] ~= expected_player or self.closing or expected_player.state == "unloaded" then
             return
         end
@@ -752,7 +762,7 @@ end
 ---@param method string
 ---@param packed_args table
 function Agent:_on_player_timer(pid, expected_player, is_every, meta, module_name, method, packed_args)
-    self.queue:run(pid, function()
+    self:_run_player(pid, function()
         -- 按对象身份校验（防 ABA：玩家登出重登为新实例时丢弃旧定时器），并拦截已登出、已取消或关服状态。
         if
             self.players[pid] ~= expected_player
@@ -778,9 +788,6 @@ function Agent:_on_player_timer(pid, expected_player, is_every, meta, module_nam
             )
             return
         end
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
         local ok, err = xpcall(fn, debug.traceback, mod, table.unpack(packed_args, 1, packed_args.n))
         if not ok then
             log.failure(
@@ -797,9 +804,6 @@ end
 function Agent:_enter_grace(player)
     player:detach_session()
     self:_set_player_state(player, "grace")
-    local prev = player_call.set_current_player(player.player_id)
-    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-    local _ = _pc_guard
     player:call_hook("on_disconnect")
 end
 
@@ -859,7 +863,7 @@ function Agent:_run_unload_worker()
         do
             local _pid_guard <close> = setmetatable({ owner = self, pid = pid }, UNLOAD_PID_GUARD_MT)
             local _ = _pid_guard
-            local ok, err = xpcall(self.queue.run, debug.traceback, self.queue, pid, function()
+            local ok, err = xpcall(self._run_player, debug.traceback, self, pid, function()
                 self:_unload_expired_player(pid, expected_player)
             end)
             if not ok then
@@ -925,10 +929,6 @@ function Agent:_unload_expired_player(pid, expected_player)
     self.busy[pid] = "unloading"
     local _busy_guard <close> = setmetatable({ owner = self, pid = pid, state = "unloading" }, BUSY_GUARD_MT)
     local _ = _busy_guard
-
-    local prev = player_call.set_current_player(pid)
-    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-    local _ = _pc_guard
 
     if expected_player:has_session() then
         expected_player:send_kick(game_error.KICK_IDLE_TIMEOUT, false, "session timeout")
@@ -1003,7 +1003,7 @@ function Agent:login(_, req)
     local need_save = false
     local need_more_inbox = false
 
-    local res = self.queue:run(pid, function()
+    local res = self:_run_player(pid, function()
         if self.closing then
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
@@ -1016,10 +1016,6 @@ function Agent:login(_, req)
         self.busy[pid] = "logging_in"
         local _busy_guard <close> = setmetatable({ owner = self, pid = pid, state = "logging_in" }, BUSY_GUARD_MT)
         local _ = _busy_guard
-
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
 
         local is_new_loaded = self.players[pid] == nil
         local player = self.players[pid]
@@ -1212,7 +1208,7 @@ function Agent:reconnect(_, req)
         return { ok = false, code = game_error.SERVER_BUSY, error = "reconnect timeout" }
     end
 
-    local res = self.queue:run(pid, function()
+    local res = self:_run_player(pid, function()
         if self.closing then
             return { ok = false, code = game_error.SERVER_BUSY, error = "agent closing" }
         end
@@ -1278,10 +1274,6 @@ function Agent:reconnect(_, req)
         for i = 1, #replay_frames do
             self:_collect_or_enqueue(collector, req, replay_frames[i])
         end
-
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
 
         player:check_rollover()
         player:call_hook("on_reconnect")
@@ -1491,10 +1483,6 @@ function Agent:_dispatch_client_request(pid, gate_node, gate_service, gate_boot,
 
     player:touch_activity()
 
-    local prev = player_call.set_current_player(pid)
-    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-    local _ = _pc_guard
-
     if is_ping_req then
         player:check_rollover()
         local ok_ping, ping_body = pcall(protocol.decode_payload, "PingReq", payload)
@@ -1599,7 +1587,7 @@ function Agent:client(_, pid, gate_node, gate_service, gate_boot, session_id, ms
         return
     end
     -- 严禁在进入 keyed_queue 前产生任何让出，保证单玩家客户端消息严格保序。
-    self.queue:run(pid, function()
+    self:_run_player(pid, function()
         local started, scale = Metrics.clock_start()
         local msg_label, err_code = self:_dispatch_client_request(
             pid,
@@ -1623,7 +1611,7 @@ end
 ---@param gate_boot string
 ---@param session_id integer
 function Agent:disconnect(_, pid, gate_node, gate_service, gate_boot, session_id)
-    self.queue:run(pid, function()
+    self:_run_player(pid, function()
         local player = self.players[pid]
         if not player or not player:matches_session(gate_node, gate_service, gate_boot, session_id) then
             return
@@ -1643,11 +1631,11 @@ end
 ---@param fn fun()
 function Agent:_dispatch_player_async(pid, fn)
     if self.queue:pending(pid) == 0 then
-        self.queue:run(pid, fn)
+        self:_run_player(pid, fn)
         return
     end
     skynet.fork(function()
-        self.queue:run(pid, fn)
+        self:_run_player(pid, fn)
     end)
 end
 
@@ -1659,8 +1647,8 @@ function Agent:_run_players_parallel(pids, fn)
     for i = 1, #pids do
         local pid = pids[i]
         if self.queue:pending(pid) == 0 then
-            local ok, err = xpcall(self.queue.run, debug.traceback, self.queue, pid, function()
-                fn(pid)
+            local ok, err = xpcall(self._run_player, debug.traceback, self, pid, function()
+                return fn(pid)
             end)
             if not ok then
                 log.failure(
@@ -1681,8 +1669,8 @@ function Agent:_run_players_parallel(pids, fn)
     for i = 1, #busy_pids do
         local pid = busy_pids[i]
         skynet.fork(function()
-            local ok, err = xpcall(self.queue.run, debug.traceback, self.queue, pid, function()
-                fn(pid)
+            local ok, err = xpcall(self._run_player, debug.traceback, self, pid, function()
+                return fn(pid)
             end)
             if not ok then
                 log.failure(
@@ -1710,7 +1698,7 @@ function Agent:push(_, pid, msg_id, payload)
     if not self.players[pid] and not self.busy[pid] then
         return
     end
-    self.queue:run(pid, function()
+    self:_run_player(pid, function()
         local player = self.players[pid]
         if player and player:can_push() then
             player:send_raw_push(msg_id, payload)
@@ -1776,7 +1764,7 @@ function Agent:kick(_, pid, reason, fatal, message)
     if not self.players[pid] and not self.busy[pid] then
         return false
     end
-    return self.queue:run(pid, function()
+    return self:_run_player(pid, function()
         local player = self.players[pid]
         if not player or player.state == "unloaded" then
             return false
@@ -1883,9 +1871,6 @@ function Agent:set_clock_offset(_, offset_sec, trigger_rollover)
         self:_run_players_parallel(pids, function(pid)
             local player = self.players[pid]
             if player and player.state == "online" and not player.logged_out then
-                local prev = player_call.set_current_player(pid)
-                local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-                local _ = _pc_guard
                 local rolled_day, rolled_week = player:check_rollover()
                 if rolled_day then
                     rolled_day_count = rolled_day_count + 1
@@ -1922,7 +1907,7 @@ function Agent:player_cmd(_, pid, module_name, cmd_name, args)
         return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
     end
 
-    local res = self.queue:run(pid, function()
+    local res = self:_run_player(pid, function()
         local player = self.players[pid]
         if
             not player
@@ -1931,10 +1916,6 @@ function Agent:player_cmd(_, pid, module_name, cmd_name, args)
         then
             return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
         end
-
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
 
         player:check_rollover()
 
@@ -1975,7 +1956,7 @@ function Agent:player_gm(_, pid, command, args)
         return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
     end
 
-    local res = self.queue:run(pid, function()
+    local res = self:_run_player(pid, function()
         local player = self.players[pid]
         if
             not player
@@ -1984,10 +1965,6 @@ function Agent:player_gm(_, pid, command, args)
         then
             return { ok = false, code = game_error.NOT_ONLINE, error = "player not online" }
         end
-
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
 
         player:check_rollover()
 
@@ -2026,7 +2003,7 @@ function Agent:wake_inbox(_, pid)
     local need_save = false
     local need_more_inbox = false
 
-    self.queue:run(pid, function()
+    self:_run_player(pid, function()
         local player = self.players[pid]
         if
             self.closing
@@ -2036,10 +2013,6 @@ function Agent:wake_inbox(_, pid)
         then
             return
         end
-
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
 
         player:check_rollover()
         local inbox_ops, claim_err = self:_claim_inbox_batch(pid, player.db_addr)
@@ -2084,9 +2057,6 @@ function Agent:_prepare_shutdown_player(pid)
     if not player then
         return
     end
-    local prev = player_call.set_current_player(pid)
-    local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-    local _ = _pc_guard
 
     if player:has_session() then
         player:send_kick(game_error.KICK_SERVER_SHUTDOWN, false, "server shutting down")
@@ -2105,14 +2075,11 @@ end
 ---@param max_retries integer
 ---@return boolean
 function Agent:_save_shutdown_player(pid, max_retries)
-    return self.queue:run(pid, function()
+    return self:_run_player(pid, function()
         local player = self.players[pid]
         if not player then
             return true
         end
-        local prev = player_call.set_current_player(pid)
-        local _pc_guard <close> = setmetatable({ prev = prev }, PLAYER_CALL_GUARD_MT)
-        local _ = _pc_guard
 
         local ok_save, save_err = false, nil
         for attempt = 1, max_retries do

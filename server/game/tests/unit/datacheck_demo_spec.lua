@@ -67,7 +67,7 @@ describe("datacheck.demo", function()
         datatable.reset()
     end)
 
-    it("校验真实 data/demo.lua，保留 [id] 主键索引并构建独立 by_code 二级索引", function()
+    it("校验真实 data/demo.lua，保留 [id] 主键索引并构建 by_code 二级索引", function()
         local deps = make_datatable_deps()
         datatable.set_deps(deps)
         local loaded = datatable.load_dir("../../data")
@@ -87,8 +87,6 @@ describe("datacheck.demo", function()
         assert.are.equal(2, tbl.by_code.demo_beta.level)
         assert.are.equal(1003, tbl.by_code.demo_gamma.id)
         assert.are.equal(500, tbl.by_code.demo_gamma.value)
-        -- 独立副本，无共享表引用别名
-        assert.are_not.equal(tbl[1001], tbl.by_code.demo_alpha)
     end)
 
     it("严格拒绝各类非法配表结构与字段", function()

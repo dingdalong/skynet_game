@@ -216,4 +216,110 @@ describe("game.clock, game.calendar, game.bson_util, game.gm & game.audit", func
         assert.are.equal(1, #summary.player)
         assert.are.equal("set_count", summary.player[1].name)
     end)
+
+    it("game.audit 自动拷贝脱敏敏感字段，不修改调用方原表且不误伤业务字段", function()
+        local logged = {}
+        local scope = Scope.new({
+            ["game.audit"] = false,
+            skynet = {
+                error = function(line)
+                    logged[#logged + 1] = line
+                end,
+            },
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local audit = require("game.audit")
+        local payload = {
+            player_id = "100001",
+            secret = "top-secret",
+            auth_secret = "s2",
+            authSecret = "s3",
+            user_password = "pw",
+            passwd = "pw2",
+            ["X-Signature"] = "sig-hex",
+            Authorization = "Bearer xyz",
+            cookie = "sid=1",
+            token = "raw-token",
+            access_token = "at",
+            accessToken = "at2",
+            resume_token = "rt",
+            api_key = "ak",
+            apiKey = "ak2",
+            private_key = "pk",
+            -- 非敏感游戏业务字段不得误抹
+            token_count = 50,
+            tokenCount = 60,
+            gacha_token = 3,
+            item_key = "sword_1",
+            idempotency_key = "req-1",
+            nested = {
+                refresh_token = "nested-rt",
+                session_token = "nested-st",
+                nested_secret = "nested-sec",
+                token_count = 9,
+                deep_list = {
+                    { password = "inner-pw", count = 2 },
+                },
+            },
+        }
+
+        local encoded = audit.emit("auth_check", payload)
+        local decoded = assert(cjson.decode(encoded))
+        local f = decoded.fields
+
+        -- 第一档敏感词（不区分大小写/驼峰/连字符）与第二档精确凭据字段均替换为 "***"
+        assert.are.equal("***", f.secret)
+        assert.are.equal("***", f.auth_secret)
+        assert.are.equal("***", f.authSecret)
+        assert.are.equal("***", f.user_password)
+        assert.are.equal("***", f.passwd)
+        assert.are.equal("***", f["X-Signature"])
+        assert.are.equal("***", f.Authorization)
+        assert.are.equal("***", f.cookie)
+        assert.are.equal("***", f.token)
+        assert.are.equal("***", f.access_token)
+        assert.are.equal("***", f.accessToken)
+        assert.are.equal("***", f.resume_token)
+        assert.are.equal("***", f.api_key)
+        assert.are.equal("***", f.apiKey)
+        assert.are.equal("***", f.private_key)
+        assert.are.equal("***", f.nested.refresh_token)
+        assert.are.equal("***", f.nested.session_token)
+        assert.are.equal("***", f.nested.nested_secret)
+        assert.are.equal("***", f.nested.deep_list[1].password)
+
+        -- 业务字段保持原值
+        assert.are.equal("100001", f.player_id)
+        assert.are.equal(50, f.token_count)
+        assert.are.equal(60, f.tokenCount)
+        assert.are.equal(3, f.gacha_token)
+        assert.are.equal("sword_1", f.item_key)
+        assert.are.equal("req-1", f.idempotency_key)
+        assert.are.equal(9, f.nested.token_count)
+        assert.are.equal(2, f.nested.deep_list[1].count)
+
+        -- 调用方原表及其嵌套子表绝未被原地篡改
+        assert.are.equal("top-secret", payload.secret)
+        assert.are.equal("raw-token", payload.token)
+        assert.are.equal("nested-rt", payload.nested.refresh_token)
+        assert.are.equal("inner-pw", payload.nested.deep_list[1].password)
+
+        -- 循环引用降级路径不栈溢出，保留安全摘要且不泄漏敏感值
+        local cyclic = {
+            player_id = "100001",
+            command = "login",
+            secret = "leak-me-not",
+        }
+        cyclic.self = cyclic
+        local encoded_cyc = audit.emit("cyclic_check", cyclic)
+        local dec_cyc = assert(cjson.decode(encoded_cyc))
+        assert.is_string(dec_cyc.encode_error)
+        assert.are.equal("100001", dec_cyc.fields.player_id)
+        assert.are.equal("login", dec_cyc.fields.command)
+        assert.is_nil(dec_cyc.fields.secret)
+        assert.are.equal("leak-me-not", cyclic.secret)
+    end)
 end)

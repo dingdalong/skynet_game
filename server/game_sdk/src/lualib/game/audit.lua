@@ -1,5 +1,40 @@
 local cjson = require("cjson.safe")
 
+local REDACTED = "***"
+
+-- 第一档：不会与游戏业务字段重名的敏感词（字段名规范化并按词切分后命中任意一词即脱敏）。
+local SENSITIVE_WORDS = {
+    secret = true,
+    password = true,
+    passwd = true,
+    signature = true,
+    authorization = true,
+    cookie = true,
+}
+
+-- 第二档：容易与游戏业务字段重名（如 token_count、item_key）的词，仅精确匹配完整规范化字段名。
+local SENSITIVE_EXACT_KEYS = {
+    token = true,
+    access_token = true,
+    accesstoken = true,
+    refresh_token = true,
+    refreshtoken = true,
+    resume_token = true,
+    resumetoken = true,
+    session_token = true,
+    sessiontoken = true,
+    auth_token = true,
+    authtoken = true,
+    id_token = true,
+    idtoken = true,
+    private_key = true,
+    privatekey = true,
+    api_key = true,
+    apikey = true,
+    x_api_key = true,
+    x_auth_token = true,
+}
+
 local FALLBACK_SCALAR_KEYS = {
     "scope",
     "command",
@@ -15,6 +50,57 @@ local FALLBACK_SCALAR_KEYS = {
 ---@class game.Audit
 local Audit = {}
 
+---@param key any
+---@return boolean
+local function is_sensitive_key(key)
+    if type(key) ~= "string" or key == "" then
+        return false
+    end
+    local normalized = key
+        :gsub("(%u+)(%u%l)", "%1_%2")
+        :gsub("(%l)(%u)", "%1_%2")
+        :lower()
+        :gsub("[^%w]+", "_")
+        :gsub("^_+", "")
+        :gsub("_+$", "")
+    if normalized == "" then
+        return false
+    end
+    if SENSITIVE_EXACT_KEYS[normalized] then
+        return true
+    end
+    for word in normalized:gmatch("[^_]+") do
+        if SENSITIVE_WORDS[word] then
+            return true
+        end
+    end
+    return false
+end
+
+---深拷贝并脱敏审计字段，绝不原地修改调用方传入的表；遇循环引用保留原表供上层走编码降级。
+---@param value any
+---@param ancestors table<table, boolean>
+---@return any
+local function sanitize_value(value, ancestors)
+    if type(value) ~= "table" then
+        return value
+    end
+    if ancestors[value] then
+        return value
+    end
+    ancestors[value] = true
+    local out = {}
+    for key, item in pairs(value) do
+        if is_sensitive_key(key) then
+            out[key] = REDACTED
+        else
+            out[key] = sanitize_value(item, ancestors)
+        end
+    end
+    ancestors[value] = nil
+    return out
+end
+
 ---@param fields table?
 ---@return table?
 local function extract_safe_summary(fields)
@@ -27,7 +113,7 @@ local function extract_safe_summary(fields)
         local val = fields[key]
         local t = type(val)
         if t == "string" or t == "number" or t == "boolean" then
-            summary[key] = val
+            summary[key] = is_sensitive_key(key) and REDACTED or val
         end
     end
     return next(summary) ~= nil and summary or nil
@@ -54,7 +140,7 @@ local function write_audit_line(encoded)
     end
 end
 
----输出结构化 JSON 审计日志行（直写 `skynet.error`，不受 `log.set_level` 静默过滤）。
+---输出结构化 JSON 审计日志行（直写 `skynet.error`，不受 `log.set_level` 静默过滤，编码前自动拷贝脱敏敏感字段）。
 ---@param event string
 ---@param fields table?
 ---@return string encoded
@@ -63,16 +149,17 @@ function Audit.emit(event, fields)
     assert(fields == nil or type(fields) == "table", "audit fields 必须是 table 或 nil")
 
     local ts = os.time()
+    local safe_fields = fields ~= nil and sanitize_value(fields, {}) or {}
     local encoded, err = cjson.encode({
         event = event,
         ts = ts,
-        fields = fields or {},
+        fields = safe_fields,
     })
     if type(encoded) ~= "string" then
         encoded = assert(cjson.encode({
             event = event,
             ts = ts,
-            fields = extract_safe_summary(fields),
+            fields = extract_safe_summary(safe_fields),
             encode_error = tostring(err),
         }))
     end

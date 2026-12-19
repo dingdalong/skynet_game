@@ -23,7 +23,7 @@ local function is_finite_number(value)
     return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
 
----严格校验 `data/demo.lua`，保留 `[id]` 主键索引并构建 `by_code` 二级索引（避免共享子表别名）。
+---严格校验 `data/demo.lua`，保留 `[id]` 主键索引并构建 `by_code` 二级索引。
 ---@param data table
 ---@return game.DemoTable
 function DemoCheck.check(data)
@@ -63,9 +63,8 @@ function DemoCheck.check(data)
             string.format("demo 配表条目 value 必须是 >= 0 的有限数字 id=%d", key)
         )
 
-        -- 主索引与二级索引各持独立副本，兼容 sharetable 打包与热更新替换语义。
-        validated[key] = table.deep_copy(entry)
-        by_code[entry.code] = table.deep_copy(entry)
+        validated[key] = entry
+        by_code[entry.code] = entry
     end
 
     validated.by_code = by_code
