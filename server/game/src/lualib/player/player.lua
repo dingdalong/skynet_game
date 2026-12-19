@@ -125,6 +125,62 @@ local SAVE_GUARD_MT = {
     end,
 }
 
+local CONTAINER_VALUE_KEY = {}
+local MAX_FILL_DEPTH = 64
+
+---按 ORM schema 递归补齐缺失字段零值（置于原始迁移之后、ORM `.new()` 之前，避免将老存档标脏）：
+---标量补 `0` / `""` / `false`，map/array 补 `{}`，单个子消息字段缺失保持 `nil`；已有子消息及容器内元素递归补齐；
+---字段类型损坏（非 table）时跳过不抛错，交由紧随其后的 ORM `.new()` 统一告警并拒绝登录。
+---@param schema_def table
+---@param raw_tbl any
+---@param depth integer?
+---@return any
+local function fill_schema_defaults(schema_def, raw_tbl, depth)
+    if type(schema_def) ~= "table" or type(raw_tbl) ~= "table" then
+        return raw_tbl
+    end
+    local d = depth or 1
+    if d > MAX_FILL_DEPTH then
+        return raw_tbl
+    end
+    local stype = schema_def.type
+    if stype == "struct" then
+        local fields = schema_def.fields()
+        for i = 1, #fields do
+            local fname = fields[i]
+            local fschema = schema_def[fname]
+            local ftype = fschema.type
+            local val = raw_tbl[fname]
+            if val == nil then
+                if ftype == "integer" or ftype == "number" then
+                    raw_tbl[fname] = 0
+                elseif ftype == "string" then
+                    raw_tbl[fname] = ""
+                elseif ftype == "boolean" then
+                    raw_tbl[fname] = false
+                elseif ftype == "map" or ftype == "array" then
+                    raw_tbl[fname] = {}
+                end
+            elseif type(val) == "table" and (ftype == "struct" or ftype == "map" or ftype == "array") then
+                fill_schema_defaults(fschema, val, d + 1)
+            end
+        end
+    elseif stype == "map" or stype == "array" then
+        local vschema = schema_def[CONTAINER_VALUE_KEY]
+        if type(vschema) == "table" then
+            local vtype = vschema.type
+            if vtype == "struct" or vtype == "map" or vtype == "array" then
+                for _, elem in pairs(raw_tbl) do
+                    if type(elem) == "table" then
+                        fill_schema_defaults(vschema, elem, d + 1)
+                    end
+                end
+            end
+        end
+    end
+    return raw_tbl
+end
+
 ---@param claimed_ids string[]
 ---@param done_ids string[]
 ---@return string[]
@@ -223,23 +279,23 @@ function Player:ctor(opts)
         local entry = self.registry.order[i]
         local mod = entry.cls:new(self, entry.name)
         if entry.schema ~= nil then
-            mod.data = self.save_schema[entry.schema].new({})
+            local mod_schema = self.save_schema[entry.schema]
+            mod.data = mod_schema.new(fill_schema_defaults(mod_schema, {}))
         else
             mod.data = nil
         end
         self.modules[entry.name] = mod
     end
 
-    self.data = self.save_schema.PlayerSave.new({
+    self.data = self.save_schema.PlayerSave.new(fill_schema_defaults(self.save_schema.PlayerSave, {
         account = opts.account or "",
         name = type(opts.name) == "string" and opts.name or "",
         created_at = 0,
         last_login_at = 0,
         last_day_index = 0,
         last_week_index = 0,
-        flags = {},
         applied_migrations = premarked_migrations(),
-    })
+    }))
 end
 
 ---@param target_set table
@@ -412,22 +468,22 @@ function Player:create_initial_doc()
     local now = clock.now()
     local account = self.data and self.data.account or ""
     local init_name = self.data and self.data.name or ""
-    self.data = self.save_schema.PlayerSave.new({
+    self.data = self.save_schema.PlayerSave.new(fill_schema_defaults(self.save_schema.PlayerSave, {
         account = account,
         name = init_name,
         created_at = now,
         last_login_at = now,
         last_day_index = calendar.day_index(now, self.config.calendar),
         last_week_index = calendar.week_index(now, self.config.calendar),
-        flags = {},
         applied_migrations = premarked_migrations(),
-    })
+    }))
 
     for i = 1, #self.registry.order do
         local entry = self.registry.order[i]
         local mod = self.modules[entry.name]
         if entry.schema ~= nil then
-            mod.data = self.save_schema[entry.schema].new({})
+            local mod_schema = self.save_schema[entry.schema]
+            mod.data = mod_schema.new(fill_schema_defaults(mod_schema, {}))
         else
             mod.data = nil
         end
@@ -498,8 +554,8 @@ function Player:create_initial_doc()
 end
 
 ---从已有 MongoDB 四字段文档（`player_id` / `_save_seq` / `data` / `modules`）加载玩家：
----依次执行：1) 原始迁移 `apply_raw`；2) ORM 加载；3) 业务迁移 `apply`；4) `on_load` / `on_create`。
----任一环节异常均 fail-closed 拒绝登录并告警，绝不覆盖原档；跑过任何迁移后置 `need_full_rewrite` 于下次存盘整份重写。
+---依次执行：1) 原始迁移 `apply_raw`；2) 按 schema 补齐缺失字段零值 + ORM 加载；3) 业务迁移 `apply`；4) `on_load` / `on_create`。
+---任一环节异常均 fail-closed 拒绝登录并告警，绝不覆盖原档；跑过任何迁移或为老档新建模块时置 `need_full_rewrite` 于下次存盘整份重写。
 ---@param doc table
 ---@return boolean ok
 ---@return any? err
@@ -554,14 +610,8 @@ function Player:load(doc)
         local base_ts = type(raw_data.created_at) == "number" and raw_data.created_at or now
         raw_data.last_week_index = calendar.week_index(base_ts, self.config.calendar)
     end
-    if raw_data.flags == nil then
-        raw_data.flags = {}
-    end
-    if raw_data.applied_migrations == nil then
-        raw_data.applied_migrations = {}
-    end
 
-    -- 1) 原始迁移（ORM 加载前）
+    -- 1) 原始迁移（补齐通用零值与 ORM 加载之前，保留缺失字段判定语义）
     local ok_raw, raw_applied_ids, failed_raw_id, raw_err =
         Migrations.apply_raw(self.player_id, raw_doc, Migrations.list)
     if not ok_raw then
@@ -595,8 +645,11 @@ function Player:load(doc)
         return false, "data/modules must be table"
     end
 
-    -- 2) ORM 加载
-    local ok_top, new_top_data = xpcall(self.save_schema.PlayerSave.new, debug.traceback, raw_doc.data)
+    -- 2) 按 schema 补齐缺失零值并执行 ORM 加载（均在 xpcall 内执行，坏档走统一告警与拒登）
+    local ok_top, new_top_data = xpcall(function()
+        fill_schema_defaults(self.save_schema.PlayerSave, raw_doc.data)
+        return self.save_schema.PlayerSave.new(raw_doc.data)
+    end, debug.traceback)
     if not ok_top then
         local err_msg = string.format("orm load failed player_id=%s module=_player err=%s", self.player_id,
             tostring(new_top_data))
@@ -614,7 +667,24 @@ function Player:load(doc)
             local mod_schema = self.save_schema[entry.schema]
             local mod_raw = raw_modules[entry.name]
             if mod_raw == nil then
-                new_mod_data[entry.name] = mod_schema.new({})
+                local ok_m, loaded_m = xpcall(function()
+                    return mod_schema.new(fill_schema_defaults(mod_schema, {}))
+                end, debug.traceback)
+                if not ok_m then
+                    local err_msg = string.format(
+                        "orm load failed player_id=%s module=%s err=%s",
+                        self.player_id,
+                        entry.name,
+                        tostring(loaded_m)
+                    )
+                    log.failure("player", "load", err_msg)
+                    alert.emit("player", "load_failed", err_msg, {
+                        player_id = self.player_id,
+                        module = entry.name,
+                    })
+                    return false, loaded_m
+                end
+                new_mod_data[entry.name] = loaded_m
                 created_modules[entry.name] = true
             else
                 if type(mod_raw) ~= "table" then
@@ -630,7 +700,10 @@ function Player:load(doc)
                     })
                     return false, "module payload must be table"
                 end
-                local ok_m, loaded_m = xpcall(mod_schema.new, debug.traceback, mod_raw)
+                local ok_m, loaded_m = xpcall(function()
+                    fill_schema_defaults(mod_schema, mod_raw)
+                    return mod_schema.new(mod_raw)
+                end, debug.traceback)
                 if not ok_m then
                     local err_msg = string.format(
                         "orm load failed player_id=%s module=%s err=%s",
@@ -715,13 +788,14 @@ function Player:load(doc)
         end
     end
 
-    local migrated = (#raw_applied_ids > 0) or (applied_mig > 0)
+    local has_created_modules = next(created_modules) ~= nil
+    local need_rewrite = (#raw_applied_ids > 0) or (applied_mig > 0) or has_created_modules
     self.save_seq = (type(doc._save_seq) == "number" and math.tointeger(doc._save_seq)) or 0
     self.db_write_unconfirmed = false
     self.pending_save = nil
     self.pending_mails = {}
-    self.need_full_rewrite = migrated
-    if migrated then
+    self.need_full_rewrite = need_rewrite
+    if need_rewrite then
         self.need_immediate_save = true
     end
     return true

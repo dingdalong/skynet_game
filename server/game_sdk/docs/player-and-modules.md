@@ -79,9 +79,9 @@ flowchart LR
 1. **统一四字段文档与按模块独立 ORM 根对象**：
    - `players` 文档顶层统一只保留四个字段：`player_id`、`_save_seq`、`data`、`modules`。玩家基础信息（含角色名 `data.name`、账号、登录时间、标志位、迁移记录）统一收进 `data`（`PlayerSave`），各持久化模块各自持有独立的 ORM 根对象 `self.data` 并存入 `modules.<mod>`；纯运行时模块不声明 `schema`（`self.data == nil`）。
    - 玩家存档结构由 `server/game/schema/*.proto` 独立维护（与客户端协议 `proto/` 解耦），镜像构建阶段自动执行 [gen_save_schema.sh](../../game/tools/gen_save_schema.sh) 生成 `save_schema.lua`（已移出仓库并加入 `.gitignore`）。
-2. **统一加载顺序、迁移整份重写与单模块采集隔离**：
-   - 已有存档统一通过 `Player:load` 按固定顺序执行：**原始迁移（`apply_raw`）→ ORM 加载 → 业务迁移（`apply`）→ `on_load` / `on_create`**，确保 `on_load` 构建的运行时缓存读到迁移后的最新数据。任一环节异常均严格 fail-closed 拒绝登录并告警，绝不覆盖原档。
-   - **迁移后整份重写**：只要本次加载跑过任何原始迁移或业务迁移，就给玩家打上整份重写标记并触发即时异步存盘；下次存盘直接导出整份 `data` 与 `modules` 以 `$set data`、`$set modules` 写入，不再走增量，从根源消除迁移删除字段/模块时的路径冲突；若整份导出失败，按模块采集异常处理（告警、本次不写、保留标记下次再试）。
+2. **统一加载顺序、自动补默认值、迁移与新模块整份重写及单模块采集隔离**：
+   - 已有存档统一通过 `Player:load` 按固定顺序执行：**原始迁移（`apply_raw`）→ 按 schema 补齐缺失字段零值 → ORM 加载 → 业务迁移（`apply`）→ `on_load` / `on_create`**。缺失标量补 `0`/`""`/`false`，缺失 map/array 补 `{}`，已有子消息及容器内子消息递归补齐，单个缺失子消息保持 `nil`；补齐放在 ORM 加载之前因此不会将老存档标脏，并包在 `xpcall` 内确保坏档走正常告警拒登。新号创建路径（`ctor` / `create_initial_doc`）走同一套补齐逻辑，新老存档行为一致。任一环节异常均严格 fail-closed 拒绝登录并告警，绝不覆盖原档。
+   - **迁移与新模块整份重写**：只要本次加载跑过任何原始迁移、业务迁移，或为老档补建了新增持久化模块（防止 `on_create` 只写零值或不写字段时模块未落盘、下次登录重复执行 `on_create`），就给玩家打上整份重写标记并触发即时异步存盘；下次存盘直接导出整份 `data` 与 `modules` 以 `$set data`、`$set modules` 写入，不再走增量，从根源消除路径冲突；若整份导出失败，按模块采集异常处理（告警、本次不写、保留标记下次再试）。
    - **普通增量与采集隔离**：`Agent` 负责定时存盘与 `player:save()` 触发的即时异步存盘；在 `keyed_queue` 内零让出逐模块经 `xpcall` 提取独立 `$set`/`$unset` 快照（`data.*` 与 `modules.<mod>.*`），合并为一次 MongoDB 更新并分配单玩家递增写序号 `_save_seq`，暂存 `pending_save`。普通异步存盘退出队列后提交 `Database:save_player`，不阻塞后续客户端请求；单模块采集异常时保留该模块脏状态并严重告警，其余正常模块照常落盘，保守阻断本批收件箱翻 `done` 与待发邮件确认，下线/关服交接跳过坏模块放行绝不卡服。Database 确认接管后即释放 `pending_save`。
 3. **Database 顺序写入、确定性丢弃审计与读取 `BUSY` 保护**：
    - `database.game` 为存在待写数据的玩家维护按 `player_id` 隔离的 FIFO 写入队列（同玩家严格顺序、不同玩家并发），接管阶段一次性预编码完整更新文档并在重试间复用，以多数派落盘写关注（`{ w = "majority", j = true, wtimeout = 10000 }`，`upsert = false`）写入 MongoDB，并校验 `Player` 传入的单调 `_save_seq` 防迟到包覆盖新数据。

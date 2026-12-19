@@ -496,4 +496,318 @@ describe("player save schema backward compatibility", function()
         assert.is_false(ok_chk_mig)
         assert.matches("迁移列表", out_chk_mig)
     end)
+
+    it("老存档缺失新字段自动补齐零值且零写入、老档新增模块 on_create 只写零值也强制落盘防重跑、字段类型损坏拒绝登录并告警", function()
+        local class = require("class")
+        local PlayerModule = require("player.module")
+
+        -- 构造带标量/map/array/嵌套子消息/容器内子消息的真实编译 schema
+        local tmp_schema_dir = os.tmpname()
+        os.remove(tmp_schema_dir)
+        assert(os.execute("cp -R schema " .. shell_quote(tmp_schema_dir)))
+        finally(function()
+            os.execute("rm -rf " .. shell_quote(tmp_schema_dir))
+        end)
+
+        local f_ext = assert(io.open(tmp_schema_dir .. "/ext_defaults.proto", "w"))
+        f_ext:write([[
+syntax = "proto3";
+package save;
+
+message SubDetail {
+  int64 score = 1;
+  string tag = 2;
+  bool active = 3;
+}
+
+message ExtModData {
+  int64 level = 1;
+  double ratio = 2;
+  string title = 3;
+  bool claimed = 4;
+  map<string, int64> counters = 5;
+  repeated int64 history = 6;
+  SubDetail present_sub = 7;
+  SubDetail optional_sub = 8;
+  map<string, SubDetail> sub_map = 9;
+  repeated SubDetail sub_list = 10;
+}
+
+message ZeroOnlyModData {
+  int64 count = 1;
+  string memo = 2;
+}
+]])
+        f_ext:close()
+
+        local custom_schema = compile_schema_dir(tmp_schema_dir)
+
+        local ExtMod = setmetatable(class(), { __index = PlayerModule })
+        ExtMod.name = "ext"
+        ExtMod.schema = "ExtModData"
+
+        local zero_create_calls = 0
+        local zero_load_calls = 0
+        local ZeroMod = setmetatable(class(), { __index = PlayerModule })
+        ZeroMod.name = "zero_new"
+        ZeroMod.schema = "ZeroOnlyModData"
+        function ZeroMod:on_create()
+            zero_create_calls = zero_create_calls + 1
+            -- 故意只写零值，验证模块仍然强制整份落盘，下次加载不再重跑 on_create
+            self.data.count = 0
+            self.data.memo = ""
+        end
+
+        function ZeroMod:on_load()
+            zero_load_calls = zero_load_calls + 1
+        end
+
+        local alerts = {}
+        local save_calls = 0
+        local stored_docs = {}
+        local raw_saw_missing_level = nil
+
+        local orig_migrations = Migrations.list
+        finally(function()
+            Migrations.list = orig_migrations
+        end)
+
+        local scope = Scope.new({
+            skynet = {
+                time = function()
+                    return FIXED_NOW
+                end,
+                wait = function() end,
+                wakeup = function() end,
+            },
+            log = { info = function() end, warn = function() end, failure = function() end },
+            ["game.alert"] = {
+                emit = function(tag, action, msg, extra)
+                    alerts[#alerts + 1] = { tag = tag, action = action, msg = msg, extra = extra }
+                end,
+            },
+            ["game.audit"] = { emit = function() end },
+            ["network.rpc"] = {
+                call_no_timeout = function(_addr, cmd, pid, _seq, update, wait_commit)
+                    if cmd == "save_player" then
+                        save_calls = save_calls + 1
+                        assert_no_path_conflicts(update)
+                        stored_docs[pid] = stored_docs[pid] or { player_id = pid, _save_seq = 0 }
+                        apply_mongo_update(stored_docs[pid], update)
+                        return base_error.succ, {
+                            ok = true,
+                            accepted = true,
+                            committed = wait_commit == true,
+                            status = wait_commit and "committed" or "accepted",
+                        }
+                    end
+                    if cmd == "flush_player" then
+                        return base_error.succ, {
+                            ok = true,
+                            accepted = true,
+                            committed = true,
+                            status = "committed",
+                        }
+                    end
+                    return base_error.succ, 1
+                end,
+            },
+            ["player.player"] = false,
+        })
+        finally(function()
+            scope:restore()
+        end)
+
+        local Player = require("player.player")
+        local reg_ext_only = Registry.build({ ExtMod }, protocol, custom_schema)
+        local reg_with_zero = Registry.build({ ExtMod, ZeroMod }, protocol, custom_schema)
+
+        -- 1. 旧快照缺新字段 -> 读到全部零值（标量/map/array 补零，已有子消息与容器内子消息递归补齐，单个缺失子消息保持 nil），且零标脏、零写库
+        --    同时验证 raw_fn 原始迁移在补默认值之前执行，仍能通过 nil 识别旧档。
+        Migrations.list = {
+            {
+                id = "check_raw_before_defaults",
+                raw_fn = function(raw_doc)
+                    raw_saw_missing_level = (raw_doc.modules.ext.level == nil)
+                end,
+            },
+        }
+        local legacy_doc = {
+            player_id = "legacy_defaults_1",
+            _save_seq = 3,
+            data = {
+                account = "legacy_acc",
+                created_at = FIXED_NOW - 1000,
+                applied_migrations = { check_raw_before_defaults = true },
+            },
+            modules = {
+                ext = {
+                    -- 故意缺失 level / ratio / title / claimed / counters / history / optional_sub
+                    present_sub = { score = 99 },  -- 缺 tag / active
+                    sub_map = {
+                        hero_a = { tag = "hero" }, -- 缺 score / active
+                    },
+                    sub_list = {
+                        { active = true }, -- 缺 score / tag
+                    },
+                },
+            },
+        }
+        local p_legacy = Player:new({
+            player_id = legacy_doc.player_id,
+            account = "legacy_acc",
+            registry = reg_ext_only,
+            save_schema = custom_schema,
+            config = make_config(),
+        })
+        local ok_l1, err_l1 = p_legacy:load(legacy_doc)
+        assert.is_true(ok_l1, tostring(err_l1))
+        assert.is_nil(raw_saw_missing_level) -- 已标记 applied_migrations 不重跑
+        assert.are.equal("", p_legacy.data.name)
+        assert.are.same({}, orm.export(p_legacy.data.flags))
+        local ed = p_legacy.modules.ext.data
+        assert.are.equal(0, ed.level)
+        assert.are.equal(0, ed.ratio)
+        assert.are.equal("", ed.title)
+        assert.is_false(ed.claimed)
+        assert.are.same({}, orm.export(ed.counters))
+        assert.are.same({}, orm.export(ed.history))
+        assert.is_nil(ed.optional_sub)
+        assert.are.equal(99, ed.present_sub.score)
+        assert.are.equal("", ed.present_sub.tag)
+        assert.is_false(ed.present_sub.active)
+        assert.are.equal(0, ed.sub_map.hero_a.score)
+        assert.are.equal("hero", ed.sub_map.hero_a.tag)
+        assert.is_false(ed.sub_map.hero_a.active)
+        assert.are.equal(0, ed.sub_list[1].score)
+        assert.are.equal("", ed.sub_list[1].tag)
+        assert.is_true(ed.sub_list[1].active)
+        assert.is_false(p_legacy:has_dirty())
+        assert.is_false(p_legacy.need_full_rewrite)
+        assert.is_false(p_legacy.need_immediate_save)
+        assert.is_true(p_legacy:flush_save())
+        assert.are.equal(0, save_calls)
+
+        -- 1b. 验证新号两条路径（Player:ctor 与 create_initial_doc）也走同一套补齐逻辑，新老存档零值行为一致
+        local p_ctor = Player:new({
+            player_id = "new_ctor_1",
+            account = "new_acc",
+            registry = reg_ext_only,
+            save_schema = custom_schema,
+            config = make_config(),
+        })
+        assert.are.equal(0, p_ctor.modules.ext.data.level)
+        assert.are.equal("", p_ctor.modules.ext.data.title)
+        assert.is_false(p_ctor.modules.ext.data.claimed)
+        assert.are.same({}, orm.export(p_ctor.modules.ext.data.counters))
+        assert.are.same({}, orm.export(p_ctor.modules.ext.data.history))
+        assert.is_nil(p_ctor.modules.ext.data.optional_sub)
+
+        local ok_init_doc, err_init_doc = p_ctor:create_initial_doc()
+        assert.is_true(ok_init_doc, tostring(err_init_doc))
+        assert.are.equal(0, p_ctor.modules.ext.data.level)
+        assert.are.equal(0, p_ctor.modules.ext.data.ratio)
+        assert.are.equal("", p_ctor.modules.ext.data.title)
+        assert.is_false(p_ctor.modules.ext.data.claimed)
+        assert.are.same({}, orm.export(p_ctor.modules.ext.data.counters))
+        assert.are.same({}, orm.export(p_ctor.modules.ext.data.history))
+        assert.is_nil(p_ctor.modules.ext.data.optional_sub)
+
+        -- 未标记该原始迁移时，确认 raw_fn 看到的 level 仍是 nil（证明补默认值确实发生在 apply_raw 之后）
+        local legacy_unmigrated = table.deep_copy(legacy_doc)
+        legacy_unmigrated.data.applied_migrations = {}
+        local p_mig_order = Player:new({
+            player_id = "legacy_defaults_order",
+            account = "legacy_acc",
+            registry = reg_ext_only,
+            save_schema = custom_schema,
+            config = make_config(),
+        })
+        assert.is_true(p_mig_order:load(legacy_unmigrated))
+        assert.is_true(raw_saw_missing_level)
+
+        -- 2. 老档新增模块（zero_new），on_create 只写零值 -> 触发整份重写落盘，第二次登录走 on_load 不再跑 on_create
+        Migrations.list = {}
+        local doc_for_new_mod = table.deep_copy(legacy_doc)
+        doc_for_new_mod.player_id = "legacy_add_mod_1"
+        doc_for_new_mod.data.applied_migrations = {}
+        stored_docs[doc_for_new_mod.player_id] = table.deep_copy(doc_for_new_mod)
+        save_calls = 0
+
+        local p_newmod1 = Player:new({
+            player_id = doc_for_new_mod.player_id,
+            account = "legacy_acc",
+            registry = reg_with_zero,
+            save_schema = custom_schema,
+            config = make_config(),
+        })
+        assert.is_true(p_newmod1:load(stored_docs[doc_for_new_mod.player_id]))
+        assert.are.equal(1, zero_create_calls)
+        assert.are.equal(0, zero_load_calls)
+        assert.is_true(p_newmod1.need_full_rewrite)
+        assert.is_true(p_newmod1.need_immediate_save)
+        assert.is_true(p_newmod1:has_dirty())
+        assert.is_true(p_newmod1:flush_save())
+        assert.are.equal(1, save_calls)
+        assert.is_table(stored_docs[doc_for_new_mod.player_id].modules.zero_new)
+
+        -- 第二次加载：zero_new 已存在于库中，只跑 on_load，不再重跑 on_create，且无新脏数据
+        local p_newmod2 = Player:new({
+            player_id = doc_for_new_mod.player_id,
+            account = "legacy_acc",
+            registry = reg_with_zero,
+            save_schema = custom_schema,
+            config = make_config(),
+        })
+        assert.is_true(p_newmod2:load(stored_docs[doc_for_new_mod.player_id]))
+        assert.are.equal(1, zero_create_calls)
+        assert.are.equal(1, zero_load_calls)
+        assert.is_false(p_newmod2:has_dirty())
+
+        -- 3. 字段类型损坏（例如子消息/map/array 写成非 table 或标量类型错乱）-> 走正常 fail-closed 拒登并告警，不直接崩
+        local bad_cases = {
+            {
+                name = "corrupt_struct_as_number",
+                patch = function(d)
+                    d.modules.ext.present_sub = 12345
+                end,
+            },
+            {
+                name = "corrupt_map_as_string",
+                patch = function(d)
+                    d.modules.ext.sub_map = "not-a-map"
+                end,
+            },
+            {
+                name = "corrupt_map_elem_as_number",
+                patch = function(d)
+                    d.modules.ext.sub_map = { k1 = 99 }
+                end,
+            },
+            {
+                name = "corrupt_top_flags_as_string",
+                patch = function(d)
+                    d.data.flags = "broken"
+                end,
+            },
+        }
+        for i = 1, #bad_cases do
+            alerts = {}
+            local bad_doc = table.deep_copy(legacy_doc)
+            bad_doc.data.applied_migrations = {}
+            bad_cases[i].patch(bad_doc)
+            local p_bad = Player:new({
+                player_id = "bad_" .. bad_cases[i].name,
+                account = "legacy_acc",
+                registry = reg_ext_only,
+                save_schema = custom_schema,
+                config = make_config(),
+            })
+            local ok_bad, err_bad = p_bad:load(bad_doc)
+            assert.is_false(ok_bad, "损坏存档应拒绝登录: " .. bad_cases[i].name)
+            assert.is_not_nil(err_bad)
+            assert.are.equal(1, #alerts, "损坏存档应发出 load_failed 告警: " .. bad_cases[i].name)
+            assert.are.equal("load_failed", alerts[1].action)
+        end
+    end)
 end)
