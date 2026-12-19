@@ -71,7 +71,10 @@ flowchart LR
 
 ## 四、按模块独立 ORM 存档、字段级增量与 Database 故障排空
 
-存档系统聚焦三件事：**字段写错由 ORM 当场拦住、外部故障靠 Database 重试、旧数据读不进来靠演进规范与自动兼容测试拦截**。三层分工为「ORM 决定保存什么，Agent 决定什么时候保存，Database 负责顺序写入与故障重试」，玩家模块严禁直接访问 `.database`、手动 `mark_dirty` 或调用 `orm.clear_dirty` / `orm.commit_mongo`：
+存档系统聚焦三件事：**字段写错由 ORM 当场拦住、外部故障靠 Database 重试、旧数据读不进来靠演进规范与自动兼容测试拦截**。三层分工为「ORM 决定保存什么，Agent 决定什么时候保存，Database 负责顺序写入与故障重试」，玩家模块严禁直接访问 `.database`、手动 `mark_dirty` 或调用 `orm.clear_dirty` / `orm.commit_mongo`。
+
+<a id="orm-and-save-strategy"></a>
+**ORM 只是数据工具，保存方式是另一层。** `mongodb-orm` 负责结构定义、写入期检查、字段级差异提取（`$set` / `$unset`）与导出 BSON 安全文档，本身不访问数据库，也不决定什么时候存、用什么写法存。保存方式按数据归属另选：玩家档由 Agent 定时或即时把各模块差异合并成一次写入；邮件领取、订单防重、收件箱认领这类正确性依赖单文档原子操作的数据，在业务发生时立即写库。用了 ORM 不代表要套用玩家的定时存盘流程，保存策略也不能写进 ORM。当前实现边界：只有玩家存档使用 ORM，邮件、订单、收件箱等非 ORM 文档按下文第五节用 `game.bson_util` 检查。玩家存档的具体做法如下：
 
 1. **统一四字段文档与按模块独立 ORM 根对象**：
    - `players` 文档顶层统一只保留四个字段：`player_id`、`_save_seq`、`data`、`modules`。玩家基础信息（含角色名 `data.name`、账号、登录时间、标志位、迁移记录）统一收进 `data`（`PlayerSave`），各持久化模块各自持有独立的 ORM 根对象 `self.data` 并存入 `modules.<mod>`；纯运行时模块不声明 `schema`（`self.data == nil`）。

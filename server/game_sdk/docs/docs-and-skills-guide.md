@@ -35,7 +35,7 @@
 
 - **轻路由、重触发**：frontmatter 的 `description` 写清“做什么任务时启用”；正文核心是一张「你要做什么 → 先读哪份手册」的路由表，避免把主题手册整段抄进 `SKILL.md` 占用上下文。
 - **优先指向可运行范本**：写新模块、配表校验或事件时，直接引导对照真实范本（如 [demo.lua](../../game/src/lualib/player/modules/demo.lua)、[events.lua](../../game/src/lualib/player/events.lua)、[datacheck/demo.lua](../../game/src/lualib/datacheck/demo.lua)），比大段文字模板更保真。
-- **规则能机械化就写进门禁**：能通过脚本静态扫描拦住的红线（路径隔离、禁用 API、悬空链接、模块覆盖、禁源码行号），优先沉入 [check_game_sdk.py](../../../.agents/skills/game-sdk/scripts/check_game_sdk.py)，不单靠文字自觉。
+- **规则能由代码保证就不只写成文字**：先按[防御分级](reliability-and-defense-levels.md#核心架构原则)第 9 条判断能否用接口设计、启动期校验或运行期报错让规则自动生效；能通过脚本静态扫描拦住的红线（路径隔离、禁用 API、悬空链接、模块覆盖、禁源码行号），沉入 [check_game_sdk.py](../../../.agents/skills/game-sdk/scripts/check_game_sdk.py)，不单靠文字自觉。
 
 ---
 
